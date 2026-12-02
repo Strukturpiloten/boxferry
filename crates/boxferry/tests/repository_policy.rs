@@ -10663,31 +10663,47 @@ fn repository_root() -> PathBuf {
 #[test]
 fn agent_roles_are_explicit() -> Result<(), Box<dyn std::error::Error>> {
     let root = repository_root();
-    let config = fs::read_to_string(root.join(".codex/config.toml"))?;
-    for required in [
-        "model = \"gpt-6-sol\"",
-        "model_reasoning_effort = \"xhigh\"",
-        "max_concurrent_threads_per_session = 8",
-        "default_subagent_model = \"gpt-6.1-sol\"",
-        "default_subagent_reasoning_effort = \"medium\"",
+    let config: toml::Value = toml::from_str(&fs::read_to_string(root.join(".codex/config.toml"))?)?;
+    assert_eq!(config.get("model").and_then(toml::Value::as_str), Some("gpt-6-sol"));
+    assert_eq!(
+        config.get("model_reasoning_effort").and_then(toml::Value::as_str),
+        Some("xhigh")
+    );
+    let agents = config.get("agents").ok_or("missing agent defaults")?;
+    assert_eq!(agents.get("enabled").and_then(toml::Value::as_bool), Some(true));
+    assert_eq!(
+        agents
+            .get("max_concurrent_threads_per_session")
+            .and_then(toml::Value::as_integer),
+        Some(8)
+    );
+    for (key, value) in [
+        ("default_subagent_model", "gpt-6.2-sol"),
+        ("default_subagent_reasoning_effort", "medium"),
     ] {
-        assert!(config.contains(required), "missing agent default: {required}");
+        assert_eq!(
+            agents.get(key).and_then(toml::Value::as_str),
+            Some(value),
+            "incorrect {key}"
+        );
     }
     for (role, model, effort, sandbox) in [
-        ("implementation-worker", "gpt-6.1-sol", "high", "workspace-write"),
-        ("specification-researcher", "gpt-6.1-sol", "high", "read-only"),
-        ("reviewer", "gpt-6.1-sol", "high", "read-only"),
+        ("implementation-worker", "gpt-6.2-sol", "high", "workspace-write"),
+        ("specification-researcher", "gpt-6.2-sol", "high", "read-only"),
+        ("reviewer", "gpt-6.2-sol", "high", "read-only"),
         ("presentation-worker", "gpt-6.1-terra", "medium", "workspace-write"),
-        ("verifier", "gpt-6-luna", "high", "workspace-write"),
+        ("verifier", "gpt-6.1-terra", "high", "workspace-write"),
     ] {
         let text = fs::read_to_string(root.join(format!(".codex/agents/{role}.toml")))?;
+        let definition: toml::Value = toml::from_str(&text)?;
         for (key, value) in [
             ("model", model),
             ("model_reasoning_effort", effort),
             ("sandbox_mode", sandbox),
         ] {
-            assert!(
-                text.contains(&format!("{key} = \"{value}\"")),
+            assert_eq!(
+                definition.get(key).and_then(toml::Value::as_str),
+                Some(value),
                 "{role}: incorrect {key}"
             );
         }
@@ -10743,9 +10759,10 @@ fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<
     );
     let flattened = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
+        "BoxFerry alone defines the primary and worker model policy for all seven repositories",
         "The primary manager always uses `gpt-6-sol` with `xhigh` reasoning",
-        "Task-specific subagents may use `gpt-6.1-sol`, `gpt-6.1-terra`, or `gpt-6-luna` with `medium`, `high`, or `xhigh` reasoning",
-        "Use `gpt-6-astra` only with `xhigh` reasoning for particularly difficult architectural questions",
+        "Workers may use only `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-terra`, each at `medium`, `high`, or `xhigh` only",
+        "Use the generic worker for task-specific model and effort selections",
         "up to eight concurrent subagents plus the primary manager (nine agents in total)",
         "subject to the session's actual runtime limit",
         "Eight is a ceiling, not a target or eight distinct roles",
@@ -10770,6 +10787,10 @@ fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<
         "up to nine concurrent subagents plus the primary manager",
         "does not authorize a merge",
         "Merge only when the user explicitly authorizes",
+        "gpt-6-luna",
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-6.1-sol",
     ] {
         assert!(!flattened.contains(obsolete), "obsolete authorization rule: {obsolete}");
     }

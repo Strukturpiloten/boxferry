@@ -1,6 +1,6 @@
 name = "verifier"
 description = "Runs check-only validation after implementation and diagnoses failures without source edits."
-model = "gpt-6-luna"
+model = "gpt-6.1-terra"
 model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
 
