@@ -32,12 +32,14 @@ The bounded BoxFerry volume-consumer prerequisite explicitly binds the canonical
 DockerLens Unix-HTTP helper by held bytes, clean reviewed revision and SHA-256,
 before runtime setup. It does not adopt the unfinished #366 application/capture
 modules or migrate historical curl readiness. Catalogue extraction remains
-data-only. Live consumer profiles separately bind the canonical fixed outer
-command bridge and its complete six-file runtime/observation/presence/profile
-source closure (including `native-runner-apparmor.py` and
-`native_outer_diagnostic_capture.py`) into
-a private owned snapshot. Caller deadlines, watchdog and held resource identity
-remain authoritative; the historical readiness comparison remains Podman-only.
+data-only. Live consumer profiles separately bind the canonical outer command
+bridge and its helpers into a private owned snapshot. The original six-file
+set includes `native-runner-apparmor.py` and `native_outer_diagnostic_capture.py`.
+The systemd caller also needs `native_gnu_timeout.py` in that snapshot.
+[ADR 0078](0078-trusted-docker-consumer-validation.md#maintained-prerequisite-and-offline-controls)
+defines how a reviewed pair selects the seven-file set. Caller deadlines, the
+watchdog and held resource identity remain authoritative. The historical readiness
+comparison uses Podman.
 New consumer lane schema 2 independently binds reviewed helper source identity
 and whitelisted fresh outer preflight observations. Neither a helper hash nor
 outer-version observations qualify the inner Engine or applications. Historical

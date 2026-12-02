@@ -475,6 +475,70 @@ class ReviewedDockerConsumerTests(unittest.TestCase):
                 self.authorize()
         self.manifest_path.write_bytes(self.evidence.encoded(self.manifest))
 
+    def test_versioned_runtime_binds_fixed_timer_and_catalogue_in_independent_reader(self):
+        auth, evidence = self.authorization, self.evidence
+        timer = "scripts/native_gnu_timeout.py"
+        script = "scripts/native-conformance.sh"
+        old_binding = evidence.runtime_source_binding(self.pair)
+        self.assertNotIn("outer_runtime_schema", old_binding)
+        self.assertEqual(json.loads(evidence.runtime_closure_argument(self.pair)), old_binding["files"])
+
+        updated = self.lens_files[script].decode()
+        for key, family in (("DEBIAN_ROOTLESS_IMAGE", "docker-debian-11-conformance-rootless"),
+                            ("UPSTREAM_ROOTLESS_IMAGE", "docker-29-8-1-conformance-rootless")):
+            fixture = hashlib.sha256(family.encode()).hexdigest()
+            updated = re.sub(rf"(?m)^{key}='[^']+'$", f"{key}='ghcr.io/strukturpiloten/{family}:synthetic@sha256:{fixture}'", updated)
+        self.lens_files.update({script: updated.encode(), timer: b"# synthetic held timer bytes\n"})
+        lens = self.pair["docker_lens"]
+        lens["outer_runtime_schema"] = 2
+        for name in (timer, script):
+            raw = self.lens_files[name]
+            (self.lens / name).write_bytes(raw)
+            lens["files"][name] = hashlib.sha256(raw).hexdigest()
+        self.manifest_path.write_bytes(evidence.encoded(self.manifest))
+        pair, manifest_sha = self.authorize()
+        self.assertEqual(pair, self.pair)
+        self.context = evidence.context(pair, manifest_sha, "c" * 40, 1234, 2)
+        with patch.object(auth, "git", side_effect=[lens["revision"], ""]), \
+                patch.object(auth, "source_digest", return_value=lens["source_sha256"]):
+            held = auth.verify_source(self.lens, lens)
+        catalogue = evidence.native_catalogue(held)
+        self.assertIn("/docker-debian-11-conformance-rootless:synthetic@", catalogue["debian11-rootless"])
+        self.assertIn("/docker-29-8-1-conformance-rootless:synthetic@", catalogue["upstream-rootless"])
+
+        binding = evidence.runtime_source_binding(pair)
+        self.assertEqual(set(binding["files"]), set(old_binding["files"]) | {timer})
+        self.assertEqual(binding["outer_runtime_schema"], 2)
+        self.assertEqual(binding["closure_sha256"], evidence.identity(binding["files"]))
+        self.assertEqual(json.loads(evidence.runtime_closure_argument(pair)), {"schema": 2, "files": binding["files"]})
+        for lane in auth.LANES:
+            consumer, volume = self.lane_fixture(lane)
+            self.validate(consumer, volume, lane)
+            consumer["source_binding"] = old_binding
+            with self.subTest(lane=lane), self.assertRaises(ValueError):
+                self.validate(consumer, volume, lane)
+
+        (self.lens / timer).write_bytes(b"# replaced timer bytes\n")
+        with patch.object(auth, "git", side_effect=[lens["revision"], ""]), \
+                patch.object(auth, "source_digest", return_value=lens["source_sha256"]), self.assertRaises(ValueError):
+            auth.verify_source(self.lens, lens)
+        for mutation in ("unversioned", "unknown", "boolean", "missing", "extra"):
+            manifest = copy.deepcopy(self.manifest)
+            dependency = manifest["authorizations"][0]["docker_lens"]
+            if mutation == "unversioned":
+                del dependency["outer_runtime_schema"]
+            elif mutation == "unknown":
+                dependency["outer_runtime_schema"] = 3
+            elif mutation == "boolean":
+                dependency["outer_runtime_schema"] = True
+            elif mutation == "missing":
+                del dependency["files"][timer]
+            else:
+                dependency["files"]["scripts/arbitrary.py"] = "0" * 64
+            self.manifest_path.write_bytes(evidence.encoded(manifest))
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self.authorize()
+
     def runner_prerequisite(self, lane):
         if lane != "upstream-rootless":
             return {"required": False}
@@ -556,7 +620,7 @@ class ReviewedDockerConsumerTests(unittest.TestCase):
         run = runner.split("def run(args):", 1)[1].split("def main():", 1)[0]
         self.assertLess(run.index("inputs(args)"), run.index("execute(command,"))
         self.assertLess(run.index('auth.read(args.execution_root / path) == raw'), run.index("execute(command,"))
-        self.assertIn('"--outer-runtime-closure-json", proof.encoded(proof.runtime_source_binding(pair)["files"])', run)
+        self.assertIn('"--outer-runtime-closure-json", proof.runtime_closure_argument(pair)', run)
         harness = (ROOT / "scripts/docker-application-conformance.sh").read_text()
         self.assertLess(harness.index('"$contract" verify-candidate'), harness.index('"${outer_runtime[@]}" preflight'))
         self.assertLess(harness.index('capture-outer-runtime \\'), harness.index('"${outer_runtime[@]}" preflight'))

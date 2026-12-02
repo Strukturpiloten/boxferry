@@ -585,7 +585,7 @@ def run(args):
         "--native-script-sha256", pair["docker_lens"]["files"]["scripts/native-conformance.sh"],
         "--unix-http-helper", str(args.lens_root / "scripts/native-unix-http.py"),
         "--unix-http-sha256", pair["docker_lens"]["files"]["scripts/native-unix-http.py"],
-        "--outer-runtime-closure-json", proof.encoded(proof.runtime_source_binding(pair)["files"]).decode().strip(),
+        "--outer-runtime-closure-json", proof.runtime_closure_argument(pair),
         "--api-version", native["profiles"][args.lane]["rendering_api_version"],
         "--boxferry-root", str(args.box_root),
         "--boxferry-binary", str(args.box_root / "target/debug/examples/docker-volume-fixture-rehearsal"),

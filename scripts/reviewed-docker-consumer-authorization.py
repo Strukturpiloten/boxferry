@@ -53,6 +53,7 @@ OUTER_RUNTIME_FILES = frozenset({
     "scripts/native-outer-runtime.sh", "scripts/native-outer-observation.py", "scripts/native-presence.py",
     "scripts/native-runner-apparmor.py", "scripts/native_outer_diagnostic_capture.py",
 })
+OUTER_RUNTIME_SYSTEMD_FILES = OUTER_RUNTIME_FILES | {"scripts/native_gnu_timeout.py"}
 LENS_FILES = frozenset({
     "scripts/native-conformance.sh", "scripts/native-unix-http.py", "src/reviewed_catalog.rs",
 }) | OUTER_RUNTIME_FILES
@@ -178,8 +179,22 @@ def source_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
+def outer_runtime_files(dependency):
+    """Only trusted exact-pair entries can select the fixed seven-file SDK."""
+    if "outer_runtime_schema" not in dependency:
+        return OUTER_RUNTIME_FILES
+    version = dependency["outer_runtime_schema"]
+    require(type(version) is int and version == 2)
+    return OUTER_RUNTIME_SYSTEMD_FILES
+
+
 def entry(value, repository: str) -> None:
-    keys(value, ("repository", "repository_id", "pr", "revision", "source_sha256", "lock_sha256", "files"))
+    require(repository in ("Strukturpiloten/boxferry", "Strukturpiloten/docker-lens"))
+    fields = {"repository", "repository_id", "pr", "revision", "source_sha256", "lock_sha256", "files"}
+    require(type(value) is dict)
+    if repository == "Strukturpiloten/docker-lens" and "outer_runtime_schema" in value:
+        fields.add("outer_runtime_schema")
+    keys(value, fields)
     require(value["repository"] == repository)
     positive(value["repository_id"])
     positive(value["pr"])
@@ -194,8 +209,9 @@ def entry(value, repository: str) -> None:
     if repository == "Strukturpiloten/boxferry":
         require(set(files) == BOX_FILES)
     else:
-        records = set(files) - LENS_FILES
-        require(LENS_FILES <= set(files) and len(records) == 4
+        fixed = LENS_FILES | outer_runtime_files(value)
+        records = set(files) - fixed
+        require(fixed <= set(files) and len(records) == 4
                 and all(RECORD.fullmatch(path) is not None for path in records))
 
 
@@ -226,6 +242,7 @@ def authorize(trusted: Path, box_pr: int, box_sha: str, lens_pr: int, lens_sha: 
 
 
 def verify_source(root: Path, authorization) -> dict[str, bytes]:
+    entry(authorization, authorization["repository"])
     require(root.is_absolute() and root.resolve(strict=True) == root)
     require(git(root, "rev-parse", "HEAD") == authorization["revision"])
     require(git(root, "status", "--porcelain", "--untracked-files=all") == "")
@@ -244,7 +261,8 @@ def verify_source(root: Path, authorization) -> dict[str, bytes]:
         require(len(declarations) == 1)
         active = set(RECORD.findall(declarations[0]))
         paths = {f"docs/evidence/reviewed/sha256/{digest}.json" for digest in active}
-        require(len(active) == 4 and paths == set(files) - LENS_FILES and active <= referenced)
+        fixed = LENS_FILES | outer_runtime_files(authorization)
+        require(len(active) == 4 and paths == set(files) - fixed and active <= referenced)
     return files
 
 

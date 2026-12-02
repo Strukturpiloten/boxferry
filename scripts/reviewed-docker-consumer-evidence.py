@@ -37,14 +37,26 @@ def identity(value) -> str:
 def runtime_source_binding(pair):
     """Sanitized reviewed source identity, never evidence of runtime execution."""
     dependency = pair["docker_lens"]
-    files = {name: dependency["files"][name] for name in sorted(auth.OUTER_RUNTIME_FILES)}
+    auth.entry(dependency, "Strukturpiloten/docker-lens")
+    files = {name: dependency["files"][name] for name in sorted(auth.outer_runtime_files(dependency))}
     auth.sha(dependency["revision"], auth.SHA)
     auth.sha(dependency["source_sha256"])
     for digest in files.values():
         auth.sha(digest)
-    return {"qualification": "reviewed-source-identity-only", "engine": auth.POLICY["outer_engine"],
-            "docker_lens_revision": dependency["revision"], "docker_lens_source_sha256": dependency["source_sha256"],
-            "files": files, "closure_sha256": identity(files)}
+    binding = {"qualification": "reviewed-source-identity-only", "engine": auth.POLICY["outer_engine"],
+               "docker_lens_revision": dependency["revision"], "docker_lens_source_sha256": dependency["source_sha256"],
+               "files": files, "closure_sha256": identity(files)}
+    if "outer_runtime_schema" in dependency:
+        binding["outer_runtime_schema"] = dependency["outer_runtime_schema"]
+    return binding
+
+
+def runtime_closure_argument(pair) -> str:
+    binding = runtime_source_binding(pair)
+    files = binding["files"]
+    if "outer_runtime_schema" in binding:
+        return encoded({"schema": binding["outer_runtime_schema"], "files": files}).decode().strip()
+    return encoded(files).decode().strip()
 
 
 OUTER_PROJECTION_PREFIX = b"OUTER-RUNTIME-OBSERVATION "

@@ -259,9 +259,13 @@ explicitly reviewed bridge avoids importing unrelated multiprofile execution now
 ## Maintained prerequisite and offline controls
 
 The trusted-main bootstrap must include the Box consumer's fixed prerequisite
-policy, six-file canonical Lens closure and schema-2 validator before admitting
-the corresponding product/helper source pair. Renew exact source identities
-after infrastructure integration, including the volume producer's imported
+policy and schema-2 evidence validator before admitting a product/helper source
+pair. A DockerLens authorization entry that omits `outer_runtime_schema` binds
+the original six helper files. Setting the field to the integer `2` also binds
+`scripts/native_gnu_timeout.py` by SHA-256. The protected runner passes the
+selected file set to the reviewed caller. The lane and aggregate readers derive
+the expected helper identities from the same trusted entry. Renew exact source
+identities after infrastructure integration, including the volume producer's imported
 fixture-support source. The upstream-rootless lane additionally needs a fresh
 Box-specific verified-and-removed prerequisite receipt for the same Lens SHA,
 workflow run and attempt; prior native or prepared-only receipts are ineligible.
