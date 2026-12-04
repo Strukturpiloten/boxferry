@@ -7,6 +7,7 @@ base and tested snapshots share the existing immutable-blob cache.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from typing import Any
 from .git_source import INVENTORY
 from .operational import (
     MAX_FILE_BYTES,
+    MAX_TREE_ENTRIES,
     PODMAN_LENS_REPOSITORY,
     PODMAN_NATIVE_PINS,
     SnapshotCache,
@@ -25,6 +27,14 @@ from .operational import (
 
 ReadJSON = Callable[[str], dict[str, Any]]
 ReadRegularFile = Callable[[str, str], bytes | None]
+_COMPARE_FILE_CAP = 300
+_TREE_TYPES = {
+    "040000": "tree",
+    "100644": "blob",
+    "100755": "blob",
+    "120000": "blob",
+    "160000": "commit",
+}
 
 
 class AcquisitionError(ValueError):
@@ -57,6 +67,145 @@ def _path(value: object) -> str:
     return value
 
 
+def _commit_tree(commit: object, revision: str) -> str:
+    tree = (
+        commit.get("tree") if isinstance(commit, dict) and commit.get("sha") == revision else None
+    )
+    sha = tree.get("sha") if isinstance(tree, dict) else None
+    if not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{40}", sha) is None:
+        raise AcquisitionError("candidate Git tree does not bind the exact commit")
+    return sha
+
+
+def _verified_tree(tree_sha: str, read_json: ReadJSON) -> dict[str, tuple[str, str]]:
+    """Rebuild each Git tree object from its immediate entries before using any leaves."""
+    document = read_json(f"git/trees/{tree_sha}?recursive=1")
+    if not isinstance(document, dict):
+        raise AcquisitionError("candidate Git tree response is malformed")
+    entries = document.get("tree")
+    if (
+        document.get("sha") != tree_sha
+        or document.get("truncated") is not False
+        or not isinstance(entries, list)
+        or len(entries) > MAX_TREE_ENTRIES
+    ):
+        raise AcquisitionError("candidate Git tree is incomplete, truncated or unbound")
+    objects = {"": tree_sha}
+    children: dict[str, list[tuple[bytes, bytes]]] = {}
+    leaves = {}
+    for row in entries:
+        if not isinstance(row, dict):
+            raise AcquisitionError("candidate Git tree entry is malformed")
+        path = _path(row.get("path"))
+        mode, sha = row.get("mode"), row.get("sha")
+        if (
+            path in leaves
+            or path in objects
+            or not isinstance(mode, str)
+            or mode not in _TREE_TYPES
+            or row.get("type") != _TREE_TYPES[mode]
+            or not isinstance(sha, str)
+            or re.fullmatch(r"[a-f0-9]{40}", sha) is None
+        ):
+            raise AcquisitionError("candidate Git tree entry is malformed or repeated")
+        parent, _, name = path.rpartition("/")
+        try:
+            encoded = name.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise AcquisitionError("candidate Git tree contains an unrepresentable path") from error
+        is_tree = mode == "040000"
+        key = encoded + (b"/" if is_tree else b"")
+        entry = mode.lstrip("0").encode("ascii") + b" " + encoded + b"\0" + bytes.fromhex(sha)
+        children.setdefault(parent, []).append((key, entry))
+        if is_tree:
+            objects[path] = sha
+        else:
+            leaves[path] = (mode, sha)
+    if children.keys() - objects.keys():
+        raise AcquisitionError("candidate Git tree is missing an authoritative parent tree")
+    for path, expected in objects.items():
+        body = b"".join(entry for _, entry in sorted(children.get(path, [])))
+        header = f"tree {len(body)}\0".encode("ascii")
+        if hashlib.sha1(header + body, usedforsecurity=False).hexdigest() != expected:
+            raise AcquisitionError("candidate Git tree does not reconstruct its immutable object")
+    return leaves
+
+
+def _saturated_paths(
+    base: str,
+    tested: str,
+    comparison: dict[str, Any],
+    files: list[object],
+    read_json: ReadJSON,
+) -> tuple[str, ...]:
+    base_commit = comparison.get("base_commit")
+    ahead = comparison.get("ahead_by")
+    # Bind the returned comparison to both revisions. Never follow its URLs.
+    url = comparison.get("url")
+    if (
+        base == tested
+        or not isinstance(url, str)
+        or not url.endswith(f"/compare/{base}...{tested}")
+        or comparison.get("status") != "ahead"
+        or type(ahead) is not int
+        or ahead <= 0
+        or type(comparison.get("behind_by")) is not int
+        or comparison["behind_by"] != 0
+        or not isinstance(base_commit, dict)
+        or base_commit.get("sha") != base
+    ):
+        raise AcquisitionError(
+            "saturated candidate comparison does not establish exact base ancestry"
+        )
+    rows = {}
+    renamed = set()
+    for item in files:
+        if not isinstance(item, dict):
+            raise AcquisitionError("saturated candidate changed-file metadata is malformed")
+        path = _path(item.get("filename"))
+        status, sha = item.get("status"), item.get("sha")
+        has_previous = "previous_filename" in item
+        previous = _path(item["previous_filename"]) if has_previous else None
+        if (
+            path in rows
+            or status not in ("added", "removed", "modified", "changed", "renamed", "copied")
+            or has_previous != (status in ("renamed", "copied"))
+            or previous == path
+            or (status == "renamed" and previous in renamed)
+            or not isinstance(sha, str)
+            or re.fullmatch(r"[a-f0-9]{40}", sha) is None
+        ):
+            raise AcquisitionError(
+                "saturated candidate changed-file metadata is malformed or repeated"
+            )
+        if status == "renamed":
+            renamed.add(previous)
+        rows[path] = (status, sha, previous)
+
+    before = _verified_tree(_commit_tree(read_json(f"git/commits/{base}"), base), read_json)
+    after = _verified_tree(_commit_tree(read_json(f"git/commits/{tested}"), tested), read_json)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    for path, (status, sha, previous) in rows.items():
+        old, new = before.get(path), after.get(path)
+        reported = old if status == "removed" else new
+        if (
+            path not in changed
+            or reported is None
+            or sha != reported[1]
+            or (status == "removed" and new is not None)
+            or (status in ("added", "renamed", "copied") and old is not None)
+            or (status in ("modified", "changed") and old is None)
+            or (previous is not None and previous not in before)
+            or (status == "renamed" and previous in after)
+        ):
+            raise AcquisitionError(
+                "saturated candidate comparison disagrees with its immutable trees"
+            )
+    # A reported copy can name an unchanged source outside the tree delta.
+    changed.update(previous for _, _, previous in rows.values() if previous is not None)
+    return tuple(sorted(changed))
+
+
 def changed_paths(base: str, tested: str, read_json: ReadJSON) -> tuple[str, ...]:
     """Bind a complete comparison to the independently trusted base and tested SHA."""
     _revision(base)
@@ -66,8 +215,10 @@ def changed_paths(base: str, tested: str, read_json: ReadJSON) -> tuple[str, ...
     if not isinstance(merge_base, dict) or merge_base.get("sha") != base:
         raise AcquisitionError("candidate comparison does not bind the exact expected base")
     files = comparison.get("files")
-    if not isinstance(files, list) or len(files) >= 300:
+    if not isinstance(files, list) or len(files) > _COMPARE_FILE_CAP:
         raise AcquisitionError("candidate changed-file metadata is missing or may be truncated")
+    if len(files) == _COMPARE_FILE_CAP:
+        return _saturated_paths(base, tested, comparison, files, read_json)
     paths: set[str] = set()
     for item in files:
         if not isinstance(item, dict):

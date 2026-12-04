@@ -9,10 +9,10 @@ Historical workflows retain the [original bootstrap evidence](decisions/0097-rea
 
 Immutable caller identities: `candidate_sha` is tested `github.sha`; `automation_sha` matches the reusable workflow's full BoxFerry SHA; `policy_sha` is the trusted PR/merge-queue base, or candidate for other events. Validate policy paths against the trusted checkout. The [admission reader](../.github/workflows/shared-dependency-wait.yml) reads the exact base manifest: for base A/candidate B, A checks the exact candidate, reporting implementation A; CI validates B. There is no candidate fallback. Ordinary changed dependencies retain the 72-hour hold and the complete first-party Lens exemption; push/manual/release validation adds no age hold. See [ADR 0093](decisions/0093-exact-candidate-cargo-tools.md) and [ADR 0095](decisions/0095-bounded-older-base-dependency-recovery.md).
 
-[Snapshot acquisition](../automation/src/boxferry_ci/dependency_snapshots.py) uses exact revisions,
-inert storage and a shared blob cache. Eligibility owns policy/state/effects and registry budgets.
-Recovery authenticates acquisition and transitive readers, including lazy dependency/Cargo-tool
-imports; historical contracts remain unchanged.
+[Snapshot acquisition](../automation/src/boxferry_ci/dependency_snapshots.py) uses exact revisions, inert storage and a shared blob cache.
+At 300 files it compares verified Git trees within budget.
+Eligibility owns policy/state/effects and registry budgets. Recovery authenticates acquisition and transitive
+readers, including lazy dependency/Cargo-tool imports. Historical contracts remain unchanged.
 
 ## Validation and repository boundaries
 
