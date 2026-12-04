@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -20,6 +22,65 @@ BODY = b"---\njobs: {check: {runs-on: ubuntu-24.04}}\n"
 SHA = hashlib.sha1(
     b"blob " + str(len(BODY)).encode() + b"\0" + BODY, usedforsecurity=False
 ).hexdigest()
+COMPARE = f"compare/{BASE}...{TESTED}?per_page=100"
+
+
+def tree_digest(rows: list[dict[str, str]]) -> str:
+    body = b"".join(
+        f"{row['mode'].lstrip('0')} {row['path']}\0".encode() + bytes.fromhex(row["sha"])
+        for row in sorted(
+            rows, key=lambda row: row["path"] + ("/" if row["type"] == "tree" else "")
+        )
+    )
+    return hashlib.sha1(f"tree {len(body)}\0".encode() + body, usedforsecurity=False).hexdigest()
+
+
+def saturated_fixture() -> tuple[dict[str, dict[str, Any]], list[str]]:
+    def blob(path: str, mode: str = "100644") -> dict[str, str]:
+        return {"path": path, "type": "blob", "mode": mode, "sha": SHA}
+
+    additions = [f"new-{index:03}" for index in range(297)]
+    before = [blob("delete"), blob("mode"), blob("old"), blob("nested.txt")]
+    nested = [blob("é")]
+    after = [
+        blob("mode", "100755"),
+        blob("renamed"),
+        blob("nested.txt"),
+        {"path": "nested", "type": "tree", "mode": "040000", "sha": tree_digest(nested)},
+        *(blob(path) for path in additions),
+    ]
+    roots = tree_digest(before), tree_digest(after)
+    recursive = [*after, {**nested[0], "path": "nested/é"}]
+    docs = {
+        COMPARE: {
+            "url": f"https://api.github.com/repos/Strukturpiloten/boxferry/compare/{BASE}...{TESTED}",
+            "base_commit": {"sha": BASE},
+            "merge_base_commit": {"sha": BASE},
+            "status": "ahead",
+            "ahead_by": 1,
+            "behind_by": 0,
+            "files": [
+                *({"filename": path, "status": "added", "sha": SHA} for path in additions),
+                {"filename": "mode", "status": "modified", "sha": SHA},
+                {"filename": "delete", "status": "removed", "sha": SHA},
+                {
+                    "filename": "renamed",
+                    "previous_filename": "old",
+                    "status": "renamed",
+                    "sha": SHA,
+                },
+            ],
+        },
+        f"git/commits/{BASE}": {"sha": BASE, "tree": {"sha": roots[0]}},
+        f"git/trees/{roots[0]}?recursive=1": {"sha": roots[0], "truncated": False, "tree": before},
+        f"git/commits/{TESTED}": {"sha": TESTED, "tree": {"sha": roots[1]}},
+        f"git/trees/{roots[1]}?recursive=1": {
+            "sha": roots[1],
+            "truncated": False,
+            "tree": recursive,
+        },
+    }
+    return docs, sorted([*additions, "mode", "delete", "old", "renamed", "nested/é"])
 
 
 class Reads:
@@ -131,6 +192,159 @@ class DependencySnapshots(unittest.TestCase):
         with self.assertRaises(subject.AcquisitionError):
             subject.changed_paths("main", TESTED, self.reads.json)
         self.assertEqual(self.reads.calls, [])
+
+    def test_saturated_comparison_uses_only_bound_trees_and_reports_complete_leaf_delta(
+        self,
+    ) -> None:
+        docs, expected = saturated_fixture()
+        api = eligibility.GitHub("Strukturpiloten/boxferry", "unused")
+        candidate = eligibility.Candidate(BASE, TESTED, 1, "c" * 40, "user", "User", "pull_request")
+        with patch.object(api, "get", side_effect=docs.__getitem__) as read:
+            self.assertEqual(eligibility.changed_paths(api, candidate), expected)
+        self.assertEqual([call.args[0] for call in read.call_args_list], list(docs))
+        self.assertEqual(len(expected), 302)
+        docs[COMPARE]["files"].pop()
+        with patch.object(api, "get", side_effect=docs.__getitem__) as read:
+            self.assertEqual(len(eligibility.changed_paths(api, candidate)), 299)
+        read.assert_called_once_with(COMPARE)
+
+    def test_reported_copy_source_survives_the_comparison_cap(self) -> None:
+        docs, delta = saturated_fixture()
+        copied = {
+            "filename": "new-000",
+            "status": "copied",
+            "sha": SHA,
+            "previous_filename": "nested.txt",
+        }
+        files = docs[COMPARE]["files"]
+        files[0] = copied
+        withheld = files.pop(1)
+        api = eligibility.GitHub("Strukturpiloten/boxferry", "unused")
+        candidate = eligibility.Candidate(BASE, TESTED, 1, "c" * 40, "user", "User", "pull_request")
+
+        self.assertEqual(len(files), 299)
+        expected = {*delta, "nested.txt"}
+        with patch.object(api, "get", side_effect=docs.__getitem__) as read:
+            self.assertEqual(
+                eligibility.changed_paths(api, candidate),
+                sorted(expected - {"new-001", "nested/é"}),
+            )
+        read.assert_called_once_with(COMPARE)
+
+        files.insert(1, withheld)
+        self.assertEqual(len(files), 300)
+        with patch.object(api, "get", side_effect=docs.__getitem__) as read:
+            self.assertEqual(eligibility.changed_paths(api, candidate), sorted(expected))
+        self.assertEqual([call.args[0] for call in read.call_args_list], list(docs))
+
+        files[0] = {**copied, "previous_filename": "not-in-base"}
+        with (
+            patch.object(api, "get", side_effect=docs.__getitem__),
+            self.assertRaisesRegex(
+                eligibility.EligibilityError, "disagrees with its immutable trees"
+            ),
+        ):
+            eligibility.changed_paths(api, candidate)
+
+    def test_saturated_comparison_refuses_bad_ancestry_or_rows_before_any_tree_read(self) -> None:
+        docs, _ = saturated_fixture()
+        original = docs[COMPARE]
+        for override in (
+            {"status": "diverged"},
+            {"status": None},
+            {"url": None},
+            {"url": original["url"].replace(TESTED, "f" * 40)},
+            {"behind_by": False},
+            {"behind_by": 1},
+            {"ahead_by": 0},
+            {"base_commit": {"sha": TESTED}},
+            {"merge_base_commit": {"sha": TESTED}},
+            {"files": [*original["files"], original["files"][0]]},
+        ):
+            with self.subTest(override=list(override)):
+                with patch.object(
+                    self.reads, "json", return_value={**original, **override}
+                ) as read:
+                    with self.assertRaises(subject.AcquisitionError):
+                        subject.changed_paths(BASE, TESTED, self.reads.json)
+                read.assert_called_once_with(COMPARE)
+        for last in (
+            None,
+            {**original["files"][0]},
+            {**original["files"][-1], "filename": "../foreign"},
+            {**original["files"][-1], "previous_filename": "../foreign"},
+            {**original["files"][-1], "previous_filename": "renamed"},
+            {**original["files"][-1], "status": "added"},
+            {**original["files"][-1], "sha": "wrong"},
+        ):
+            with self.subTest(last=last):
+                with patch.object(
+                    self.reads,
+                    "json",
+                    return_value={**original, "files": [*original["files"][:-1], last]},
+                ) as read:
+                    with self.assertRaises(subject.AcquisitionError):
+                        subject.changed_paths(BASE, TESTED, self.reads.json)
+                read.assert_called_once_with(COMPARE)
+
+    def test_saturated_comparison_refuses_incomplete_or_inconsistent_inventories(self) -> None:
+        docs, _ = saturated_fixture()
+        last = next(reversed(docs))
+        after = docs[last]["tree"]
+        for override in (
+            {"truncated": True},
+            {"truncated": 0},
+            {"sha": "f" * 40},
+            {"tree": after[:-1]},  # An omitted leaf even with truncated=false.
+            {"tree": [row for row in after if row["path"] != "nested"]},
+            {"tree": [*after, after[-1]]},
+            {"tree": [*after[:-1], {**after[-1], "path": "nested/../escape"}]},
+            {"tree": [*after[:-1], {**after[-1], "mode": "160000"}]},
+            {"tree": [*after[:-1], {**after[-1], "sha": "f" * 40}]},
+        ):
+            read = {**docs, last: {**docs[last], **override}}.__getitem__
+            with self.subTest(override=list(override)), self.assertRaises(subject.AcquisitionError):
+                subject.changed_paths(BASE, TESTED, read)
+        with (
+            patch.object(subject, "MAX_TREE_ENTRIES", 300),
+            self.assertRaisesRegex(subject.AcquisitionError, "incomplete, truncated or unbound"),
+        ):
+            subject.changed_paths(BASE, TESTED, docs.__getitem__)
+        for revision in BASE, TESTED:
+            commit = f"git/commits/{revision}"
+            for override in ({"sha": "f" * 40}, {"tree": None}, {"tree": {"sha": "branch"}}):
+                read = {**docs, commit: {**docs[commit], **override}}.__getitem__
+                with (
+                    self.subTest(revision=revision, override=override),
+                    self.assertRaisesRegex(subject.AcquisitionError, "exact commit"),
+                ):
+                    subject.changed_paths(BASE, TESTED, read)
+        altered = deepcopy(docs)
+        for override in (
+            {"sha": "f" * 40},
+            {"previous_filename": "nested.txt"},
+        ):
+            altered[COMPARE]["files"][-1] = {**docs[COMPARE]["files"][-1], **override}
+            with (
+                self.subTest(override=override),
+                self.assertRaisesRegex(subject.AcquisitionError, "disagrees"),
+            ):
+                subject.changed_paths(BASE, TESTED, altered.__getitem__)
+
+    def test_saturated_wrapper_propagates_the_same_budget_refusal_without_retry(self) -> None:
+        docs, _ = saturated_fixture()
+        api = eligibility.GitHub("Strukturpiloten/boxferry", "unused")
+        candidate = eligibility.Candidate(BASE, TESTED, 1, "c" * 40, "user", "User", "pull_request")
+        api.requests = 499
+        with patch.object(eligibility, "build_opener") as open_api:
+            response = open_api.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = json.dumps(docs[COMPARE]).encode()
+            with self.assertRaisesRegex(
+                eligibility.EligibilityError, "metadata request/time budget"
+            ):
+                eligibility.changed_paths(api, candidate)
+        self.assertEqual(open_api.call_count, 1)
+        self.assertEqual(api.requests, 501)
 
     def test_missing_mismatched_oversize_and_nonregular_promised_blobs_refuse(self) -> None:
         for body in (None, b"tampered", b"x" * (2 * 1024 * 1024 + 1)):
@@ -247,7 +461,7 @@ class DependencySnapshots(unittest.TestCase):
                 if isinstance(node, ast.Import)
                 for alias in node.names
             },
-            {"re"},
+            {"hashlib", "re"},
         )
 
 

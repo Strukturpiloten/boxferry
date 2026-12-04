@@ -1257,8 +1257,11 @@ class EligibilityTests(unittest.TestCase):
         self.assertEqual(
             subject.changed_paths(self.api, self.candidate), ["Cargo.lock", "old.lock"]
         )
-        self.api.responses[path]["files"] = [{"filename": "Cargo.lock"}] * 300
+        self.api.responses[path]["files"] = [{"filename": "Cargo.lock"}] * 301
         with self.assertRaisesRegex(subject.EligibilityError, "truncated"):
+            subject.changed_paths(self.api, self.candidate)
+        self.api.responses[path]["files"].pop()
+        with self.assertRaisesRegex(subject.EligibilityError, "base ancestry"):
             subject.changed_paths(self.api, self.candidate)
 
     def contents(self, path: str, head: str, raw: bytes) -> None:
