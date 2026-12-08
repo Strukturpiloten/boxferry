@@ -56,6 +56,14 @@ A user may authorize work in another repository for a task. Apply that authoriza
 
 Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and branch protections are satisfied. The worker then uses the normal protected merge process with an exact-head safeguard and reports the actual merge result. Publishing a release, deploying, and merging a release or deployment pull request require an explicit user request.
 
+## Synchronizing the default branch
+
+At the start of repository work, the assigned integration worker identifies the canonical upstream and its default branch, then fetches the latest default-branch commit. Use that fetched commit for comparisons and as the base for new work unless the task calls for a different revision.
+
+Fast-forward the local default branch when its checkout is clean and its history permits it. Verify that the local branch and the fetched upstream branch point to the same commit. If the checkout has local edits or the branch has unpublished or divergent commits, preserve that work, report the difference, and use the fetched upstream commit for review.
+
+After verifying a task-related merge, fetch and repeat the synchronization. Report the resulting local commit or the condition that prevented the update.
+
 ## Formatting and linting before commits
 
 Run the repository’s formatter and linter after the final edit and before every commit, including documentation-only and configuration-only commits. In BoxFerry, use `./scripts/format-lint.sh --fix` to apply corrections and `./scripts/format-lint.sh --check` to verify the final result.
