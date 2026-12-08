@@ -56,6 +56,14 @@ A user may authorize work in another repository for a task. Apply that authoriza
 
 Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and branch protections are satisfied. The worker then uses the normal protected merge process with an exact-head safeguard and reports the actual merge result. Publishing a release, deploying, and merging a release or deployment pull request require an explicit user request.
 
+## Formatting and linting before commits
+
+Run the repository’s formatter and linter after the final edit and before every commit, including documentation-only and configuration-only commits. In BoxFerry, use `./scripts/format-lint.sh --fix` to apply corrections and `./scripts/format-lint.sh --check` to verify the final result.
+
+Review formatter changes before staging. Keep the staged diff within the assignment and preserve unrelated edits. The integration worker may commit only after formatting and linting pass on the final content. Any later edit requires a fresh check.
+
+Run the repository’s complete validation separately when the task requires it.
+
 ## Validation and completion
 
 Workers run checks appropriate to their changes and report exact failures and unverified outcomes. Use the repository's documented complete checks when the task requires them. Reviewers assess the original requirements and independent evidence. If a check fails or an agent is blocked, report the cause and completed work to the parent and preserve the evidence.
