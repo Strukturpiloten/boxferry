@@ -2,13 +2,41 @@
 
 The [Docker consumer bridge](decisions/0078-trusted-docker-consumer-validation.md)
 requires offline source-custody/current-attempt/cleanup controls, not native
-acceptance. Complete gates remain mandatory.
+acceptance.
 
-Run the complete deterministic gate before every pull request:
+## Local validation before a pull request
+
+Before opening or updating a PR, identify the canonical upstream and refresh its default branch
+as described in [AGENTS.md](../AGENTS.md#synchronizing-the-default-branch). For the standard BoxFerry
+checkout, `origin` is the canonical remote and `main` is its default branch. From the repository
+root, use the same fetched commit for planning and execution:
 
 ```console
-./scripts/check-all.sh
+git fetch origin main
+base_sha=$(git rev-parse FETCH_HEAD)
+python3 scripts/shared-ci.py plan --event local --base-ref "$base_sha"
+python3 scripts/shared-ci.py run-local --base-ref "$base_sha"
 ```
+
+The versioned planner evaluates the full candidate diff from its merge base with the refreshed
+default branch. It includes committed branch changes, staged and unstaged edits, and untracked
+files. Inspect the plan and run its selected commands on the final content. Rerun selection and
+validation after an edit.
+
+- Recognized prose runs the repository file checks and offline link checks. Executable
+  documentation adds the CLI documentation-example tests.
+- BoxFerry Rust source and every full plan run the complete local gate,
+  `./scripts/check-all.sh --check`. The conservative full fallback covers policy, classifier,
+  dependency, unknown, and unsafe changes and missing comparisons.
+- The narrow allowlist does not include `AGENTS.md`. A PR that touches it requires the complete
+  local gate, even if every changed file is Markdown. A file suffix alone grants no exemption.
+
+Formatting and linting before every commit remain required under
+[AGENTS.md](../AGENTS.md#formatting-and-linting-before-commits). Main, manual, and release hosted
+validation remain complete, as does local pre-publication validation. Protected `Required CI`
+validates the reviewed exact candidate against trusted policy and accepts only successful selected
+jobs and explicitly planned skips. Local results do not replace branch protection or release
+evidence. See [ADR 0092](decisions/0092-shared-development-automation.md).
 
 ## Test layers and independent scenarios
 

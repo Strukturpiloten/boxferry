@@ -1,10 +1,20 @@
 # Agent collaboration
 
+## Start here
+
+Use the [documentation map](docs/README.md) to find the guidance for your task. Before changing code, read the [architecture](docs/architecture.md) and relevant [ADRs](docs/decisions/README.md). Read the scoped `AGENTS.md` files that apply to the paths you will change.
+
 ## Architect
 
 The main agent is the architect and project manager, using `gpt-6.2-sol` with `xhigh` reasoning. The architect interprets the user's request, defines the desired outcome and task boundaries, and assigns workers with clear responsibilities and expected evidence. The architect coordinates dependencies, evaluates architecture tradeoffs, and makes project decisions within the user's instructions.
 
 Delegate research, diagnosis, implementation, fixes, validation, and operational work to workers. The architect's own work is coordination, review, decisions, and communication. The architect reviews the actual deliverables and supporting evidence against the user's requirements, returns gaps to workers, and communicates the result to the user. The architect does not perform Git or GitHub writes. When the requested task is complete, the architect stops. Follow an explicit request to stop or limit the task.
+
+## Waiting for workers
+
+After dispatching workers, the architect may continue any review, coordination, or decision work that can proceed independently. When the next action depends on a worker report or user input, end the current turn with a brief status update. Name the pending result and the decision or action it will unblock.
+
+Assigned workers own monitoring of CI and long-running commands. The architect must yield the turn while waiting, without sleep timers or polling loops. Resume when Orca delivers a worker report or the user provides input. The overall task remains open until the requested outcome is verified or the user asks to stop.
 
 ## Workers and subagents
 
@@ -12,12 +22,12 @@ A worker owns its assigned task and reports its changes, checks, evidence, and u
 
 Choose a model and reasoning level suited to the assignment. The following options apply to workers and subagents.
 
-| Model | Reasoning levels |
-| --- | --- |
-| `gpt-6.2-sol` | `medium`, `high`, `xhigh` |
+| Model           | Reasoning levels          |
+| --------------- | ------------------------- |
+| `gpt-6.2-sol`   | `medium`, `high`, `xhigh` |
 | `gpt-6.1-terra` | `medium`, `high`, `xhigh` |
-| `gpt-6-luna` | `medium`, `high`, `xhigh` |
-| `gpt-6.2-astra` | `high`, `xhigh` |
+| `gpt-6-luna`    | `medium`, `high`, `xhigh` |
+| `gpt-6.2-astra` | `high`, `xhigh`           |
 
 The architect may assign a bounded exceptional problem to a `gpt-6.2-astra` worker only when the problem is very hard and other eligible models have attempted and failed to solve it. Record the attempts and why Astra is needed. The Sol architect reviews the result.
 
@@ -27,8 +37,8 @@ Respect the session's actual concurrency and tool limits across the whole agent 
 
 This default is a proposal and does not activate an agent profile.
 
-| Role | Proposed default | Responsibility |
-| --- | --- | --- |
+| Role                 | Proposed default      | Responsibility                                                                                          |
+| -------------------- | --------------------- | ------------------------------------------------------------------------------------------------------- |
 | `integration_worker` | `gpt-6.2-sol`, `high` | Assigned Git and GitHub writes, including issues, branches, commits, pushes, pull requests, and merges. |
 
 Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment. Implementation workers edit their assigned source. Reviewers and verifiers retain independence when assessing changes and validation.
@@ -50,8 +60,44 @@ A user may authorize work in another repository for a task. Apply that authoriza
 
 Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and branch protections are satisfied. The worker then uses the normal protected merge process with an exact-head safeguard and reports the actual merge result. Publishing a release, deploying, and merging a release or deployment pull request require an explicit user request.
 
+## Synchronizing the default branch
+
+At the start of repository work, the assigned integration worker identifies the canonical upstream and its default branch, then fetches the latest default-branch commit. Use that fetched commit for comparisons and as the base for new work unless the task calls for a different revision.
+
+Fast-forward the local default branch when its checkout is clean and its history permits it. Verify that the local branch and the fetched upstream branch point to the same commit. If the checkout has local edits or the branch has unpublished or divergent commits, preserve that work, report the difference, and use the fetched upstream commit for review.
+
+After verifying a task-related merge, fetch and repeat the synchronization. Report the resulting local commit or the condition that prevented the update.
+
+## Formatting and linting before commits
+
+Run the repository’s formatter and linter after the final edit and before every commit, including documentation-only and configuration-only commits. In BoxFerry, use `./scripts/format-lint.sh --fix` to apply corrections and `./scripts/format-lint.sh --check` to verify the final result.
+
+Review formatter changes before staging. Keep the staged diff within the assignment and preserve unrelated edits. The integration worker may commit only after formatting and linting pass on the final content. Any later edit requires a fresh check.
+
+Before opening or updating a PR, follow the [local validation selection policy](docs/testing.md#local-validation-before-a-pull-request).
+
 ## Validation and completion
 
-Workers run checks appropriate to their changes and report exact failures and unverified outcomes. Use the repository's documented complete checks when the task requires them. Reviewers assess the original requirements and independent evidence. If a check fails or an agent is blocked, report the cause and completed work to the parent and preserve the evidence.
+The assigned worker runs validation. Record the checked commit or source snapshot, commands and results, CI and artifact links or paths, and any unverified outcomes. For reruns, identify the original attempt and the attempt that produced the reported evidence. If a check fails or work is blocked, preserve the evidence and report the cause and completed work to the parent.
+
+The architect reviews the actual deliverables and evidence against the user's requirements. Independent reviewers assess the requirements and evidence within their assignment. Before committing or pushing, the integration worker verifies that the exact content matches the reviewed changes and validation evidence. For an authorized merge, the integration worker follows the safeguards in [Repository and GitHub scope](#repository-and-github-scope).
 
 A review-only assignment ends after the review and report. Monitoring, merging, and further changes require inclusion in the user's requested outcome.
+
+### Check-only verification
+
+Default routine check and monitoring assignments to `gpt-6-luna` with `medium` reasoning. The implementation worker gives the verifier the exact checkout, frozen source snapshot, commands, shared execution constraints, and expected evidence. The implementation worker yields once there is no independent work left.
+
+The verifier runs the assigned commands without editing tracked files. A writer applies formatting fixes. The verifier runs formatting and linting in check mode. The verifier reports the exact commands, results, exit statuses, first failure if any, and evidence to the assigning or implementation worker and the architect.
+
+The implementation owner diagnoses failures or makes fixes and commissions fresh checks after edits. Independent review remains a separate assignment.
+
+## Temporary data and worktree cleanup
+
+At the end of its assignment, each worker removes the temporary files, disposable checkouts, and regeneratable build outputs it created and no longer needs. Preserve logs, artifacts, and source needed for review or follow-up, and include their paths in the handoff.
+
+When asked to clean up older data, inspect each candidate for active use, recoverability, and references from other work. Remove only verified disposable data. Report uncertain paths with their size and the reason they were kept.
+
+The assigned integration worker handles Git worktree cleanup. Before removing a worktree, verify that it is inactive, that the worktree and index are clean, and that any local commits are preserved. For merged PRs, confirm that the worktree’s exact head was included in the merge, including squash merges. Use Git or Orca’s worktree removal command and verify the remaining registrations afterward.
+
+Report what was removed, how much space was recovered when measurable, and what still needs attention.

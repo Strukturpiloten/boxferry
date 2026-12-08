@@ -15,7 +15,7 @@ same set of checks into more jobs would not lower total runner work or make a sm
 machine more usable. Public documentation also contains executable CLI examples, so a broad
 Markdown exemption would lose real behavior coverage.
 
-## Decision
+## Original decision
 
 Use a single versioned, repository-owned validation plan for local feedback and pull-request job
 selection. The initial reduced plans cover public prose and public executable documentation.
@@ -48,6 +48,21 @@ removed; no macOS runner or hardware is required. This does not alter Linux CLI 
 use through WSL2, defensive platform guards, or handling of Windows-authored input. macOS
 client-side compatibility remains an intention without tested evidence. Compiling components on
 other platforms is incidental and unverified, not a new support claim.
+
+## Amendment to local pre-PR validation
+
+The original decision required a complete local run before every PR. Before opening or updating
+a PR, agents now follow the [local validation selection policy](../testing.md#local-validation-before-a-pull-request)
+on the full candidate diff against the refreshed canonical default branch. The versioned planner
+selects file and link checks for recognized prose and adds example checks for executable docs.
+BoxFerry Rust source and full plans still run the complete local gate, including policy,
+dependency, unknown, and unsafe changes. `AGENTS.md` stays outside the narrow allowlist.
+
+This amendment changes local pre-PR selection only. [ADR 0092](0092-shared-development-automation.md)
+governs shared orchestration, trusted policy and exact tested candidate identity, and protected
+`Required CI`. Main, manual, and release hosted validation remain complete, as does local
+pre-publication validation. The separate formatting and linting requirement still applies before
+every commit.
 
 ## Consequences and alternatives
 

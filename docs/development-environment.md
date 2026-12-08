@@ -81,17 +81,18 @@ For cleanup without tests:
 The matching VS Code task performs no validation. Clippy defaults to two jobs;
 `BOXFERRY_LINT_JOBS=1` reduces contention. `--check` avoids source formatting.
 
-`python3 scripts/shared-ci.py run-local` selects development feedback;
-`python3 scripts/shared-ci.py plan --event local` previews it. Known impacts select their union; policy, classifier,
-unknown and unsafe changes remain complete. [Rollout #549](https://github.com/Strukturpiloten/boxferry/issues/549)
-still requires per-repository acceptance. Focused feedback never replaces:
+Run formatting and linting after the final edit and before each commit. Before opening or
+updating a PR, follow the [local validation selection policy](testing.md#local-validation-before-a-pull-request).
+[Rollout #549](https://github.com/Strukturpiloten/boxferry/issues/549) still requires per-repository
+acceptance. When the policy selects the complete gate, use:
 
 ```console
-./scripts/check-all.sh
+./scripts/check-all.sh --check
 ```
 
-The default gate formats; `--check` runs without source formatting. Any edit invalidates
-its result. Preserve [API baseline evidence](decisions/0096-development-and-published-api-baselines.md)
+The default gate formats. Check mode runs without source formatting. Any edit invalidates
+the result for the prior content. For a complete run, preserve
+[API baseline evidence](decisions/0096-development-and-published-api-baselines.md)
 and `target/api-baseline-local.json`.
 
 ## CI image qualification
@@ -116,10 +117,13 @@ supersedes the earlier local private-store/PID controls. Historical failed store
 
 ## Issue-to-PR contribution workflow
 
-The fail-closed `Required CI` check must pass before merge. See [AGENTS.md](../AGENTS.md)
-for the complete agent Git and GitHub workflow: agents must complete the local gate before
-committing, pushing, or opening a PR. Independent verifiers do not edit source; the primary
-owns the final gate and standing-authorized merges.
+The implementation worker delegates routine checks, including check-mode formatting and linting,
+to a [check-only verifier](../AGENTS.md#check-only-verification), defaulting to `gpt-6-luna` with
+`medium` reasoning. The verifier returns evidence to the assigning worker and architect. The
+implementation worker owns fixes and requests fresh checks after edits. The architect reviews
+the diff and evidence. The integration worker verifies the exact content and checks before
+committing or pushing and follows the repository's merge safeguards for authorized merges.
+The fail-closed `Required CI` check must pass on the reviewed candidate before merge.
 
 ## GitHub authentication and agents
 
