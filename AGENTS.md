@@ -1,5 +1,9 @@
 # Agent collaboration
 
+## Start here
+
+Use the [documentation map](docs/README.md) to find the guidance for your task. Before changing code, read the [architecture](docs/architecture.md) and relevant [ADRs](docs/decisions/README.md). Read the scoped `AGENTS.md` files that apply to the paths you will change.
+
 ## Architect
 
 The main agent is the architect and project manager, using `gpt-6.2-sol` with `xhigh` reasoning. The architect interprets the user's request, defines the desired outcome and task boundaries, and assigns workers with clear responsibilities and expected evidence. The architect coordinates dependencies, evaluates architecture tradeoffs, and makes project decisions within the user's instructions.
@@ -70,11 +74,13 @@ Run the repository’s formatter and linter after the final edit and before ever
 
 Review formatter changes before staging. Keep the staged diff within the assignment and preserve unrelated edits. The integration worker may commit only after formatting and linting pass on the final content. Any later edit requires a fresh check.
 
-Run the repository’s complete validation separately when the task requires it.
+Before opening or updating a PR, follow the [local validation selection policy](docs/testing.md#local-validation-before-a-pull-request).
 
 ## Validation and completion
 
-Workers run checks appropriate to their changes and report exact failures and unverified outcomes. Use the repository's documented complete checks when the task requires them. Reviewers assess the original requirements and independent evidence. If a check fails or an agent is blocked, report the cause and completed work to the parent and preserve the evidence.
+The assigned worker runs validation. Record the checked commit or source snapshot, commands and results, CI and artifact links or paths, and any unverified outcomes. For reruns, identify the original attempt and the attempt that produced the reported evidence. If a check fails or work is blocked, preserve the evidence and report the cause and completed work to the parent.
+
+The architect reviews the actual deliverables and evidence against the user's requirements. Independent reviewers assess the requirements and evidence within their assignment. Before pushing, the integration worker verifies that the exact content to be pushed matches the reviewed changes and validation evidence. For an authorized merge, the integration worker follows the safeguards in [Repository and GitHub scope](#repository-and-github-scope).
 
 A review-only assignment ends after the review and report. Monitoring, merging, and further changes require inclusion in the user's requested outcome.
 
