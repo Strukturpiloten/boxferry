@@ -18,12 +18,12 @@ A worker owns its assigned task and reports its changes, checks, evidence, and u
 
 Choose a model and reasoning level suited to the assignment. The following options apply to workers and subagents.
 
-| Model | Reasoning levels |
-| --- | --- |
-| `gpt-6.2-sol` | `medium`, `high`, `xhigh` |
+| Model           | Reasoning levels          |
+| --------------- | ------------------------- |
+| `gpt-6.2-sol`   | `medium`, `high`, `xhigh` |
 | `gpt-6.1-terra` | `medium`, `high`, `xhigh` |
-| `gpt-6-luna` | `medium`, `high`, `xhigh` |
-| `gpt-6.2-astra` | `high`, `xhigh` |
+| `gpt-6-luna`    | `medium`, `high`, `xhigh` |
+| `gpt-6.2-astra` | `high`, `xhigh`           |
 
 The architect may assign a bounded exceptional problem to a `gpt-6.2-astra` worker only when the problem is very hard and other eligible models have attempted and failed to solve it. Record the attempts and why Astra is needed. The Sol architect reviews the result.
 
@@ -33,8 +33,8 @@ Respect the session's actual concurrency and tool limits across the whole agent 
 
 This default is a proposal and does not activate an agent profile.
 
-| Role | Proposed default | Responsibility |
-| --- | --- | --- |
+| Role                 | Proposed default      | Responsibility                                                                                          |
+| -------------------- | --------------------- | ------------------------------------------------------------------------------------------------------- |
 | `integration_worker` | `gpt-6.2-sol`, `high` | Assigned Git and GitHub writes, including issues, branches, commits, pushes, pull requests, and merges. |
 
 Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment. Implementation workers edit their assigned source. Reviewers and verifiers retain independence when assessing changes and validation.
