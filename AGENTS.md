@@ -6,6 +6,12 @@ The main agent is the architect and project manager, using `gpt-6.2-sol` with `x
 
 Delegate research, diagnosis, implementation, fixes, validation, and operational work to workers. The architect's own work is coordination, review, decisions, and communication. The architect reviews the actual deliverables and supporting evidence against the user's requirements, returns gaps to workers, and communicates the result to the user. The architect does not perform Git or GitHub writes. When the requested task is complete, the architect stops. Follow an explicit request to stop or limit the task.
 
+## Waiting for workers
+
+After dispatching workers, the architect may continue any review, coordination, or decision work that can proceed independently. When the next action depends on a worker report or user input, end the current turn with a brief status update. Name the pending result and the decision or action it will unblock.
+
+Assigned workers own monitoring of CI and long-running commands. The architect must yield the turn while waiting, without sleep timers or polling loops. Resume when Orca delivers a worker report or the user provides input. The overall task remains open until the requested outcome is verified or the user asks to stop.
+
 ## Workers and subagents
 
 A worker owns its assigned task and reports its changes, checks, evidence, and unresolved issues to its parent. Workers may create subagents and assign them bounded work within the worker's own scope and permissions. A subagent may delegate another bounded part under the same conditions. Each parent remains accountable for the work it delegates and reviews its results.
@@ -55,3 +61,13 @@ Before directing the assigned integration worker to merge, the architect reviews
 Workers run checks appropriate to their changes and report exact failures and unverified outcomes. Use the repository's documented complete checks when the task requires them. Reviewers assess the original requirements and independent evidence. If a check fails or an agent is blocked, report the cause and completed work to the parent and preserve the evidence.
 
 A review-only assignment ends after the review and report. Monitoring, merging, and further changes require inclusion in the user's requested outcome.
+
+## Temporary data and worktree cleanup
+
+At the end of its assignment, each worker removes the temporary files, disposable checkouts, and regeneratable build outputs it created and no longer needs. Preserve logs, artifacts, and source needed for review or follow-up, and include their paths in the handoff.
+
+When asked to clean up older data, inspect each candidate for active use, recoverability, and references from other work. Remove only verified disposable data. Report uncertain paths with their size and the reason they were kept.
+
+The assigned integration worker handles Git worktree cleanup. Before removing a worktree, verify that it is inactive, that the worktree and index are clean, and that any local commits are preserved. For merged PRs, confirm that the worktree’s exact head was included in the merge, including squash merges. Use Git or Orca’s worktree removal command and verify the remaining registrations afterward.
+
+Report what was removed, how much space was recovered when measurable, and what still needs attention.
