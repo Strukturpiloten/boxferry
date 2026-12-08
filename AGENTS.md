@@ -1,75 +1,41 @@
-# Repository guidance for coding agents
+# Agent collaboration
 
-## Read before changing code
+## Architect
 
-Read `README.md`, `docs/architecture.md`, and the [decision index](docs/decisions/). Read relevant
-ADRs; add or supersede any contradicted accepted ADR in the same change. Also read:
+The main agent is the architect and project manager, using `gpt-6.2-sol` with `xhigh` reasoning. The architect interprets the user's request, defines the desired outcome and task boundaries, and assigns workers with clear responsibilities and expected evidence. The architect coordinates dependencies, evaluates architecture tradeoffs, and makes project decisions within the user's instructions.
 
-- Public API: `docs/api-stability.md`, owning Rustdoc.
-- Tests/fixtures: `docs/testing.md`, `fixtures/README.md`.
-- Dependencies/tools: `docs/dependency-policy.md`.
-- Workflows/shared tasks: `docs/releasing.md`, `docs/dependency-policy.md`.
-- Platform behavior: `docs/platform-support.md`.
-- Public docs: `docs/README.md`, relevant `docs/public/` page.
-- Local setup/submission: `docs/development-environment.md`.
+Delegate research, diagnosis, implementation, fixes, validation, and operational work to workers. The architect's own work is coordination, review, decisions, and communication. The architect reviews the actual deliverables and supporting evidence against the user's requirements, returns gaps to workers, and communicates the result to the user. The architect does not perform Git or GitHub writes. When the requested task is complete, the architect stops. Follow an explicit request to stop or limit the task.
 
-## Product boundaries
+## Workers and subagents
 
-- BoxFerry owns orchestration, neutral model, semantic adapters, loss policy, diagnostics, CLI;
-  ComposeLens, PodmanLens, and QuadletLens own native formats and cannot depend on BoxFerry.
-- All inputs use an importer and the neutral model; all outputs use an exporter, including
-  same-format routes.
-- Podman acquisition is explicit, read-only. Never apply output, invoke generated commands, deploy,
-  or send mutating runtime requests.
-- Docker and Kubernetes remain deferred; do not add placeholder adapters.
+A worker owns its assigned task and reports its changes, checks, evidence, and unresolved issues to its parent. Workers may create subagents and assign them bounded work within the worker's own scope and permissions. A subagent may delegate another bounded part under the same conditions. Each parent remains accountable for the work it delegates and reviews its results.
 
-Implement from scratch; never copy or mechanically translate oracle source. Record external oracle
-version, command, provenance, license, and redistribution status.
+Choose a model and reasoning level suited to the assignment. The following options apply to workers and subagents.
 
-## Engineering rules
+| Model | Reasoning levels |
+| --- | --- |
+| `gpt-6.2-sol` | `medium`, `high`, `xhigh` |
+| `gpt-6.1-terra` | `medium`, `high`, `xhigh` |
+| `gpt-6-luna` | `medium`, `high`, `xhigh` |
+| `gpt-6.2-astra` | `high`, `xhigh` |
 
-- Neutral types: `boxferry-model`; planning: `boxferry-engine`; mappings: adapter crates;
-  presentation/file writes: facade. Keep the facade CLI-independent and native types out of the
-  neutral model.
-- Never silently discard configuration: non-exact decisions need structured outcomes and actionable
-  diagnostics. Treat input as fallible; retain source evidence, explicit target versions, and default
-  redaction of protected values.
-- Test positive, failure, unsupported, and version-boundary behavior changes. Update machine
-  capability evidence rather than duplicating it in prose.
-- Start complete repository-owned YAML documents with `---` (parser fixtures exempt). Pin GitHub
-  Actions to full commit SHAs with exact release tags in comments.
+The architect may assign a bounded exceptional problem to a `gpt-6.2-astra` worker only when the problem is very hard and other eligible models have attempted and failed to solve it. Record the attempts and why Astra is needed. The Sol architect reviews the result.
 
-## Verification
+Respect the session's actual concurrency and tool limits across the whole agent tree, including descendants. Assign clear file ownership, avoid concurrent writers in one checkout, and preserve unrelated work. Coordinate resource-intensive validation so it does not conflict with other active work.
 
-Rust 2024; MSRV 1.98.1. Focused `ci-*` aliases: `.cargo/config.toml`.
-`./scripts/format-lint.sh --fix` formats and lints without tests; it is not validation evidence.
-Run `./scripts/check-all.sh` after the final edit. Never weaken lints or substitute focused checks
-for the complete pre-publication gate.
+## Proposed integration worker default
 
-## GitHub issue-to-PR workflow
+This default is a proposal and does not activate an agent profile.
 
-For authorized Git/GitHub work:
+| Role | Proposed default | Responsibility |
+| --- | --- | --- |
+| `integration_worker` | `gpt-6.2-sol`, `high` | Assigned Git and GitHub writes, including issues, branches, commits, pushes, pull requests, and merges. |
 
-1. Inspect status/full diff; preserve unrelated work. Check duplicates; create one focused issue
-   when needed.
-2. Fetch `origin/main`, verify synchronization, create `TheRealBecks/issue<NUMBER>`; complete and
-   review the scoped change.
-3. Run `./scripts/format-lint.sh --fix`, then `./scripts/check-all.sh`. Failure or incomplete
-   completion is a hard gate against commit, push, and pull-request creation; later edits invalidate
-   the run.
-4. Stage explicit paths; run `git diff --cached --check`, review staged diff, make one intentional
-   commit. Push and open a ready PR with `Closes #<NUMBER>`.
-5. Read back the issue, commit, PR, and required checks.
-6. After an authorized, verified merge, synchronize primary `main` with `origin/main`; remove
-   recorded worktrees via `git worktree remove <recorded-path>`, delete the verified merged branch
-   via `git branch --delete --force TheRealBecks/issue<NUMBER>`, run `git worktree prune --verbose`,
-   and read back `git worktree list --porcelain` and `git status --short --branch`. Leave no
-   `target/*-issue*` registrations.
+Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment. Implementation workers edit their assigned source. Reviewers and verifiers retain independence when assessing changes and validation.
 
-## Workspace scope and standing GitHub authorization
+## Repository and GitHub scope
 
-The maintainer grants standing authorization for task-related Git and GitHub work only in these
-workspace repositories:
+The approved standing write scope covers these BoxFerry-related projects, their Lens repositories, and `Strukturpiloten/containers`. The assigned integration worker may create issues, branches, commits and pull requests, push, and merge pull requests for tasks within this scope when those operations are part of the user's requested outcome.
 
 - `Strukturpiloten/boxferry`
 - `Strukturpiloten/compose-lens`
@@ -78,96 +44,14 @@ workspace repositories:
 - `Strukturpiloten/boxferry-website`
 - `Strukturpiloten/docker-lens`
 - `Strukturpiloten/kubernetes-lens`
+- `Strukturpiloten/containers`
 
-Do not work on or modify any repository outside this explicit allowlist, including its issues,
-pull requests, branches, settings, or workflows. An upstream documentation reference is not
-permission to operate on that upstream repository. A newly discovered checkout is not implicitly
-in scope.
+A user may authorize work in another repository for a task. Apply that authorization to the specified task and repository. A later instruction may expand or narrow the scope. Creating issues, pull requests, or merges must serve the requested task, and ordinary in-scope work needs no repeated authorization.
 
-For user-requested work within this scope, the primary agent may create issues, branches, commits,
-pushes, and pull requests and merge verified task-related pull requests without asking for renewed
-approval. This permission does not authorize unrelated backlog work, implementation of
-discussion-only proposals, or expansion of the requested product scope. A later user instruction
-may narrow or revoke this permission.
+Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and branch protections are satisfied. The worker then uses the normal protected merge process with an exact-head safeguard and reports the actual merge result. Publishing a release, deploying, and merging a release or deployment pull request require an explicit user request.
 
-Immediately before merging, read back the exact head commit and verify that the pull request is
-ready, mergeable, independently reviewed, and has every required check successful. Use the normal
-merge method with an exact-head safeguard; never bypass branch protection or use an administrator
-override. Read back the merged state and merge commit, synchronize local `main` with `origin/main`,
-and remove the task's recorded worktrees and verified merged local branches while preserving
-unrelated work.
+## Validation and completion
 
-This standing permission does not authorize releases, publication, deployment operations, or
-merging release/publication/deployment pull requests; those require a separate explicit request.
-The primary agent owns all Git and GitHub writes. Subagents remain within their assigned task and
-checkout and must not perform those writes.
+Workers run checks appropriate to their changes and report exact failures and unverified outcomes. Use the repository's documented complete checks when the task requires them. Reviewers assess the original requirements and independent evidence. If a check fails or an agent is blocked, report the cause and completed work to the parent and preserve the evidence.
 
-Reserve release-worthy Conventional Commit types for product changes; use `docs`, `test`, `ci`,
-`build`, `style`, or `chore` for non-release work.
-
-The primary agent runs this workflow as GPT-6 Sol with `xhigh` reasoning,
-reviewing/verifying every final diff. Worker subagents never execute the Git or GitHub
-writes. The complete gate remains the primary agent's responsibility.
-
-## Workflow and Renovate changes
-
-- GitHub native Docker tests use outer Docker; Podman/Quadlet use Podman. Local development
-  is Podman-only, including Docker guests. Select reviewed backends without fallback;
-  distinguish runner/outer/inner modes. Preserve version evidence/cleanup; follow
-  [ADR 0079](docs/decisions/0079-native-test-runtime-selection.md).
-- Align equivalent local/PR/main/release definitions across BoxFerry, ComposeLens, PodmanLens,
-  QuadletLens, DockerLens, and the website. Identify canonical definitions and all consumers;
-  coordinate updates, validate each consumer, and link justified differences/follow-ups.
-- Reuse shared scripts/actions/workflows; preserve native conformance and thresholds. BoxFerry
-  owns application suites; Lens products must not depend on it.
-- Added/changed software needs explicit versions and supported integrity records: image
-  version tags plus digests; Action/workflow full SHAs plus exact release-tag comments;
-  downloaded-tool versions plus verified checksums; package declarations plus lockfile integrity.
-  Document unavailable-integrity exceptions; never invent checksums or weaken reviewed pins.
-- Added/changed/moved/removed pins or definitions require same-change Renovate ownership,
-  paths/extraction, grouping, approvals, and regression review. Update configuration/consumers
-  together or document verified no-change evidence. Avoid duplicate managers; preserve historical
-  evidence and intentional fixtures. Follow `docs/dependency-policy.md`.
-- Preserve least privilege, exact-candidate evidence, failure propagation, budgets, privacy, and
-  cleanup. Follow `docs/releasing.md`; never claim planned automation is delivered. One passing
-  repository does not prove rollout completion. These rules grant no additional authority.
-
-## Agent roles and verification
-
-Models: [defaults](.codex/config.toml), [roles](.codex/agents/),
-[`presentation_worker`](.codex/agents/presentation-worker.toml) (`gpt-6.1-terra`/`medium`).
-The primary manager always uses `gpt-6-sol` with `xhigh` reasoning. Implementation, specification
-research, and independent review default to `gpt-6.1-sol`/`high`; check-only verification uses
-`gpt-6-luna`/`high`. Use Luna for bounded read-only exploration and Sol for difficult failure diagnosis.
-
-Task-specific subagents may use `gpt-6.1-sol`, `gpt-6.1-terra`, or `gpt-6-luna` with `medium`, `high`, or `xhigh`
-reasoning. Use `gpt-6-astra` only with `xhigh` reasoning for particularly difficult architectural
-questions.
-
-- The manager assigns scoped jobs with contract, repository, checkout and file ownership. The manager
-  personally reviews actual diffs or deliverables and test evidence against requests.
-  Return gaps for correction and communicate decisions.
-- Workers directly perform research, diagnosis, implementation, fixes and tests within assigned scopes.
-- Use up to eight concurrent subagents plus the primary manager (nine agents in total), subject to
-  the session's actual runtime limit. Eight is a ceiling, not a target or eight distinct roles.
-  Do not create nested agents to evade the limit. `agents.max_concurrent_threads_per_session = 8` excludes the primary.
-- Never run two writers in one checkout. Research and review remain read-only.
-- Independent reviewers check original requirements and independent expected results beyond implementation and test agreement.
-- After writing, the verifier runs `./scripts/check-all.sh --check` and reports failures. Never format
-  or edit tracked files. Ignored build artifacts and caches are allowed.
-- Run at most one complete gate or heavy runtime suite at a time across this workspace.
-  The primary owns integration, final complete validation and Git and GitHub writes.
-
-`./scripts/check-all.sh` formats by default; `--check` runs the same complete gate without source
-formatting. `./scripts/format-lint.sh` has the same modes, defaults to `--fix`, caps Clippy at two
-jobs unless `BOXFERRY_LINT_JOBS` is set, and runs no tests. Any edit invalidates complete-gate
-results. Neither mode grants release, publication, or deployment authority.
-
-`scripts/validation-plan.py` provides change-aware development feedback, not publication proof.
-The `Required CI` gate verifies selected jobs and planned skips; agent pre-PR, main, dispatch and
-Release validation remain complete.
-
-## Code discovery
-
-For code discovery, try codebase-memory, then an existing CodeGraph index. Never create an index
-without authorization. Fall back to `rg` and targeted reads; use `rg` first for literals and config.
+A review-only assignment ends after the review and report. Monitoring, merging, and further changes require inclusion in the user's requested outcome.
