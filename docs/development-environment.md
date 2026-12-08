@@ -117,11 +117,13 @@ supersedes the earlier local private-store/PID controls. Historical failed store
 
 ## Issue-to-PR contribution workflow
 
-The assigned worker runs local validation and hands off evidence. The architect reviews the diff
-and evidence. The integration worker verifies the exact content and checks before pushing, and
-follows the repository's merge safeguards for authorized merges. The fail-closed `Required CI`
-check must pass on the reviewed candidate before merge. See [AGENTS.md](../AGENTS.md) for role
-ownership and evidence requirements.
+The implementation worker delegates routine checks, including check-mode formatting and linting,
+to a [check-only verifier](../AGENTS.md#check-only-verification), defaulting to `gpt-6-luna` with
+`medium` reasoning. The verifier returns evidence to the assigning worker and architect. The
+implementation worker owns fixes and requests fresh checks after edits. The architect reviews
+the diff and evidence. The integration worker verifies the exact content and checks before
+committing or pushing and follows the repository's merge safeguards for authorized merges.
+The fail-closed `Required CI` check must pass on the reviewed candidate before merge.
 
 ## GitHub authentication and agents
 

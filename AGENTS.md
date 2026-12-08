@@ -80,9 +80,17 @@ Before opening or updating a PR, follow the [local validation selection policy](
 
 The assigned worker runs validation. Record the checked commit or source snapshot, commands and results, CI and artifact links or paths, and any unverified outcomes. For reruns, identify the original attempt and the attempt that produced the reported evidence. If a check fails or work is blocked, preserve the evidence and report the cause and completed work to the parent.
 
-The architect reviews the actual deliverables and evidence against the user's requirements. Independent reviewers assess the requirements and evidence within their assignment. Before pushing, the integration worker verifies that the exact content to be pushed matches the reviewed changes and validation evidence. For an authorized merge, the integration worker follows the safeguards in [Repository and GitHub scope](#repository-and-github-scope).
+The architect reviews the actual deliverables and evidence against the user's requirements. Independent reviewers assess the requirements and evidence within their assignment. Before committing or pushing, the integration worker verifies that the exact content matches the reviewed changes and validation evidence. For an authorized merge, the integration worker follows the safeguards in [Repository and GitHub scope](#repository-and-github-scope).
 
 A review-only assignment ends after the review and report. Monitoring, merging, and further changes require inclusion in the user's requested outcome.
+
+### Check-only verification
+
+Default routine check and monitoring assignments to `gpt-6-luna` with `medium` reasoning. The implementation worker gives the verifier the exact checkout, frozen source snapshot, commands, shared execution constraints, and expected evidence. The implementation worker yields once there is no independent work left.
+
+The verifier runs the assigned commands without editing tracked files. A writer applies formatting fixes. The verifier runs formatting and linting in check mode. The verifier reports the exact commands, results, exit statuses, first failure if any, and evidence to the assigning or implementation worker and the architect.
+
+The implementation owner diagnoses failures or makes fixes and commissions fresh checks after edits. Independent review remains a separate assignment.
 
 ## Temporary data and worktree cleanup
 
