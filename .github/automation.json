@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "repository": "Strukturpiloten/boxferry",
-  "revision": "0aece357141870375bb872d5fd258a4e12961850",
+  "revision": "79833af33f6bd48c8989ab36c3353b26c7005995",
   "policy": "scripts/shared-validation-policy.json",
   "interface": 1
 }
