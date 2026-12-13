@@ -344,7 +344,8 @@ class DependencySnapshots(unittest.TestCase):
             ):
                 eligibility.changed_paths(api, candidate)
         self.assertEqual(open_api.call_count, 1)
-        self.assertEqual(api.requests, 501)
+        open_api.return_value.open.assert_called_once()
+        self.assertEqual(api.requests, 500)
 
     def test_missing_mismatched_oversize_and_nonregular_promised_blobs_refuse(self) -> None:
         for body in (None, b"tampered", b"x" * (2 * 1024 * 1024 + 1)):

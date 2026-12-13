@@ -175,6 +175,7 @@ class CoverageTools(unittest.TestCase):
         self.assertEqual(
             re.findall(r"(?m)^      ([a-z_]+):$", inputs),
             [
+                "binding_mode",
                 "candidate_sha",
                 "automation_sha",
                 "policy_sha",
@@ -183,6 +184,10 @@ class CoverageTools(unittest.TestCase):
                 "require_configured_task",
             ],
         )
+        binding = inputs.split("      binding_mode:\n", 1)[1].split("      candidate_sha:\n", 1)[0]
+        self.assertIn("type: string", binding)
+        self.assertIn("default: event", binding)
+        self.assertIn("binding-mode: ${{ inputs.binding_mode }}", workflow)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("RUSTDOCFLAGS: -D warnings", workflow)
         self.assertNotIn("cargo install --locked --version", workflow)

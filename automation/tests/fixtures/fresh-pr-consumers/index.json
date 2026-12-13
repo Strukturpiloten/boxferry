@@ -1,0 +1,111 @@
+{
+  "schema": 1,
+  "source": "first-party immutable GitHub contents GET, 2026-12-07",
+  "consumers": [
+    {
+      "repository": "Strukturpiloten/boxferry",
+      "revision": "c74bbda853b9e602a82713f16c1e5cd8f003e9b9",
+      "path": ".github/workflows/ci.yml",
+      "fixture": "boxferry.yml.txt",
+      "url": "https://github.com/Strukturpiloten/boxferry/blob/c74bbda853b9e602a82713f16c1e5cd8f003e9b9/.github/workflows/ci.yml",
+      "sha256": "365fec6e0731293d7b19c6604f7f62c27e27d20dd8354be0fd36595871ee0f70",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none"
+    },
+    {
+      "repository": "Strukturpiloten/compose-lens",
+      "revision": "474839de418619aa15679e83d33cee3a7979acc9",
+      "path": ".github/workflows/ci.yml",
+      "fixture": "compose-lens.yml.txt",
+      "url": "https://github.com/Strukturpiloten/compose-lens/blob/474839de418619aa15679e83d33cee3a7979acc9/.github/workflows/ci.yml",
+      "sha256": "d927245225c55fe19aca317e791c51183f8dd5370fe4a19d6dd712b5a1443f33",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none"
+    },
+    {
+      "repository": "Strukturpiloten/podman-lens",
+      "revision": "2aa6bc696ca7d72af35fe220643cbd19d80ba73e",
+      "path": ".github/workflows/ci.yml",
+      "fixture": "podman-lens.yml.txt",
+      "url": "https://github.com/Strukturpiloten/podman-lens/blob/2aa6bc696ca7d72af35fe220643cbd19d80ba73e/.github/workflows/ci.yml",
+      "sha256": "ab12cee4ff2eae5a05e10c741f5e809cf6d6b68fe5d61146aff5b0eaf5fa5b7c",
+      "git_blob": "ee63626cb2251e4b486b4b07b8223af9e212d28c",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none",
+      "identity_evidence": {
+        "repository_id": 1339989072,
+        "owner_id": 239347111,
+        "workflow_id": 338173591,
+        "workflow_path": ".github/workflows/ci.yml",
+        "repository_url": "https://api.github.com/repos/Strukturpiloten/podman-lens",
+        "workflow_url": "https://api.github.com/repos/Strukturpiloten/podman-lens/actions/workflows/ci.yml",
+        "protected_main": "2aa6bc696ca7d72af35fe220643cbd19d80ba73e",
+        "observed_on": "2026-12-07"
+      }
+    },
+    {
+      "repository": "Strukturpiloten/quadlet-lens",
+      "revision": "28627cf20af5adc47fd8773e32afccfd6adcf852",
+      "path": ".github/workflows/ci.yml",
+      "fixture": "quadlet-lens.yml.txt",
+      "url": "https://github.com/Strukturpiloten/quadlet-lens/blob/28627cf20af5adc47fd8773e32afccfd6adcf852/.github/workflows/ci.yml",
+      "sha256": "662b18cb11bb862036e79539b380f8610628dae652bf01eee028ae75e8deb4cf",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none"
+    }
+  ],
+  "supporting_files": [
+    {
+      "repository": "Strukturpiloten/podman-lens",
+      "revision": "2aa6bc696ca7d72af35fe220643cbd19d80ba73e",
+      "path": ".github/workflows/native-podman-conformance.yml",
+      "fixture": "podman-lens/native-podman-conformance.yml.txt",
+      "url": "https://github.com/Strukturpiloten/podman-lens/blob/2aa6bc696ca7d72af35fe220643cbd19d80ba73e/.github/workflows/native-podman-conformance.yml",
+      "sha256": "5ed990f60ce18ee5221fad0317bad997d1de1b70a466cf76c95604b300a49a4b",
+      "git_blob": "17ec0092910aade184c8db6ec9b3a76811da2ebf",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none"
+    },
+    {
+      "repository": "Strukturpiloten/podman-lens",
+      "revision": "2aa6bc696ca7d72af35fe220643cbd19d80ba73e",
+      "path": "scripts/validation-policy.json",
+      "fixture": "podman-lens/validation-policy.json.txt",
+      "url": "https://github.com/Strukturpiloten/podman-lens/blob/2aa6bc696ca7d72af35fe220643cbd19d80ba73e/scripts/validation-policy.json",
+      "sha256": "9cd9472245f18f26a92b8322fdd6e3766e2d39739a290c97f741b6d5225f5cda",
+      "git_blob": "cecfef3e2f213cf7901a8c34b88283c4574a0224",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none"
+    },
+    {
+      "repository": "Strukturpiloten/podman-lens",
+      "revision": "2aa6bc696ca7d72af35fe220643cbd19d80ba73e",
+      "path": "scripts/native-runtime-pins.sh",
+      "fixture": "podman-lens/native-runtime-pins.sh.txt",
+      "url": "https://github.com/Strukturpiloten/podman-lens/blob/2aa6bc696ca7d72af35fe220643cbd19d80ba73e/scripts/native-runtime-pins.sh",
+      "sha256": "e7eb66b0b23bf6833ec735572ee5a94ff0daf55e10adf420aeaacc49776f39a5",
+      "git_blob": "d41c82bae5be09ecb3b62c1e59e190fbf4882751",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none"
+    },
+    {
+      "repository": "Strukturpiloten/podman-lens",
+      "revision": "2aa6bc696ca7d72af35fe220643cbd19d80ba73e",
+      "path": "scripts/validate-native-evidence.sh",
+      "fixture": "podman-lens/validate-native-evidence.sh.txt",
+      "url": "https://github.com/Strukturpiloten/podman-lens/blob/2aa6bc696ca7d72af35fe220643cbd19d80ba73e/scripts/validate-native-evidence.sh",
+      "sha256": "9b28cb92e0012159754f84db73afa036f76c1d830f589ea705bb384d8a9677ba",
+      "git_blob": "77f68c045b7733afe4c3e16500f0e4a593ac5310",
+      "license": "MPL-2.0",
+      "redistribution": "allowed",
+      "modifications": "none"
+    }
+  ]
+}

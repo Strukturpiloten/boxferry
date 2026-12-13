@@ -4,6 +4,10 @@ name: Shared Rust public API
 on:
   workflow_call:
     inputs:
+      binding_mode:
+        description: Explicit fresh-pr-base-v1 source proof, or legacy event binding.
+        default: event
+        type: string
       candidate_sha:
         description: Exact caller revision tested in this run.
         required: true
@@ -74,6 +78,7 @@ jobs:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
+          binding-mode: ${{ inputs.binding_mode }}
           config-path: ${{ inputs.config_path }}
       - name: Install the locked shared Python project
         uses: ./_automation/.github/actions/shared-python
@@ -88,6 +93,8 @@ jobs:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           POLICY_SHA: ${{ inputs.policy_sha }}
           AUTOMATION_SHA: ${{ inputs.automation_sha }}
+          BINDING_MODE: ${{ inputs.binding_mode }}
+          GH_TOKEN: ${{ inputs.binding_mode == 'fresh-pr-base-v1' && github.token || '' }}
         run: |
           set -euo pipefail
           initial=()
@@ -95,6 +102,7 @@ jobs:
           uv run --locked --project _automation/automation python -m boxferry_ci.api_baselines prepare \
             --repository-root source --api-purpose "${API_PURPOSE}" --package "${PACKAGE}" \
             --candidate-sha "${CANDIDATE_SHA}" --policy-sha "${POLICY_SHA}" \
+            --binding-mode "${BINDING_MODE}" \
             --automation-sha "${AUTOMATION_SHA}" --release-type "${RELEASE_TYPE}" \
             --report-json source/target/api-baseline.json --github-output "${GITHUB_OUTPUT}" "${initial[@]}"
       - name: Require positive initial-API contract

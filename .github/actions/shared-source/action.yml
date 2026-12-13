@@ -14,6 +14,9 @@ inputs:
   config-path:
     description: Repository-relative policy path in the trusted policy checkout.
     required: true
+  binding-mode:
+    description: Explicit fresh-pr-base-v1 source proof, or unchanged event binding.
+    default: event
 outputs:
   config:
     description: Absolute path to the independently checked out policy.
@@ -30,6 +33,9 @@ runs:
         EVENT_NAME: ${{ github.event_name }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        BINDING_MODE: ${{ inputs.binding-mode }}
+        CONFIG_PATH: ${{ inputs.config-path }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         case "${GITHUB_REPOSITORY}" in
@@ -41,6 +47,14 @@ runs:
         done
         test "${CANDIDATE_SHA}" = "${GITHUB_SHA}"
         test "$(git -C _automation rev-parse HEAD)" = "${AUTOMATION_SHA}"
+        if [[ "${BINDING_MODE}" == fresh-pr-base-v1 ]]; then
+          test "${EVENT_NAME}" = pull_request
+          PYTHONPATH="${GITHUB_WORKSPACE}/_automation/automation/src" python3 -P -m boxferry_ci.fresh_binding source \
+            --candidate-sha "${CANDIDATE_SHA}" --automation-sha "${AUTOMATION_SHA}" \
+            --policy-sha "${POLICY_SHA}" --config-path "${CONFIG_PATH}" --source-only
+          exit 0
+        fi
+        test "${BINDING_MODE}" = event
         case "${EVENT_NAME}" in
           pull_request) test "${POLICY_SHA}" = "${PR_BASE_SHA}" ;;
           merge_group) test "${POLICY_SHA}" = "${QUEUE_BASE_SHA}" ;;

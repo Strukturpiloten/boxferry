@@ -49,6 +49,12 @@ class ReaderContractTests(unittest.TestCase):
     def test_receipt_requires_exact_tested_base(self) -> None:
         api = Mock(spec=subject.GitHub)
         api.repository = "Strukturpiloten/boxferry"
+        api.get.return_value = {
+            "id": 10,
+            "repository": {"full_name": api.repository},
+            "status": "completed",
+            "conclusion": "success",
+        }
         api.items.return_value = [
             {
                 "context": subject.STATUS_CONTEXT,
@@ -58,7 +64,7 @@ class ReaderContractTests(unittest.TestCase):
             }
         ]
         report = {"status": "pass", "candidate_sha": HEAD, "base_sha": BASE}
-        payload = {"reports": {HEAD: report}}
+        payload = {"reports": {HEAD: report}, "observed_at": datetime.now(UTC).isoformat()}
         with (
             patch.object(subject, "trusted_run", return_value=True),
             patch.object(subject, "run_artifact", return_value={}),
@@ -412,7 +418,7 @@ class ReaderContractTests(unittest.TestCase):
                         "--expected-base-sha",
                         BASE,
                         "--timeout",
-                        "0",
+                        "1",
                     ],
                     env=environment,
                     capture_output=True,

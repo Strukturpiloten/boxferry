@@ -4,6 +4,10 @@ name: Shared Rust CI
 on:
   workflow_call:
     inputs:
+      binding_mode:
+        description: Explicit fresh-pr-base-v1 source proof, or legacy event binding.
+        default: event
+        type: string
       candidate_sha:
         description: Exact caller revision tested in this run.
         required: true
@@ -61,6 +65,7 @@ jobs:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
+          binding-mode: ${{ inputs.binding_mode }}
           config-path: ${{ inputs.config_path }}
       - name: Install the locked shared Python project
         uses: ./_automation/.github/actions/shared-python

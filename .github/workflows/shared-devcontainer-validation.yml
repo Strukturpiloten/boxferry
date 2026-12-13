@@ -4,6 +4,10 @@ name: Shared Dev Container validation
 on:
   workflow_call:
     inputs:
+      binding_mode:
+        description: Explicit fresh-pr-base-v1 source proof, or legacy event binding.
+        default: event
+        type: string
       candidate_sha:
         description: Exact caller candidate tested in this attempt.
         required: true
@@ -52,6 +56,7 @@ jobs:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
+          binding-mode: ${{ inputs.binding_mode }}
           config-path: ${{ inputs.config_path }}
       - name: Install the locked shared Python authority
         uses: ./_automation/.github/actions/shared-python
@@ -124,6 +129,7 @@ jobs:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
+          binding-mode: ${{ inputs.binding_mode }}
           config-path: ${{ inputs.config_path }}
       - name: Install the locked shared Python authority
         uses: ./_automation/.github/actions/shared-python
@@ -153,6 +159,8 @@ jobs:
           POLICY_SHA: ${{ inputs.policy_sha }}
           AUTOMATION_SHA: ${{ inputs.automation_sha }}
           SOURCE_MANIFEST: ${{ needs.sources.outputs.sources }}
+          BINDING_MODE: ${{ inputs.binding_mode }}
+          GH_TOKEN: ${{ inputs.binding_mode == 'fresh-pr-base-v1' && github.token || '' }}
         run: |
           set -euo pipefail
           case "${GITHUB_REPOSITORY}" in
@@ -164,6 +172,7 @@ jobs:
             --repository "${GITHUB_REPOSITORY#*/}" --candidate-sha "${CANDIDATE_SHA}" \
             --source source --policy _policy --automation _automation \
             --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" \
+            --binding-mode "${BINDING_MODE}" \
             --mode hosted --engine "${engine}" --architecture amd64 \
             --sources-json "${SOURCE_MANIFEST}" \
             --output "${RUNNER_TEMP}/devcontainer-amd64/report.json" --github-output "${GITHUB_OUTPUT}"
@@ -206,6 +215,7 @@ jobs:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
+          binding-mode: ${{ inputs.binding_mode }}
           config-path: ${{ inputs.config_path }}
       - name: Install the locked shared Python authority
         uses: ./_automation/.github/actions/shared-python
@@ -235,6 +245,8 @@ jobs:
           POLICY_SHA: ${{ inputs.policy_sha }}
           AUTOMATION_SHA: ${{ inputs.automation_sha }}
           SOURCE_MANIFEST: ${{ needs.sources.outputs.sources }}
+          BINDING_MODE: ${{ inputs.binding_mode }}
+          GH_TOKEN: ${{ inputs.binding_mode == 'fresh-pr-base-v1' && github.token || '' }}
         run: |
           set -euo pipefail
           case "${GITHUB_REPOSITORY}" in
@@ -246,6 +258,7 @@ jobs:
             --repository "${GITHUB_REPOSITORY#*/}" --candidate-sha "${CANDIDATE_SHA}" \
             --source source --policy _policy --automation _automation \
             --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" \
+            --binding-mode "${BINDING_MODE}" \
             --mode hosted --engine "${engine}" --architecture arm64 \
             --sources-json "${SOURCE_MANIFEST}" \
             --output "${RUNNER_TEMP}/devcontainer-arm64/report.json" --github-output "${GITHUB_OUTPUT}"

@@ -1,0 +1,130 @@
+---
+# Authored adoption contract. f*40 is a deliberate fixture, never an admitted pin.
+name: CI
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validation-plan:
+    name: Validation plan
+    permissions:
+      contents: read
+      actions: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-validation-plan.yml@ffffffffffffffffffffffffffffffffffffffff # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: ffffffffffffffffffffffffffffffffffffffff
+      policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+      config_path: scripts/validation-policy.json
+      binding_mode: ${{ github.event_name == 'pull_request' && 'auto-pr-base-v1' || 'event' }}
+  rust:
+    name: Rust quality
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_rust == 'true'
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@ffffffffffffffffffffffffffffffffffffffff # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: ffffffffffffffffffffffffffffffffffffffff
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+      task: rust-quality
+  dependencies:
+    name: Dependency audit
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_dependencies == 'true'
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-dependencies.yml@ffffffffffffffffffffffffffffffffffffffff # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: ffffffffffffffffffffffffffffffffffffffff
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+  api:
+    name: Public API
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_api == 'true'
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-semver.yml@ffffffffffffffffffffffffffffffffffffffff # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: ffffffffffffffffffffffffffffffffffffffff
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+      package: compose-lens
+      api_purpose: development
+  devcontainer-validation:
+    name: Dev Container validation
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_devcontainer_validation == 'true'
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-devcontainer-validation.yml@ffffffffffffffffffffffffffffffffffffffff # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: ffffffffffffffffffffffffffffffffffffffff
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+  lockfile-release-age:
+    name: Dependency eligibility
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_lockfile_release_age == 'true'
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-wait.yml@ffffffffffffffffffffffffffffffffffffffff # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: ffffffffffffffffffffffffffffffffffffffff
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+  pr-gate:
+    name: Required CI
+    if: always()
+    needs: [validation-plan, rust, dependencies, api, devcontainer-validation, lockfile-release-age]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require admitted source plan
+        env:
+          SOURCE_PLAN_RESULT: ${{ needs.validation-plan.result }}
+        run: test "${SOURCE_PLAN_RESULT}" = success
+      - name: Check out immutable shared automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
+          ref: ffffffffffffffffffffffffffffffffffffffff
+          path: _automation
+          persist-credentials: false
+      - name: Bind exact candidate and common trusted policy
+        id: source
+        uses: ./_automation/.github/actions/shared-source
+        with:
+          candidate-sha: ${{ github.sha }}
+          automation-sha: ffffffffffffffffffffffffffffffffffffffff
+          policy-sha: ${{ needs.validation-plan.outputs.policy_sha }}
+          binding-mode: ${{ needs.validation-plan.outputs.binding_mode }}
+          config-path: scripts/validation-policy.json
+      - name: Install admitted locked tooling
+        uses: ./_automation/.github/actions/shared-python
+      - name: Independently recompute the plan and require genuine outcomes
+        env:
+          BASE_SHA: ${{ needs.validation-plan.outputs.policy_sha }}
+          POLICY_SHA: ${{ needs.validation-plan.outputs.policy_sha }}
+          HEAD_SHA: ${{ needs.validation-plan.outputs.source_head_sha || github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          AUTOMATION_SHA: ffffffffffffffffffffffffffffffffffffffff
+          POLICY_CONFIG: ${{ steps.source.outputs.config }}
+          PLAN_JSON: ${{ needs.validation-plan.outputs.plan }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          uv run --locked --project _automation/automation python -m boxferry_ci gate \
+            --repository-root source --config "${POLICY_CONFIG}" --devcontainer-validation \
+            --event "${GITHUB_EVENT_NAME}" --base-sha "${BASE_SHA}" --head-sha "${HEAD_SHA}" \
+            --tested-sha "${GITHUB_SHA}" --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" \
+            --plan-json "${PLAN_JSON}" --needs-json "${NEEDS_JSON}"

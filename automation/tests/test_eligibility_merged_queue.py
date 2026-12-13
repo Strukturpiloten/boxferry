@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
-from test_recovery import CheckpointAPI
+from test_recovery import CheckpointAPI, archive
 
 from boxferry_ci import eligibility as core
 from boxferry_ci import recovery
@@ -128,6 +128,35 @@ class MergedQueueTests(unittest.TestCase):
     def setUp(self) -> None:
         self.api = MergedAPI()
 
+    def test_adopted_source_plan_closes_the_exact_merged_queue_callback(self) -> None:
+        from test_fresh_binding import C as FIXTURE_PIN
+        from test_fresh_integration import CONSUMERS, adapted_caller
+
+        from boxferry_ci.fresh_binding import PLAN_PATH
+
+        caller = adapted_caller(
+            (CONSUMERS / "quadlet-lens.yml.txt").read_bytes(), self.api.repository
+        )
+        caller = caller.replace(FIXTURE_PIN.encode(), C.encode())
+        recovery.reader_shape(caller, C)
+        self.api.source["referenced_workflows"].append({"path": f"{PLAN_PATH}@{C}", "sha": C})
+        for revision in (B, N):
+            path = f"contents/.github/workflows/ci.yml?ref={revision}"
+            import base64
+
+            self.api.responses[path] = {
+                "type": "file",
+                "size": len(caller),
+                "encoding": "base64",
+                "content": base64.b64encode(caller).decode(),
+            }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / core.STATE_FILE
+            payload = self.service(output)
+        self.assertEqual(len(payload["no_action_candidates"]), 1)
+        self.assertEqual(payload["reports"], {})
+        self.assertEqual(self.api.posts, [])
+
     def service(self, output: Path, *, action: str = "completed") -> dict[str, Any]:
         with contextlib.redirect_stdout(io.StringIO()):
             return core.service(
@@ -156,7 +185,11 @@ class MergedQueueTests(unittest.TestCase):
             payload = self.service(output)
             self.assertEqual(json.loads(output.read_text()), payload)
             self.assertEqual(payload["reports"], {})
-            self.assertEqual(payload["infrastructure_errors"], [])
+            self.assertEqual(
+                payload["infrastructure_errors"],
+                ["Prior dependency observations remain incomplete within the history window"],
+            )
+            self.assertIn("observation_metadata_since", payload["recovery_frontier"])
             self.assertEqual(payload["no_action_candidates"][0]["pull_request"], 209)
             self.assertIn(N, payload["no_action_candidates"][0]["reason"])
             for key in ("dependency_state", "reruns", "recoveries", "scan_cursor"):
@@ -190,8 +223,9 @@ class MergedQueueTests(unittest.TestCase):
             }
             self.api.add(later)
             context = recovery.service_context(self.api, later, payload, C, "main", NOW)
-            self.assertTrue(context.can_prepare)
-            self.assertTrue(context.can_effect)
+            self.assertTrue(context.frontier["observation_only"])
+            self.assertFalse(context.can_prepare)
+            self.assertFalse(context.can_effect)
 
     def test_all_unknown_failed_malformed_and_changed_bindings_fail_without_checkpoint(
         self,
@@ -521,7 +555,7 @@ class MergedQueueTests(unittest.TestCase):
             self.assertIn("No action for PR #209", summary.read_text())
             self.assertEqual(self.api.posts, [])
 
-    def test_later_ordinary_pr_can_spend_only_its_existing_retry_allowance(self) -> None:
+    def test_later_ordinary_pr_keeps_receipt_access_without_authorized_record(self) -> None:
         # Authored later same-authority PR: this is not a real hosted retry and
         # does not use the historically fenced #197 or change its dependency graph.
         with tempfile.TemporaryDirectory() as temporary:
@@ -530,6 +564,10 @@ class MergedQueueTests(unittest.TestCase):
             self.api.add(
                 {**self.api.current, "status": "completed", "conclusion": "success"}, closed
             )
+            # The success listing now includes the completed callback as well
+            # as the earlier checkpoint, in provider order.
+            self.api.history["workflow_runs"].insert(0, {"id": self.api.current["id"]})
+            self.api.history["total_count"] += 1
             source, merge = "4" * 40, "5" * 40
             original_id = self.api.current["id"] + 5
             self.api.source = {
@@ -542,15 +580,37 @@ class MergedQueueTests(unittest.TestCase):
                 "pull_requests": [{"number": 200, "head": {"sha": source}, "base": {"sha": N}}],
             }
             self.api.responses[f"actions/runs/{original_id}"] = self.api.source
+            hint_archive = archive(
+                {
+                    "schema": 1,
+                    "repository": self.api.repository,
+                    "run_id": original_id,
+                    "run_attempt": 1,
+                    "pull_request": 200,
+                    "candidate_sha": merge,
+                    "base_sha": N,
+                    "source_head_sha": source,
+                },
+                recovery.HINT_FILE,
+            )
+            hint_id = original_id + 65535
+            self.api.archives[hint_id] = hint_archive
             self.api.responses[f"actions/runs/{original_id}/artifacts?per_page=100"] = {
-                "total_count": 0,
-                "artifacts": [],
+                "total_count": 1,
+                "artifacts": [
+                    {
+                        "id": hint_id,
+                        "name": f"dependency-candidate-hint-{original_id}-1",
+                        "size_in_bytes": len(hint_archive),
+                        "expired": False,
+                    }
+                ],
             }
-            self.api.responses[f"actions/runs/{original_id}/jobs?per_page=100"] = {
+            self.api.responses[f"actions/runs/{original_id}/attempts/1/jobs?per_page=100"] = {
                 "total_count": 2,
                 "jobs": [
                     {"name": name, "status": "completed", "conclusion": "failure"}
-                    for name in ("Dependency eligibility", "Required CI")
+                    for name in ("Dependency eligibility / Dependency eligibility", "Required CI")
                 ],
             }
             self.api.responses[
@@ -581,6 +641,13 @@ class MergedQueueTests(unittest.TestCase):
             candidate = core.Candidate(
                 N, merge, 200, source, "renovate[bot]", "Bot", "pull_request"
             )
+            from test_eligibility import install_ordinary_provider
+
+            self.api.source["check_suite_id"] = 907
+            self.api.source["workflow_id"] = 324427267
+            install_ordinary_provider(self.api, self.api.source, candidate)
+            self.api.rules = self.api.responses["rules/branches/main?per_page=100&page=1"]
+            self.api.responses[f"commits/{merge}/statuses?per_page=100"] = []
             for step in (1, 2):
                 self.api.current = {
                     **self.api.current,
@@ -601,15 +668,22 @@ class MergedQueueTests(unittest.TestCase):
                 with patch.object(core, "evaluate", return_value=report):
                     payload = self.service(output)
                 self.assertIsNone(payload["recovery_frontier"]["fence"])
+                self.assertEqual(
+                    payload["infrastructure_errors"],
+                    ["Prior dependency observations remain incomplete within the history window"],
+                )
+                self.assertIn("observation_metadata_since", payload["recovery_frontier"])
                 self.api.add(
                     {**self.api.current, "status": "completed", "conclusion": "success"}, payload
                 )
+                self.api.history["workflow_runs"].insert(0, {"id": self.api.current["id"]})
+                self.api.history["total_count"] += 1
                 previous = payload
                 effects = [path for path, _ in self.api.posts if not path.startswith("statuses/")]
-                self.assertEqual(
-                    effects, [] if step == 1 else [f"actions/runs/{original_id}/rerun-failed-jobs"]
-                )
-            self.assertEqual(previous["reruns"], {candidate.head: original_id})
+                self.assertEqual(effects, [])
+                self.assertTrue(payload["recovery_frontier"]["observation_only"])
+                self.assertEqual(payload["reports"][candidate.head]["status"], "pass")
+            self.assertEqual(previous["reruns"], closed["reruns"])
 
 
 if __name__ == "__main__":

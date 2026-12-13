@@ -4,6 +4,10 @@ name: Shared Rust dependency policy
 on:
   workflow_call:
     inputs:
+      binding_mode:
+        description: Explicit fresh-pr-base-v1 source proof, or legacy event binding.
+        default: event
+        type: string
       candidate_sha:
         description: Exact caller revision tested in this run.
         required: true
@@ -53,6 +57,7 @@ jobs:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
+          binding-mode: ${{ inputs.binding_mode }}
           config-path: ${{ inputs.config_path }}
       - name: Audit dependencies, licenses, bans, and sources
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1

@@ -321,18 +321,25 @@ class Admission(unittest.TestCase):
         self.assertIn("path: _automation", selected)
         self.assertIn('--implementation-revision "${ADMISSION_SHA}"', selected)
         self.assertNotIn('--implementation-revision "${AUTOMATION_SHA}"', selected)
-        self.assertEqual(workflow.count("persist-credentials: false"), 3)
+        self.assertEqual(workflow.count("persist-credentials: false"), 5)
         self.assertIn("admission_status=not-applicable", workflow)
 
     def test_workflow_rejects_floating_inputs_before_checkout(self) -> None:
         workflow = WORKFLOW.read_text()
-        first_run = workflow.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
+        first_run = (
+            workflow.split(
+                "      - name: Reject floating references before checking out setup code\n", 1
+            )[1]
+            .split("        run: |\n", 1)[1]
+            .split("      - name:", 1)[0]
+        )
         script = textwrap.dedent(first_run)
         environment = dict(
             os.environ,
             CANDIDATE_SHA=CANDIDATE,
             AUTOMATION_SHA=PROPOSED_AUTOMATION,
             POLICY_SHA=POLICY,
+            BINDING_MODE="event",
         )
         for key in ("CANDIDATE_SHA", "AUTOMATION_SHA", "POLICY_SHA"):
             for revision in ("main", "automation-v1", "a" * 39, "A" * 40, "g" * 40):

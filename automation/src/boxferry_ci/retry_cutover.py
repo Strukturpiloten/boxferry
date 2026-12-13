@@ -1,0 +1,895 @@
+"""Read a protected, bounded transition between dependency effect writers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from urllib.parse import quote
+
+from . import eligibility as core
+from . import recovery
+
+PATH = ".github/dependency-eligibility-cutover.json"
+MAX_RECORD_BYTES = 16_384
+WORKFLOW_RUNS = "actions/workflows/dependency-eligibility.yml/runs?per_page=30&status=success"
+LEGACY_ANCHORS = frozenset(
+    {
+        "79833af33f6bd48c8989ab36c3353b26c7005995",
+        "0aece357141870375bb872d5fd258a4e12961850",
+    }
+)
+WRITER_FILES = frozenset(
+    {
+        ".github/workflows/shared-dependency-eligibility.yml",
+        ".github/actions/shared-python/action.yml",
+        "automation/pyproject.toml",
+        "automation/uv.lock",
+        "automation/uv-artifacts.json",
+        "automation/src/boxferry_ci/retry_cutover.py",
+        "automation/src/boxferry_ci/recovery.py",
+        "automation/src/boxferry_ci/eligibility.py",
+        "automation/src/boxferry_ci/retry_evidence.py",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Cutover:
+    identity: str
+    workflow: int
+    mode: str
+    freeze_at: datetime
+    freeze_sha: str
+    freeze_source: str
+    anchor_run: int
+    anchor_number: int
+    anchor_source: str
+    anchor_head: str
+    anchor_digest: str
+    denials: dict[str, Any]
+    writer_contracts: frozenset[str]
+    workflow_catalogs: frozenset[str]
+    frozen_caller: bytes
+
+
+def writer_contract(api: core.GitHub, source: str) -> str:
+    """Hash the canonical writer workflow, local setup and complete Python package."""
+    api.check_deadline()
+    if source in api._writer_contracts:
+        return api._writer_contracts[source]
+    tree = api.request("GET", f"/repos/Strukturpiloten/boxferry/git/trees/{source}?recursive=1")
+    if not isinstance(tree, dict) or tree.get("truncated") is not False:
+        raise recovery.RecoveryRefused("canonical writer tree is incomplete")
+    rows = tree.get("tree")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 20_000:
+        raise recovery.RecoveryRefused("canonical writer inventory is outside its bound")
+    entries = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+            raise recovery.RecoveryRefused("canonical writer tree is malformed")
+        path = row["path"]
+        if path not in WRITER_FILES and not path.startswith("automation/src/boxferry_ci/"):
+            continue
+        if row.get("type") == "tree" and path not in WRITER_FILES:
+            continue
+        if path in entries or row.get("type") != "blob" or row.get("mode") != "100644":
+            raise recovery.RecoveryRefused("canonical writer source is not a unique regular file")
+        entries[path] = core.revision(row.get("sha"))
+    if not WRITER_FILES <= entries.keys() or len(entries) > 160:
+        raise recovery.RecoveryRefused("canonical writer contract is incomplete")
+    digest = hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode())
+    api.check_deadline()
+    api._writer_contracts[source] = digest.hexdigest()
+    return digest.hexdigest()
+
+
+def normalized_caller(content: bytes, source: str) -> bytes:
+    jobs = recovery.job_blocks(content)
+    job = jobs.get("eligibility", "")
+    exact_use = f"    uses: {core.SHARED_WORKFLOW_PATH}@{source}".encode()
+    exact_input = f"      automation-sha: {source}\n".encode()
+    if (
+        set(jobs) != {"eligibility"}
+        or content.count(exact_use) != 1
+        or content.count(exact_input) != 1
+        or re.findall(r"(?m)^    uses: ([^\s#]+)", job) != [f"{core.SHARED_WORKFLOW_PATH}@{source}"]
+        or re.search(rb"(?m)^\s+(?:secrets|steps|run|env):", content) is not None
+    ):
+        raise recovery.RecoveryRefused("dependency writer caller is outside the protected contract")
+    return content.replace(exact_use, exact_use.replace(source.encode(), b"<revision>")).replace(
+        exact_input, b"      automation-sha: <revision>\n"
+    )
+
+
+def workflow_catalog(api: core.GitHub, head: str, normalized: bytes) -> str:
+    api.check_deadline()
+    if head not in api._writer_catalogs:
+        modes: dict[str, str] = {}
+        tree = recovery.inventory(api, head, modes=modes)
+        files = {
+            path: (blob, modes[path])
+            for path, blob in tree.items()
+            if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path)
+        }
+        if core.WORKFLOW_PATH not in files or len(files) > 100:
+            raise recovery.RecoveryRefused("protected workflow catalog is incomplete")
+        if any(mode != "100644" for _, mode in files.values()):
+            raise recovery.RecoveryRefused("protected workflow catalog has a nonregular workflow")
+        files[core.WORKFLOW_PATH] = (hashlib.sha256(normalized).hexdigest(), "100644")
+        encoded = json.dumps(files, separators=(",", ":"), sort_keys=True).encode()
+        api._writer_catalogs[head] = hashlib.sha256(encoded).hexdigest()
+    api.check_deadline()
+    return api._writer_catalogs[head]
+
+
+def verified_caller(
+    api: core.GitHub,
+    cutover: Cutover,
+    head: str,
+    *,
+    allow_legacy: bool = False,
+) -> str:
+    caller = core.file_bytes(api, core.WORKFLOW_PATH, head)
+    match = re.search(
+        rf"(?m)^    uses: {re.escape(core.SHARED_WORKFLOW_PATH)}@([a-f0-9]{{40}})(?: |$)".encode(),
+        caller or b"",
+    )
+    if caller is None or match is None:
+        raise recovery.RecoveryRefused("protected commit has no immutable dependency writer caller")
+    source = match[1].decode()
+    normalized = normalized_caller(caller, source)
+    if normalized != cutover.frozen_caller:
+        raise recovery.RecoveryRefused("protected dependency writer caller contract changed")
+    if workflow_catalog(api, head, normalized) not in cutover.workflow_catalogs:
+        raise recovery.RecoveryRefused("protected workflow catalog has not been reviewed")
+    if not (allow_legacy and source == cutover.anchor_source and source in LEGACY_ANCHORS):
+        if writer_contract(api, source) not in cutover.writer_contracts:
+            raise recovery.RecoveryRefused("canonical writer closure is unsupported by this record")
+    return source
+
+
+def load(api: core.GitHub, current: dict[str, Any], branch: str) -> Cutover | None:
+    raw = core.file_bytes(api, PATH, core.revision(current.get("head_sha")))
+    if raw is None:
+        return None
+    if len(raw) > MAX_RECORD_BYTES:
+        raise recovery.RecoveryRefused("protected dependency cutover record exceeds its byte bound")
+    try:
+        value = json.loads(raw, object_pairs_hook=recovery.unique_object)
+    except (ValueError, RecursionError) as error:
+        raise recovery.RecoveryRefused(
+            "protected dependency cutover record is malformed"
+        ) from error
+    if (
+        not isinstance(value, dict)
+        or set(value)
+        != {
+            "schema",
+            "repository",
+            "repository_id",
+            "workflow_id",
+            "mode",
+            "freeze_pr",
+            "freeze_sha",
+            "freeze_source",
+            "anchor",
+            "denials",
+            "writer_contracts",
+            "workflow_catalogs",
+        }
+        or type(value["schema"]) is not int
+        or value["schema"] != 2
+        or value["repository"] != api.repository
+        or value["mode"]
+        not in (
+            "first-enablement",
+            "continuing",
+        )
+    ):
+        raise recovery.RecoveryRefused("protected dependency cutover identity is unsupported")
+    contracts, catalogs = value["writer_contracts"], value["workflow_catalogs"]
+    for hashes in (contracts, catalogs):
+        if (
+            not isinstance(hashes, list)
+            or not 1 <= len(hashes) <= 8
+            or any(
+                not isinstance(item, str) or re.fullmatch(r"[a-f0-9]{64}", item) is None
+                for item in hashes
+            )
+            or len(hashes) != len(set(hashes))
+        ):
+            raise recovery.RecoveryRefused("cutover has no bounded reviewed writer contract")
+    anchor = value["anchor"]
+    if (
+        not isinstance(anchor, dict)
+        or set(anchor) != {"run_id", "run_number", "source", "head", "sha256"}
+        or any(
+            type(item) is not int or item < 1
+            for item in (
+                value["repository_id"],
+                value["workflow_id"],
+                value["freeze_pr"],
+                anchor.get("run_id"),
+                anchor.get("run_number"),
+            )
+        )
+    ):
+        raise recovery.RecoveryRefused("protected dependency cutover anchor is incomplete")
+    digest = anchor["sha256"]
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise recovery.RecoveryRefused("protected dependency cutover archive has no exact digest")
+    repository = api.get("")
+    if (
+        repository.get("id") != value["repository_id"]
+        or repository.get("full_name") != api.repository
+    ):
+        raise recovery.RecoveryRefused("protected cutover repository identity changed")
+    denials = value["denials"]
+    if (
+        not isinstance(denials, dict)
+        or set(denials) != {"reruns", "recoveries"}
+        or not all(isinstance(item, dict) for item in denials.values())
+    ):
+        raise recovery.RecoveryRefused("protected cutover denial ledger is malformed")
+    workflow = api.get("actions/workflows/dependency-eligibility.yml")
+    if (
+        workflow.get("id") != value["workflow_id"]
+        or current.get("workflow_id") != value["workflow_id"]
+        or workflow.get("path") != core.WORKFLOW_PATH
+    ):
+        raise recovery.RecoveryRefused("cutover does not bind the registered dependency writer")
+    protected = api.get(f"branches/{quote(branch, safe='')}")
+    head = core.target_revision(api, branch)
+    if (
+        protected.get("protected") is not True
+        or protected.get("name") != branch
+        or core.file_bytes(api, PATH, head) != raw
+    ):
+        raise recovery.RecoveryRefused("cutover record is absent from the current protected target")
+    frozen = core.revision(value["freeze_sha"])
+    core.require_ancestor(api, frozen, head)
+    observer = core.revision(value["freeze_source"])
+    caller = core.file_bytes(api, core.WORKFLOW_PATH, frozen)
+    if (
+        caller is None
+        or writer_contract(api, observer) not in contracts
+        or core.file_bytes(api, PATH, frozen) is not None
+    ):
+        raise recovery.RecoveryRefused(
+            "cutover freeze does not bind the closed observation-only caller"
+        )
+    normalized = normalized_caller(caller, observer)
+    if workflow_catalog(api, frozen, normalized) not in catalogs:
+        raise recovery.RecoveryRefused("cutover freeze has an unreviewed full workflow catalog")
+    pr = api.get(f"pulls/{value['freeze_pr']}")
+    base = pr.get("base")
+    if (
+        not isinstance(base, dict)
+        or not isinstance(base.get("repo"), dict)
+        or (
+            pr.get("number"),
+            pr.get("state"),
+            pr.get("merged"),
+            pr.get("merge_commit_sha"),
+            base.get("ref"),
+            base["repo"].get("full_name"),
+        )
+        != (value["freeze_pr"], "closed", True, frozen, branch, api.repository)
+    ):
+        raise recovery.RecoveryRefused("cutover freeze lacks its exact protected merge identity")
+    return Cutover(
+        hashlib.sha256(raw).hexdigest(),
+        value["workflow_id"],
+        value["mode"],
+        core.utc(pr.get("merged_at")),
+        frozen,
+        observer,
+        anchor["run_id"],
+        anchor["run_number"],
+        core.revision(anchor["source"]),
+        core.revision(anchor["head"]),
+        digest,
+        denials,
+        frozenset(contracts),
+        frozenset(catalogs),
+        normalized,
+    )
+
+
+def contiguous(
+    cutover: Cutover, anchor: dict[str, Any], current: dict[str, Any], runs: list[dict[str, Any]]
+) -> None:
+    first, last = anchor.get("run_number"), current.get("run_number")
+    if (
+        type(first) is not int
+        or type(last) is not int
+        or not cutover.anchor_number <= first < last <= first + 99
+    ):
+        raise recovery.RecoveryRefused("cutover is outside the bounded writer sequence")
+    numbers: dict[int, int] = {}
+    for run in runs:
+        number = run.get("run_number")
+        if type(number) is not int or run.get("workflow_id") != cutover.workflow:
+            raise recovery.RecoveryRefused(
+                "cutover history does not identify one registered workflow sequence"
+            )
+        if number in numbers:
+            raise recovery.RecoveryRefused(
+                "cutover history contains duplicate writer sequence numbers"
+            )
+        numbers[number] = run["id"]
+    if (
+        numbers.get(first) != anchor["id"]
+        or numbers.get(last) != current["id"]
+        or any(number not in numbers for number in range(first, last + 1))
+    ):
+        raise recovery.RecoveryRefused("cutover history has a missing writer execution")
+
+
+def bootstrap(
+    api: core.GitHub, cutover: Cutover, branch: str, now: datetime
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    run = api.get(f"actions/runs/{cutover.anchor_run}")
+    if (
+        run.get("id"),
+        run.get("run_number"),
+        run.get("run_attempt"),
+        run.get("workflow_id"),
+        run.get("head_sha"),
+    ) != (
+        cutover.anchor_run,
+        cutover.anchor_number,
+        1,
+        cutover.workflow,
+        cutover.anchor_head,
+    ) or not core.trusted_run(api, run, cutover.anchor_source, branch):
+        raise recovery.RecoveryRefused(
+            "cutover anchor is not the exact completed protected attempt"
+        )
+    state = recovery.checkpoint_payload(
+        api,
+        run,
+        cutover.anchor_source,
+        branch,
+        recovery.effect_floor(api, cutover.anchor_source),
+        now,
+        expected_digest=cutover.anchor_digest,
+    )
+    frontier = state["recovery_frontier"]
+    if cutover.mode == "continuing":
+        if (
+            cutover.anchor_source not in LEGACY_ANCHORS
+            or verified_caller(api, cutover, run["head_sha"], allow_legacy=True)
+            != cutover.anchor_source
+            or frontier.get("pending")
+            or frontier.get("fence")
+            or frontier.get("authority") is not True
+            or core.utc(run["created_at"]) > cutover.freeze_at
+        ):
+            raise recovery.RecoveryRefused(
+                "cutover lacks a clean continuing budget before the freeze"
+            )
+    else:
+        if (
+            cutover.anchor_source != cutover.freeze_source
+            or frontier.get("observation_only") is not True
+            or "observation_gaps" in frontier
+            or core.utc(run["created_at"]) <= cutover.freeze_at
+            or core.file_bytes(api, PATH, run["head_sha"]) is not None
+            or verified_caller(api, cutover, run["head_sha"]) != cutover.freeze_source
+        ):
+            raise recovery.RecoveryRefused(
+                "cutover lacks the required post-freeze observation boundary"
+            )
+        verify_interval(api, cutover, cutover.freeze_sha, run["head_sha"])
+        if cutover.anchor_number != 1 or state["reruns"] or state.get("recoveries"):
+            raise recovery.RecoveryRefused(
+                "first enablement requires observation of the original registered run"
+            )
+    return run, state
+
+
+def verify_interval(api: core.GitHub, cutover: Cutover, lower: str, head: str) -> None:
+    if head == lower:
+        return
+    comparison = api.get(f"compare/{lower}...{head}")
+    commits = comparison.get("commits")
+    base = comparison.get("merge_base_commit")
+    if (
+        not isinstance(base, dict)
+        or base.get("sha") != lower
+        or comparison.get("status") != "ahead"
+        or not isinstance(commits, list)
+        or not 1 <= len(commits) <= 50
+        or comparison.get("total_commits") != len(commits)
+    ):
+        raise recovery.RecoveryRefused(
+            "cutover observation interval lacks complete protected ancestry"
+        )
+    activated = core.file_bytes(api, PATH, lower) is not None
+    for entry in commits:
+        if not isinstance(entry, dict):
+            raise recovery.RecoveryRefused("protected writer history has malformed commits")
+        version = core.revision(entry.get("sha"))
+        source = verified_caller(api, cutover, version)
+        record = core.file_bytes(api, PATH, version)
+        if record is None:
+            if activated or source != cutover.freeze_source:
+                raise recovery.RecoveryRefused("an alternate writer entered the observation window")
+        elif hashlib.sha256(record).hexdigest() != cutover.identity:
+            raise recovery.RecoveryRefused("protected cutover records are immutable")
+        else:
+            activated = True
+
+
+def import_ordinary_subjects(api: core.GitHub, previous: dict[str, Any]) -> None:
+    """Reconstruct legacy PR aliases from positive provider evidence or refuse activation."""
+    subjects = previous["ordinary_subjects"]
+    unresolved = set(previous["reruns"].values()) - set(subjects.values())
+    if len(unresolved) > 20:
+        raise recovery.RecoveryRefused("legacy ordinary spends exceed the alias proof bound")
+    for identifier in sorted(unresolved):
+        run = api.get(f"actions/runs/{identifier}")
+        source = core.revision(run.get("head_sha"))
+        if run.get("id") != identifier or not core.candidate_run(api, run, source):
+            raise recovery.RecoveryRefused("legacy ordinary spend no longer has its original run")
+        if run["event"] == "merge_group":
+            continue
+        prs = run.get("pull_requests")
+        if (
+            not isinstance(prs, list)
+            or len(prs) != 1
+            or not isinstance(prs[0], dict)
+            or type(prs[0].get("number")) is not int
+            or prs[0]["number"] < 1
+            or not isinstance(prs[0].get("head"), dict)
+            or prs[0]["head"].get("sha") != source
+        ):
+            raise recovery.RecoveryRefused("legacy ordinary spend lacks an authenticated PR alias")
+        subject = recovery.ordinary_subject(prs[0]["number"], source)
+        if subject in subjects and subjects[subject] != identifier:
+            raise recovery.RecoveryRefused("legacy ordinary spend has a conflicting PR alias")
+        subjects[subject] = identifier
+
+
+def authoritative(state: dict[str, Any], cutover: Cutover) -> bool:
+    frontier = state["recovery_frontier"]
+    return (
+        frontier.get("cutover") == cutover.identity
+        and frontier.get("authority") is True
+        and not frontier.get("pending")
+        and not frontier.get("fence")
+    )
+
+
+def saved_checkpoint(
+    api: core.GitHub,
+    cutover: Cutover,
+    run: dict[str, Any],
+    branch: str,
+    now: datetime,
+) -> dict[str, Any]:
+    source = recovery.immutable_service_source(run)
+    head = core.revision(run.get("head_sha"))
+    record = core.file_bytes(api, PATH, head)
+    if record is None or hashlib.sha256(record).hexdigest() != cutover.identity:
+        raise recovery.RecoveryRefused("protected cutover records are immutable")
+    if run.get("workflow_id") != cutover.workflow or verified_caller(api, cutover, head) != source:
+        raise recovery.RecoveryRefused("prior writer does not match the protected caller")
+    state = recovery.checkpoint_payload(
+        api, run, source, branch, recovery.effect_floor(api, source), now
+    )
+    if state["recovery_frontier"].get("cutover") != cutover.identity:
+        raise recovery.RecoveryRefused("checkpoint does not bind the exact cutover record")
+    return state
+
+
+def select_anchor(
+    api: core.GitHub,
+    cutover: Cutover,
+    current: dict[str, Any],
+    branch: str,
+    now: datetime,
+    evidence: dict[int, tuple[dict[str, Any], dict[str, Any]]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Search this writer's recent successes across compatible pins in either direction."""
+    items = api.get(WORKFLOW_RUNS).get("workflow_runs")
+    if (
+        not isinstance(items, list)
+        or len(items) > 30
+        or not all(isinstance(item, dict) for item in items)
+    ):
+        raise recovery.RecoveryRefused("cutover checkpoint discovery is incomplete")
+    checked = set()
+    for item in items:
+        identifier = item.get("id")
+        if (
+            type(identifier) is not int
+            or identifier < 1
+            or identifier in checked
+            or type(item.get("run_number")) is not int
+        ):
+            raise recovery.RecoveryRefused(
+                "cutover checkpoint discovery has ambiguous run identities"
+            )
+        checked.add(identifier)
+    for item in sorted(items, key=lambda row: row["run_number"], reverse=True):
+        if item["run_number"] >= current["run_number"]:
+            continue
+        identifier = item["id"]
+        run = api.get(f"actions/runs/{identifier}")
+        if (
+            run.get("id") != identifier
+            or run.get("workflow_id") != cutover.workflow
+            or run.get("run_number") != item["run_number"]
+        ):
+            raise recovery.RecoveryRefused("cutover checkpoint discovery changed writer identity")
+        record = core.file_bytes(api, PATH, core.revision(run.get("head_sha")))
+        if record is None:
+            continue
+        if hashlib.sha256(record).hexdigest() != cutover.identity:
+            raise recovery.RecoveryRefused("protected cutover records are immutable")
+        try:
+            state = saved_checkpoint(api, cutover, run, branch, now)
+        except (core.EligibilityError, recovery.RecoveryRefused):
+            # The full interval scan still has to reconcile this exact execution.
+            continue
+        evidence[run["id"]] = (run, state)
+        if authoritative(state, cutover):
+            return run, state
+        last_anchor = state["recovery_frontier"].get("predecessor_run_id")
+        if (
+            last_anchor is not None
+            and last_anchor not in checked
+            and last_anchor != cutover.anchor_run
+        ):
+            older = api.get(f"actions/runs/{last_anchor}")
+            if (
+                older.get("id") != last_anchor
+                or type(older.get("run_number")) is not int
+                or older["run_number"] >= run["run_number"]
+            ):
+                raise recovery.RecoveryRefused("stored cutover predecessor changed identity")
+            old_state = saved_checkpoint(api, cutover, older, branch, now)
+            if authoritative(old_state, cutover):
+                evidence[last_anchor] = (older, old_state)
+                return older, old_state
+    return bootstrap(api, cutover, branch, now)
+
+
+def context(
+    api: core.GitHub,
+    current: dict[str, Any],
+    previous: dict[str, Any] | None,
+    implementation: str,
+    branch: str,
+    now: datetime,
+    floor: datetime,
+    cutover: Cutover,
+    *,
+    observations: core.ObservationHistory | None = None,
+) -> recovery.ServiceContext:
+    limit, deadline = api.request_limit, api.deadline
+    api.request_limit = limit - 32
+    api.deadline = min(time.monotonic() + 180, deadline - 40)
+    try:
+        return reconcile(
+            api,
+            current,
+            previous,
+            implementation,
+            branch,
+            now,
+            floor,
+            cutover,
+            observations=observations,
+        )
+    finally:
+        api.request_limit, api.deadline = limit, deadline
+
+
+def reconcile(
+    api: core.GitHub,
+    current: dict[str, Any],
+    previous: dict[str, Any] | None,
+    implementation: str,
+    branch: str,
+    now: datetime,
+    floor: datetime,
+    cutover: Cutover,
+    *,
+    observations: core.ObservationHistory | None = None,
+) -> recovery.ServiceContext:
+    """Reconcile all executions since the last authoritative checkpoint."""
+    created = core.utc(current.get("created_at"))
+    prior = (previous or {}).get("recovery_frontier", {})
+    previous_record = prior.get("cutover")
+    evidence: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+    pending = {item["run_id"]: item["run_attempt"] for item in prior.get("pending", [])}
+    checkpoint = None
+    transient = None
+    terminal = None
+    admitted = False
+    verified_interval = None
+    settled_skips: set[int] = set()
+    try:
+        if previous_record is not None and previous_record != cutover.identity:
+            raise recovery.RecoveryRefused("protected cutover records are immutable")
+        if (
+            type(current.get("run_number")) is not int
+            or current.get("run_attempt") != 1
+            or created < floor
+        ):
+            raise recovery.RecoveryRefused("cutover writer and predecessor are out of sequence")
+        head = core.revision(current.get("head_sha"))
+        if verified_caller(api, cutover, head) != implementation:
+            raise recovery.RecoveryRefused("current cutover run did not use the protected caller")
+        checkpoint, anchor_state = select_anchor(api, cutover, current, branch, now, evidence)
+        evidence[checkpoint["id"]] = (checkpoint, anchor_state)
+        admitted = authoritative(anchor_state, cutover)
+        if core.utc(checkpoint["created_at"]) > created or checkpoint["id"] >= current["id"]:
+            raise recovery.RecoveryRefused("cutover writer and predecessor are out of sequence")
+        interval_start = checkpoint["head_sha"] if admitted else cutover.freeze_sha
+        verify_interval(api, cutover, interval_start, head)
+        start = core.utc(checkpoint["created_at"])
+        records = recovery.history_runs(api, start)
+        contiguous(cutover, checkpoint, current, records)
+        observed_by_id = {run["id"]: run for run in records}
+        # The proof window uses the same exact anchor and executing attempt
+        # returned by the registered sequence, not merely its run numbers.
+        identity = (
+            "id",
+            "run_attempt",
+            "run_number",
+            "created_at",
+            "head_sha",
+            "workflow_id",
+            "event",
+            "head_branch",
+            "path",
+            "referenced_workflows",
+            "status",
+            "conclusion",
+        )
+        if (
+            current.get("status") == "in_progress"
+            and "conclusion" in current
+            and current["conclusion"] is None
+            and all(
+                all(observed_by_id[run["id"]].get(key) == run.get(key) for key in identity)
+                for run in (checkpoint, current)
+            )
+            and all(core.utc(run.get("created_at")) >= start for run in records)
+        ):
+            verified_interval = core.MetadataCoverage(start, created)
+        if prior.get("cutover_terminal") is True:
+            terminal = prior.get("fence") or "prior cutover has unresolved effect history"
+        for _, observed_state in evidence.values():
+            frontier = observed_state["recovery_frontier"]
+            for item in frontier.get("pending", []):
+                pending[item["run_id"]] = item["run_attempt"]
+            if frontier.get("cutover_terminal") is True:
+                terminal = (
+                    terminal or frontier.get("fence") or "prior cutover has unresolved effects"
+                )
+        known = {run["id"]: run for run in records}
+        # A recorded pending actor is an independent identity, even if a later
+        # query no longer returns it. A missing actor supplies no such closure.
+        for identifier, attempt in list(pending.items()):
+            try:
+                run = api.get(f"actions/runs/{identifier}")
+            except core.MissingResource:
+                terminal = "a recorded pending writer is missing; retry budget remains suspended"
+                continue
+            if (
+                run.get("id") != identifier
+                or run.get("run_attempt") != attempt
+                or run.get("workflow_id") != cutover.workflow
+            ):
+                terminal = "a recorded pending writer changed its provider identity"
+            elif identifier not in known:
+                terminal = "the bounded writer sequence omits a recorded pending execution"
+            elif identifier == checkpoint["id"]:
+                # The exact run was independently reread and is now the
+                # strictly verified authoritative checkpoint.
+                pending.pop(identifier, None)
+            else:
+                known[identifier] = run
+        observer_seen = cutover.mode == "first-enablement" or admitted
+        newer_completed = False
+        for run in sorted(known.values(), key=lambda item: item["run_number"]):
+            if run["id"] in (checkpoint["id"], current["id"]):
+                continue
+            try:
+                source = recovery.immutable_service_source(run)
+                run_head = core.revision(run.get("head_sha"))
+                legacy = not admitted and core.utc(run.get("created_at")) <= cutover.freeze_at
+                if verified_caller(api, cutover, run_head, allow_legacy=legacy) != source:
+                    raise recovery.RecoveryRefused("intervening execution used another writer")
+                record = core.file_bytes(api, PATH, run_head)
+                if run.get("run_attempt") != 1:
+                    terminal = "cutover history contains an ambiguous earlier attempt"
+                    continue
+                if run.get("status") != "completed":
+                    pending[run["id"]] = 1
+                    continue
+                if run["run_number"] > current["run_number"]:
+                    newer_completed = True
+                if run.get("conclusion") == "skipped" and recovery.skipped_service(
+                    api, run, source, branch
+                ):
+                    pending.pop(run["id"], None)
+                    settled_skips.add(run["id"])
+                    continue
+                if run.get("conclusion") != "success":
+                    terminal = "a prior writer ended without a completed checkpoint"
+                    continue
+                if record is not None:
+                    pair = evidence.get(run["id"])
+                    state = (
+                        pair[1]
+                        if pair is not None
+                        else saved_checkpoint(api, cutover, run, branch, now)
+                    )
+                else:
+                    state = recovery.checkpoint_payload(
+                        api, run, source, branch, recovery.effect_floor(api, source), now
+                    )
+                    frontier = state["recovery_frontier"]
+                    if legacy and source == cutover.anchor_source:
+                        if (
+                            frontier.get("fence")
+                            or frontier.get("pending")
+                            or frontier.get("authority") is not True
+                        ):
+                            terminal = (
+                                "legacy writer history is unresolved before protected cutover"
+                            )
+                    elif (
+                        not admitted
+                        and source == cutover.freeze_source
+                        and frontier.get("observation_only") is True
+                    ):
+                        inherited = recovery.merge_budgets(
+                            anchor_state, [item for _, item in evidence.values()]
+                        )
+                        if any(
+                            inherited.get(ledger, {}).get(key) != value
+                            for ledger in ("reruns", "recoveries")
+                            for key, value in state.get(ledger, {}).items()
+                        ):
+                            terminal = "the observer checkpoint introduces an unaccounted spend"
+                        elif "observation_gaps" not in frontier:
+                            observer_seen = True
+                    else:
+                        terminal = "an unreconciled writer executed outside the protected record"
+                pending.pop(run["id"], None)
+                evidence[run["id"]] = (run, state)
+                frontier = state["recovery_frontier"]
+                if frontier.get("cutover_terminal") is True:
+                    terminal = (
+                        terminal or frontier.get("fence") or "prior cutover has unresolved effects"
+                    )
+                for item in frontier.get("pending", []):
+                    actor = known.get(item["run_id"])
+                    if actor is None or actor.get("run_attempt") != item["run_attempt"]:
+                        terminal = (
+                            "a saved pending identity escaped the verified checkpoint interval"
+                        )
+            except (core.EligibilityError, recovery.RecoveryRefused) as error:
+                transient = str(error)
+                pending[run["id"]] = 1
+        if not observer_seen:
+            transient = (
+                "continuing activation has no authenticated observation-only writer after freeze"
+            )
+        if newer_completed:
+            transient = "a newer execution completed before this writer could reconcile"
+    except (core.EligibilityError, recovery.RecoveryRefused) as error:
+        transient = str(error)
+
+    selected = previous
+    candidates = [state for _, state in evidence.values()]
+    if candidates:
+        nearest = max(candidates, key=lambda state: state["run_id"])
+        selected = (
+            nearest if selected is None or nearest["run_id"] >= selected["run_id"] else selected
+        )
+    if selected is not None:
+        try:
+            selected = recovery.merge_budgets(selected, candidates)
+            denied = recovery.validate_state(
+                {**selected, **cutover.denials, "ordinary_subjects": {}},
+                repository=api.repository,
+                run_id=selected["run_id"],
+                implementation=selected["implementation_revision"],
+                now=now,
+            )
+            if any(entry["phase"] == "prepared" for entry in denied["recoveries"].values()):
+                raise recovery.RecoveryRefused(
+                    "approved denial record contains a prepared reservation"
+                )
+            selected = recovery.merge_budgets(selected, [denied])
+            if (
+                cutover.mode == "continuing"
+                and not admitted
+                and not (terminal or transient or pending)
+            ):
+                import_ordinary_subjects(api, selected)
+            for entry in selected["recoveries"].values():
+                if entry["phase"] == "prepared" and entry["authority"] != implementation:
+                    entry["phase"] = "suspended"
+            if selected["implementation_revision"] != implementation:
+                selected["reports"] = {}
+        except (core.EligibilityError, recovery.RecoveryRefused) as error:
+            transient = transient or str(error)
+    history = observations if observations is not None else core.ObservationHistory()
+    known_gaps = history.retained_gaps | set(prior.get("observation_gaps", []))
+    history.overflow |= prior.get("observation_gap_overflow") is True
+    for _run, state in sorted(
+        evidence.values(), key=lambda pair: pair[0]["run_number"], reverse=True
+    ):
+        saved = state["recovery_frontier"]
+        history.read_metadata_frontier(saved)
+        known_gaps.update(saved.get("observation_gaps", []))
+        history.overflow |= saved.get("observation_gap_overflow") is True
+    if history.overflow:
+        known_gaps.update(history.gaps or [])
+        terminal = terminal or "prior observation gap identities exceeded their bound"
+    try:
+        api.check_deadline()
+    except core.ProofDeadline as error:
+        transient = transient or str(error)
+    if verified_interval is not None and not (terminal or transient or pending):
+        history.cover_metadata_interval(verified_interval, created)
+        # The time range only proves enumeration. Clear exact IDs separately
+        # where this sequence authenticated a checkpoint or a guarded skip.
+        known_gaps -= evidence.keys() | settled_skips
+    if history.metadata_since is not None:
+        known_gaps.update(history.gaps or [])
+    history.record_gaps(
+        known_gaps, incomplete=bool(known_gaps) or history.metadata_since is not None
+    )
+    if history.metadata_since is not None or history.gaps:
+        transient = transient or "protected writer proof leaves unresolved observation history"
+    fence = terminal or transient
+    authority = checkpoint is not None and fence is None and not pending
+    can_effect = (
+        authority
+        and admitted
+        and checkpoint is not None
+        and recovery.immutable_service_source(checkpoint) == implementation
+    )
+    retained_anchor = prior.get("predecessor_run_id") if checkpoint is None else checkpoint["id"]
+    frontier = {
+        "protocol": 1,
+        "floor": floor.isoformat(),
+        "service_created_at": created.isoformat(),
+        "authority": authority,
+        "fence": fence,
+        "pending": [
+            {"run_id": run, "run_attempt": attempt} for run, attempt in sorted(pending.items())
+        ],
+        "predecessor_run_id": retained_anchor,
+        "cutover": previous_record if previous_record is not None else cutover.identity,
+        "cutover_terminal": terminal is not None,
+        "observation_only": not can_effect,
+    }
+    history.write_metadata_coverage(frontier)
+    if history.metadata_since is not None or history.gaps:
+        history.write_gaps(frontier)
+    return recovery.ServiceContext(
+        selected,
+        frontier,
+        created,
+        current["id"],
+        current["run_attempt"],
+        can_effect,
+        can_effect,
+        checkpoint,
+    )

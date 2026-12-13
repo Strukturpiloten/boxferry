@@ -1,0 +1,380 @@
+---
+name: Shared bound validation plan
+
+on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
+      automation_sha:
+        required: true
+        type: string
+      policy_sha:
+        required: true
+        type: string
+      config_path:
+        required: true
+        type: string
+      binding_mode:
+        description: auto-pr-base-v1 selects the admitted stale-event proof; event otherwise.
+        default: event
+        type: string
+    outputs:
+      binding_mode:
+        value: ${{ jobs.plan.outputs.binding_mode }}
+      policy_sha:
+        value: ${{ jobs.plan.outputs.policy_sha }}
+      automation_sha:
+        value: ${{ jobs.plan.outputs.automation_sha }}
+      source_head_sha:
+        value: ${{ jobs.plan.outputs.source_head_sha }}
+      plan:
+        value: ${{ jobs.plan.outputs.plan }}
+      profile:
+        value: ${{ jobs.plan.outputs.profile }}
+      select_rust:
+        value: ${{ jobs.plan.outputs.select_rust }}
+      select_msrv:
+        value: ${{ jobs.plan.outputs.select_msrv }}
+      select_coverage:
+        value: ${{ jobs.plan.outputs.select_coverage }}
+      select_dependencies:
+        value: ${{ jobs.plan.outputs.select_dependencies }}
+      select_documentation:
+        value: ${{ jobs.plan.outputs.select_documentation }}
+      select_api:
+        value: ${{ jobs.plan.outputs.select_api }}
+      select_api_release_type:
+        value: ${{ jobs.plan.outputs.select_api_release_type }}
+      select_quality:
+        value: ${{ jobs.plan.outputs.select_quality }}
+      select_automation:
+        value: ${{ jobs.plan.outputs.select_automation }}
+      select_release_binaries:
+        value: ${{ jobs.plan.outputs.select_release_binaries }}
+      select_canonical_artifact_integrity:
+        value: ${{ jobs.plan.outputs.select_canonical_artifact_integrity }}
+      select_kubernetes_artifact_integrity:
+        value: ${{ jobs.plan.outputs.select_kubernetes_artifact_integrity }}
+      select_compose_provider_integrity:
+        value: ${{ jobs.plan.outputs.select_compose_provider_integrity }}
+      select_release_metadata:
+        value: ${{ jobs.plan.outputs.select_release_metadata }}
+      select_semver_release_type:
+        value: ${{ jobs.plan.outputs.select_semver_release_type }}
+      select_semver:
+        value: ${{ jobs.plan.outputs.select_semver }}
+      select_migration_readiness:
+        value: ${{ jobs.plan.outputs.select_migration_readiness }}
+      select_lockfile_release_age:
+        value: ${{ jobs.plan.outputs.select_lockfile_release_age }}
+      select_native_conformance:
+        value: ${{ jobs.plan.outputs.select_native_conformance }}
+      select_devcontainer_validation:
+        value: ${{ jobs.plan.outputs.select_devcontainer_validation }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    name: Source plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      binding_mode: ${{ steps.bootstrap.outputs.binding_mode }}
+      policy_sha: ${{ steps.bootstrap.outputs.policy_sha }}
+      automation_sha: ${{ steps.bootstrap.outputs.automation_sha }}
+      source_head_sha: ${{ steps.fresh.outputs.source_head_sha }}
+      plan: ${{ steps.plan.outputs.plan }}
+      profile: ${{ steps.plan.outputs.profile }}
+      select_rust: ${{ steps.plan.outputs.select_rust }}
+      select_msrv: ${{ steps.plan.outputs.select_msrv }}
+      select_coverage: ${{ steps.plan.outputs.select_coverage }}
+      select_dependencies: ${{ steps.plan.outputs.select_dependencies }}
+      select_documentation: ${{ steps.plan.outputs.select_documentation }}
+      select_api: ${{ steps.plan.outputs.select_api }}
+      select_api_release_type: ${{ steps.plan.outputs.select_api_release_type }}
+      select_quality: ${{ steps.plan.outputs.select_quality }}
+      select_automation: ${{ steps.plan.outputs.select_automation }}
+      select_release_binaries: ${{ steps.plan.outputs.select_release_binaries }}
+      select_canonical_artifact_integrity: ${{ steps.plan.outputs.select_canonical_artifact_integrity }}
+      select_kubernetes_artifact_integrity: ${{ steps.plan.outputs.select_kubernetes_artifact_integrity }}
+      select_compose_provider_integrity: ${{ steps.plan.outputs.select_compose_provider_integrity }}
+      select_release_metadata: ${{ steps.plan.outputs.select_release_metadata }}
+      select_semver_release_type: ${{ steps.plan.outputs.select_semver_release_type }}
+      select_semver: ${{ steps.plan.outputs.select_semver }}
+      select_migration_readiness: ${{ steps.plan.outputs.select_migration_readiness }}
+      select_lockfile_release_age: ${{ steps.plan.outputs.select_lockfile_release_age }}
+      select_native_conformance: ${{ steps.plan.outputs.select_native_conformance }}
+      select_devcontainer_validation: ${{ steps.plan.outputs.select_devcontainer_validation }}
+    steps:
+      # This registered immutable inline bootstrap precedes every selected-code checkout/import.
+      - name: Admit protected source before loading selected code
+        id: bootstrap
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          AUTOMATION_SHA: ${{ inputs.automation_sha }}
+          POLICY_SHA: ${{ inputs.policy_sha }}
+          BINDING_MODE: ${{ inputs.binding_mode }}
+          BOOTSTRAP_HINT: ${{ runner.temp }}/dependency-fresh-binding.json
+        run: |
+          python3 -I - <<'PY_BOOTSTRAP'
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          def require(value, message):
+              if not value:
+                  raise SystemExit('Fresh source bootstrap refused: ' + message)
+
+          def unique(pairs):
+              value = {}
+              for key, item in pairs:
+                  require(key not in value, 'duplicate JSON key')
+                  value[key] = item
+              return value
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          candidate = os.environ['CANDIDATE_SHA']
+          implementation = os.environ['AUTOMATION_SHA']
+          policy = os.environ['POLICY_SHA']
+          mode = os.environ['BINDING_MODE']
+          requested_mode = mode
+          expected_policy = policy
+          produce_hint = bool(os.environ.get('BOOTSTRAP_HINT'))
+          require(all(re.fullmatch('[0-9a-f]{40}', value) for value in (candidate, implementation, policy)), 'immutable SHAs required')
+          require(candidate == os.environ['GITHUB_SHA'], 'actual job SHA mismatch')
+          require(mode in ('event', 'auto-pr-base-v1', 'fresh-pr-base-v1'), 'unknown capability')
+
+          def get(path, deadline=None):
+              remaining = 15 if deadline is None else min(15, deadline - time.monotonic())
+              require(remaining > 0, 'immutable workflow registration deadline')
+              request = Request('https://api.github.com/repos/' + repo + ('/' + path if path else ''),
+                                headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+              with build_opener(NoRedirect).open(request, timeout=remaining) as response:
+                  raw = response.read(4194305)
+              require(len(raw) <= 4194304, 'metadata byte budget')
+              value = json.loads(raw, object_pairs_hook=unique)
+              require(deadline is None or time.monotonic() < deadline, 'immutable workflow registration deadline')
+              return value
+
+          def admitted_run(repo_id, workflow_id, event_pr, source):
+              run_number = os.environ['GITHUB_RUN_ID']
+              require(re.fullmatch('[1-9][0-9]{0,19}', run_number) is not None, 'run identity')
+              require(type(event_pr.get('number')) is int and event_pr['number'] > 0, 'original PR identity')
+              workflows = {
+                  'Strukturpiloten/boxferry/.github/workflows/' + name
+                  for name in ('shared-validation-plan.yml', 'shared-dependency-wait.yml')
+              }
+              known = {}
+              deadline = time.monotonic() + 15
+              for read in range(3):
+                  run = get('actions/runs/' + run_number, deadline)
+                  require(isinstance(run, dict) and type(run.get('id')) is int and run['id'] == int(run_number)
+                          and type(run.get('run_attempt')) is int and run['run_attempt'] == 1
+                          and type(run.get('workflow_id')) is int and run['workflow_id'] == workflow_id
+                          and run.get('path') == '.github/workflows/ci.yml' and run.get('event') == 'pull_request'
+                          and run.get('head_sha') == source, 'run identity')
+                  for key in ('repository', 'head_repository'):
+                      value = run.get(key)
+                      require(isinstance(value, dict) and type(value.get('id')) is int
+                              and value['id'] == repo_id and value.get('full_name') == repo, 'run repository')
+                  prs = run.get('pull_requests')
+                  require(isinstance(prs, list) and len(prs) == 1 and isinstance(prs[0], dict)
+                          and type(prs[0].get('number')) is int and prs[0]['number'] == event_pr['number']
+                          and isinstance(prs[0].get('head'), dict) and prs[0]['head'].get('sha') == source,
+                          'original event PR/source changed')
+                  values = run.get('referenced_workflows', [])
+                  require(isinstance(values, list) and len(values) <= 30, 'malformed immutable registration')
+                  references = {}
+                  for item in values:
+                      require(isinstance(item, dict) and isinstance(item.get('path'), str)
+                              and isinstance(item.get('sha'), str)
+                              and re.fullmatch('[0-9a-f]{40}', item['sha']), 'malformed immutable registration')
+                      name, marker, ref = item['path'].partition('@')
+                      require(name and marker and ref and name not in references, 'duplicate or malformed immutable registration')
+                      references[name] = (ref, item['sha'])
+                      if name in workflows:
+                          require(references[name] == (implementation, implementation), 'admitted immutable registration')
+                  require(all(references.get(name) == value for name, value in known.items()),
+                          'immutable registration changed during confirmation')
+                  known = references
+                  if workflows <= references.keys():
+                      return
+                  remaining = deadline - time.monotonic()
+                  if read == 2 or remaining <= 0:
+                      break
+                  time.sleep(min(1, remaining))
+              require(False, 'admitted immutable registration is still missing')
+
+          event_pr = None
+          event_base = policy
+          if mode in ('auto-pr-base-v1', 'fresh-pr-base-v1') or (produce_hint and os.environ['GITHUB_EVENT_NAME'] == 'pull_request'):
+              require(os.environ['GITHUB_EVENT_NAME'] == 'pull_request', 'PR event required')
+              require('GITHUB_EVENT_PATH' in os.environ, 'original event metadata required')
+              event_path = Path(os.environ['GITHUB_EVENT_PATH'])
+              require(event_path.stat().st_size <= 4194304, 'event byte budget')
+              payload = event_path.read_bytes()
+              require(len(payload) <= 4194304, 'event byte budget')
+              event = json.loads(payload, object_pairs_hook=unique)
+              event_pr = event.get('pull_request') if isinstance(event, dict) else None
+              require(isinstance(event_pr, dict) and isinstance(event_pr.get('base'), dict) and isinstance(event_pr.get('head'), dict), 'original PR/base/source metadata required')
+              event_base = event_pr['base'].get('sha')
+              require(isinstance(event_base, str) and re.fullmatch('[0-9a-f]{40}', event_base), 'original event base SHA')
+              source = event_pr['head']['sha']
+              require(isinstance(source, str) and re.fullmatch('[0-9a-f]{40}', source), 'original event source SHA')
+              if mode != 'fresh-pr-base-v1':
+                  require(event_base == expected_policy, 'explicit event base mismatch')
+          if mode in ('auto-pr-base-v1', 'event') and event_pr is not None:
+              commit = get('git/commits/' + candidate)
+              parents = [item.get('sha') for item in commit.get('parents', [])]
+              require(commit.get('sha') == candidate and len(parents) == 2 and parents[1] == source,
+                      'exact tested source parents required for selection')
+              # Current event bases, including tool/workflow changes and later attempts, retain
+              # their existing admission and retry path. A stale event has no event fallback.
+              if mode == 'auto-pr-base-v1':
+                  mode = 'event' if parents[0] == event_base else 'fresh-pr-base-v1'
+              else:
+                  require(parents[0] == event_base, 'event mode requires exact original [P,H] parents')
+          if mode == 'fresh-pr-base-v1':
+              require(os.environ['GITHUB_EVENT_NAME'] == 'pull_request' and os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'ordinary original PR required')
+              identities = {
+                  'Strukturpiloten/boxferry': (1318220645, 324427239),
+                  'Strukturpiloten/compose-lens': (1318221040, 324427250),
+                  'Strukturpiloten/podman-lens': (1339989072, 338173591),
+                  'Strukturpiloten/quadlet-lens': (1318221344, 324427267),
+              }
+              require(repo in identities, 'unreviewed repository')
+              metadata = get('')
+              repo_id, workflow_id = identities[repo]
+              require(metadata.get('id') == repo_id and metadata.get('full_name') == repo and metadata.get('owner', {}).get('id') == 239347111 and metadata.get('default_branch') == 'main', 'repository identity')
+              admitted_run(repo_id, workflow_id, event_pr, source)
+              pr = get('pulls/' + str(event_pr['number']))
+              require(pr.get('number') == event_pr['number'] and source == pr.get('head', {}).get('sha'), 'original event PR/source changed')
+              require(pr.get('user', {}).get('login') == 'renovate[bot]' and pr.get('user', {}).get('type') == 'Bot', 'owned Renovate proposal')
+              require(pr.get('head', {}).get('ref') != 'renovate/shared-boxferry-automation', 'authority transition is not fresh binding')
+              source = pr.get('head', {}).get('sha')
+              require(pr.get('state') == 'open' and pr.get('draft') is False and pr.get('mergeable') is True and pr.get('base', {}).get('ref') == 'main', 'open mergeable default-branch PR')
+              require(all(pr.get(key, {}).get('repo', {}).get('id') == repo_id for key in ('base', 'head')), 'source identity')
+              branch = get('branches/main')
+              require(branch.get('protected') is True and branch.get('name') == 'main', 'protected default branch')
+              ref = get('git/ref/heads/main')
+              require(ref.get('ref') == 'refs/heads/main' and ref.get('object', {}).get('type') == 'commit', 'target ref')
+              policy = ref['object']['sha']
+              require(re.fullmatch('[0-9a-f]{40}', policy), 'target SHA')
+              if requested_mode == 'fresh-pr-base-v1':
+                  require(expected_policy == policy, 'explicit admitted policy differs from protected B')
+              require(event_base != policy, 'fresh binding requires a positively stale event base')
+              ancestry = get('compare/' + event_base + '...' + policy)
+              require(ancestry.get('status') == 'ahead' and ancestry.get('merge_base_commit', {}).get('sha') == event_base,
+                      'stale event base must be an ancestor of current protected target')
+              commit = get('git/commits/' + candidate)
+              require(commit.get('sha') == candidate and [item.get('sha') for item in commit.get('parents', [])] == [policy, source], 'exact ordered [B,H] parents')
+              def inventory(sha):
+                  tree = get('git/trees/' + sha + '?recursive=1')
+                  require(tree.get('truncated') is False and isinstance(tree.get('tree'), list) and len(tree['tree']) <= 20000, 'bounded complete Git inventory')
+                  result = {}
+                  for item in tree['tree']:
+                      path = item.get('path')
+                      require(isinstance(path, str) and path not in result, 'unique tree paths')
+                      result[path] = (item.get('mode'), item.get('type'), item.get('sha'))
+                  return result
+              base_tree, tested_tree = inventory(policy), inventory(candidate)
+              def blob(path, limit):
+                  entry = base_tree.get(path, ())
+                  require(len(entry) == 3 and entry[0] in ('100644', '100755') and entry[1] == 'blob', 'regular protected blob')
+                  value = get('git/blobs/' + entry[2])
+                  require(value.get('encoding') == 'base64', 'bounded encoded Git blob')
+                  data = base64.b64decode(value['content'], validate=False)
+                  require(len(data) <= limit and value.get('size') == len(data), 'blob byte budget')
+                  require(hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data, usedforsecurity=False).hexdigest() == entry[2], 'Git blob integrity')
+                  return data
+              manifest = json.loads(blob('.github/automation.json', 8192), object_pairs_hook=unique)
+              require(set(manifest) == {'schema', 'repository', 'revision', 'policy', 'interface'} and manifest['schema'] == 1 and manifest['interface'] == 1 and manifest['repository'] == 'Strukturpiloten/boxferry' and manifest['revision'] == implementation, 'protected authority A(B) must equal C')
+              closed = {path for path in base_tree.keys() | tested_tree.keys() if path.startswith('.github/workflows/')} | {'.github/automation.json', manifest['policy']}
+              require(all(base_tree.get(path) == tested_tree.get(path) and base_tree.get(path, (None,))[0] in ('100644', '100755') for path in closed), 'closed workflow/policy source at X/B')
+              caller = blob('.github/workflows/ci.yml', 262144).decode('utf-8')
+              for job, path in (('validation-plan', 'shared-validation-plan.yml'), ('lockfile-release-age', 'shared-dependency-wait.yml')):
+                  workflow = 'Strukturpiloten/boxferry/.github/workflows/' + path
+                  blocks = re.findall(r'(?ms)^  ' + job + r':\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)', caller)
+                  require(len(blocks) == 1 and re.search(r'(?m)^    uses: ' + re.escape(workflow + '@' + implementation) + r'(?: # automation-v1 interface v1)?$', blocks[0]) and '      automation_sha: ' + implementation + '\n' in blocks[0], 'protected caller declaration')
+          if event_pr is not None and produce_hint:
+              hint = {'schema': 1, 'capability': 'fresh-pr-base-v1', 'binding_mode': mode,
+                      'repository': repo, 'run_id': int(os.environ['GITHUB_RUN_ID']),
+                      'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']), 'pull_request': event_pr['number'],
+                      'candidate_sha': candidate, 'source_head_sha': event_pr['head']['sha'],
+                      'event_base_sha': event_base}
+              encoded = json.dumps(hint, sort_keys=True, separators=(',', ':')).encode()
+              Path(os.environ['BOOTSTRAP_HINT']).write_bytes(encoded + b'\n')
+              print('boxferry-source-plan-v1 sha256=' + hashlib.sha256(encoded).hexdigest())
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('policy_sha=' + policy + '\n' + 'automation_sha=' + implementation + '\n' + 'binding_mode=' + mode + '\n')
+          PY_BOOTSTRAP
+      - name: Retain the early run-scoped selection before loading selected code
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-fresh-binding-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-fresh-binding.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Check out the admitted immutable implementation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          ref: ${{ steps.bootstrap.outputs.automation_sha }}
+          path: _automation
+          persist-credentials: false
+      - name: Independently resolve fresh source and record the early locator
+        if: steps.bootstrap.outputs.binding_mode == 'fresh-pr-base-v1'
+        id: fresh
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          AUTOMATION_SHA: ${{ steps.bootstrap.outputs.automation_sha }}
+          POLICY_SHA: ${{ steps.bootstrap.outputs.policy_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C _automation rev-parse HEAD)" = "${AUTOMATION_SHA}"
+          PYTHONPATH="${GITHUB_WORKSPACE}/_automation/automation/src" python3 -P -m boxferry_ci.fresh_binding source \
+            --candidate-sha "${CANDIDATE_SHA}" --automation-sha "${AUTOMATION_SHA}" --policy-sha "${POLICY_SHA}" \
+            --github-output "${GITHUB_OUTPUT}"
+      - name: Bind exact candidate and common trusted policy
+        id: source
+        uses: ./_automation/.github/actions/shared-source
+        with:
+          candidate-sha: ${{ inputs.candidate_sha }}
+          automation-sha: ${{ steps.bootstrap.outputs.automation_sha }}
+          policy-sha: ${{ steps.bootstrap.outputs.policy_sha }}
+          config-path: ${{ inputs.config_path }}
+          binding-mode: ${{ steps.bootstrap.outputs.binding_mode }}
+      - name: Install admitted locked Python tooling
+        uses: ./_automation/.github/actions/shared-python
+      - name: Plan against the independently proven common base
+        id: plan
+        shell: bash
+        env:
+          POLICY_SHA: ${{ steps.bootstrap.outputs.policy_sha }}
+          AUTOMATION_SHA: ${{ steps.bootstrap.outputs.automation_sha }}
+          HEAD_SHA: ${{ steps.fresh.outputs.source_head_sha || github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          POLICY_CONFIG: ${{ steps.source.outputs.config }}
+        run: |
+          uv run --locked --project _automation/automation python -m boxferry_ci plan \
+            --repository-root source --config "${POLICY_CONFIG}" --event "${GITHUB_EVENT_NAME}" \
+            --base-sha "${POLICY_SHA}" --head-sha "${HEAD_SHA}" --tested-sha "${GITHUB_SHA}" \
+            --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" --github-output "${GITHUB_OUTPUT}"

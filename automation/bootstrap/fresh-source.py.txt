@@ -1,0 +1,199 @@
+import base64
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+def require(value, message):
+    if not value:
+        raise SystemExit('Fresh source bootstrap refused: ' + message)
+
+def unique(pairs):
+    value = {}
+    for key, item in pairs:
+        require(key not in value, 'duplicate JSON key')
+        value[key] = item
+    return value
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+repo = os.environ['GITHUB_REPOSITORY']
+candidate = os.environ['CANDIDATE_SHA']
+implementation = os.environ['AUTOMATION_SHA']
+policy = os.environ['POLICY_SHA']
+mode = os.environ['BINDING_MODE']
+requested_mode = mode
+expected_policy = policy
+produce_hint = bool(os.environ.get('BOOTSTRAP_HINT'))
+require(all(re.fullmatch('[0-9a-f]{40}', value) for value in (candidate, implementation, policy)), 'immutable SHAs required')
+require(candidate == os.environ['GITHUB_SHA'], 'actual job SHA mismatch')
+require(mode in ('event', 'auto-pr-base-v1', 'fresh-pr-base-v1'), 'unknown capability')
+
+def get(path, deadline=None):
+    remaining = 15 if deadline is None else min(15, deadline - time.monotonic())
+    require(remaining > 0, 'immutable workflow registration deadline')
+    request = Request('https://api.github.com/repos/' + repo + ('/' + path if path else ''),
+                      headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+    with build_opener(NoRedirect).open(request, timeout=remaining) as response:
+        raw = response.read(4194305)
+    require(len(raw) <= 4194304, 'metadata byte budget')
+    value = json.loads(raw, object_pairs_hook=unique)
+    require(deadline is None or time.monotonic() < deadline, 'immutable workflow registration deadline')
+    return value
+
+def admitted_run(repo_id, workflow_id, event_pr, source):
+    run_number = os.environ['GITHUB_RUN_ID']
+    require(re.fullmatch('[1-9][0-9]{0,19}', run_number) is not None, 'run identity')
+    require(type(event_pr.get('number')) is int and event_pr['number'] > 0, 'original PR identity')
+    workflows = {
+        'Strukturpiloten/boxferry/.github/workflows/' + name
+        for name in ('shared-validation-plan.yml', 'shared-dependency-wait.yml')
+    }
+    known = {}
+    deadline = time.monotonic() + 15
+    for read in range(3):
+        run = get('actions/runs/' + run_number, deadline)
+        require(isinstance(run, dict) and type(run.get('id')) is int and run['id'] == int(run_number)
+                and type(run.get('run_attempt')) is int and run['run_attempt'] == 1
+                and type(run.get('workflow_id')) is int and run['workflow_id'] == workflow_id
+                and run.get('path') == '.github/workflows/ci.yml' and run.get('event') == 'pull_request'
+                and run.get('head_sha') == source, 'run identity')
+        for key in ('repository', 'head_repository'):
+            value = run.get(key)
+            require(isinstance(value, dict) and type(value.get('id')) is int
+                    and value['id'] == repo_id and value.get('full_name') == repo, 'run repository')
+        prs = run.get('pull_requests')
+        require(isinstance(prs, list) and len(prs) == 1 and isinstance(prs[0], dict)
+                and type(prs[0].get('number')) is int and prs[0]['number'] == event_pr['number']
+                and isinstance(prs[0].get('head'), dict) and prs[0]['head'].get('sha') == source,
+                'original event PR/source changed')
+        values = run.get('referenced_workflows', [])
+        require(isinstance(values, list) and len(values) <= 30, 'malformed immutable registration')
+        references = {}
+        for item in values:
+            require(isinstance(item, dict) and isinstance(item.get('path'), str)
+                    and isinstance(item.get('sha'), str)
+                    and re.fullmatch('[0-9a-f]{40}', item['sha']), 'malformed immutable registration')
+            name, marker, ref = item['path'].partition('@')
+            require(name and marker and ref and name not in references, 'duplicate or malformed immutable registration')
+            references[name] = (ref, item['sha'])
+            if name in workflows:
+                require(references[name] == (implementation, implementation), 'admitted immutable registration')
+        require(all(references.get(name) == value for name, value in known.items()),
+                'immutable registration changed during confirmation')
+        known = references
+        if workflows <= references.keys():
+            return
+        remaining = deadline - time.monotonic()
+        if read == 2 or remaining <= 0:
+            break
+        time.sleep(min(1, remaining))
+    require(False, 'admitted immutable registration is still missing')
+
+event_pr = None
+event_base = policy
+if mode in ('auto-pr-base-v1', 'fresh-pr-base-v1') or (produce_hint and os.environ['GITHUB_EVENT_NAME'] == 'pull_request'):
+    require(os.environ['GITHUB_EVENT_NAME'] == 'pull_request', 'PR event required')
+    require('GITHUB_EVENT_PATH' in os.environ, 'original event metadata required')
+    event_path = Path(os.environ['GITHUB_EVENT_PATH'])
+    require(event_path.stat().st_size <= 4194304, 'event byte budget')
+    payload = event_path.read_bytes()
+    require(len(payload) <= 4194304, 'event byte budget')
+    event = json.loads(payload, object_pairs_hook=unique)
+    event_pr = event.get('pull_request') if isinstance(event, dict) else None
+    require(isinstance(event_pr, dict) and isinstance(event_pr.get('base'), dict) and isinstance(event_pr.get('head'), dict), 'original PR/base/source metadata required')
+    event_base = event_pr['base'].get('sha')
+    require(isinstance(event_base, str) and re.fullmatch('[0-9a-f]{40}', event_base), 'original event base SHA')
+    source = event_pr['head']['sha']
+    require(isinstance(source, str) and re.fullmatch('[0-9a-f]{40}', source), 'original event source SHA')
+    if mode != 'fresh-pr-base-v1':
+        require(event_base == expected_policy, 'explicit event base mismatch')
+if mode in ('auto-pr-base-v1', 'event') and event_pr is not None:
+    commit = get('git/commits/' + candidate)
+    parents = [item.get('sha') for item in commit.get('parents', [])]
+    require(commit.get('sha') == candidate and len(parents) == 2 and parents[1] == source,
+            'exact tested source parents required for selection')
+    # Current event bases, including tool/workflow changes and later attempts, retain
+    # their existing admission and retry path. A stale event has no event fallback.
+    if mode == 'auto-pr-base-v1':
+        mode = 'event' if parents[0] == event_base else 'fresh-pr-base-v1'
+    else:
+        require(parents[0] == event_base, 'event mode requires exact original [P,H] parents')
+if mode == 'fresh-pr-base-v1':
+    require(os.environ['GITHUB_EVENT_NAME'] == 'pull_request' and os.environ['GITHUB_RUN_ATTEMPT'] == '1', 'ordinary original PR required')
+    identities = {
+        'Strukturpiloten/boxferry': (1318220645, 324427239),
+        'Strukturpiloten/compose-lens': (1318221040, 324427250),
+        'Strukturpiloten/podman-lens': (1339989072, 338173591),
+        'Strukturpiloten/quadlet-lens': (1318221344, 324427267),
+    }
+    require(repo in identities, 'unreviewed repository')
+    metadata = get('')
+    repo_id, workflow_id = identities[repo]
+    require(metadata.get('id') == repo_id and metadata.get('full_name') == repo and metadata.get('owner', {}).get('id') == 239347111 and metadata.get('default_branch') == 'main', 'repository identity')
+    admitted_run(repo_id, workflow_id, event_pr, source)
+    pr = get('pulls/' + str(event_pr['number']))
+    require(pr.get('number') == event_pr['number'] and source == pr.get('head', {}).get('sha'), 'original event PR/source changed')
+    require(pr.get('user', {}).get('login') == 'renovate[bot]' and pr.get('user', {}).get('type') == 'Bot', 'owned Renovate proposal')
+    require(pr.get('head', {}).get('ref') != 'renovate/shared-boxferry-automation', 'authority transition is not fresh binding')
+    source = pr.get('head', {}).get('sha')
+    require(pr.get('state') == 'open' and pr.get('draft') is False and pr.get('mergeable') is True and pr.get('base', {}).get('ref') == 'main', 'open mergeable default-branch PR')
+    require(all(pr.get(key, {}).get('repo', {}).get('id') == repo_id for key in ('base', 'head')), 'source identity')
+    branch = get('branches/main')
+    require(branch.get('protected') is True and branch.get('name') == 'main', 'protected default branch')
+    ref = get('git/ref/heads/main')
+    require(ref.get('ref') == 'refs/heads/main' and ref.get('object', {}).get('type') == 'commit', 'target ref')
+    policy = ref['object']['sha']
+    require(re.fullmatch('[0-9a-f]{40}', policy), 'target SHA')
+    if requested_mode == 'fresh-pr-base-v1':
+        require(expected_policy == policy, 'explicit admitted policy differs from protected B')
+    require(event_base != policy, 'fresh binding requires a positively stale event base')
+    ancestry = get('compare/' + event_base + '...' + policy)
+    require(ancestry.get('status') == 'ahead' and ancestry.get('merge_base_commit', {}).get('sha') == event_base,
+            'stale event base must be an ancestor of current protected target')
+    commit = get('git/commits/' + candidate)
+    require(commit.get('sha') == candidate and [item.get('sha') for item in commit.get('parents', [])] == [policy, source], 'exact ordered [B,H] parents')
+    def inventory(sha):
+        tree = get('git/trees/' + sha + '?recursive=1')
+        require(tree.get('truncated') is False and isinstance(tree.get('tree'), list) and len(tree['tree']) <= 20000, 'bounded complete Git inventory')
+        result = {}
+        for item in tree['tree']:
+            path = item.get('path')
+            require(isinstance(path, str) and path not in result, 'unique tree paths')
+            result[path] = (item.get('mode'), item.get('type'), item.get('sha'))
+        return result
+    base_tree, tested_tree = inventory(policy), inventory(candidate)
+    def blob(path, limit):
+        entry = base_tree.get(path, ())
+        require(len(entry) == 3 and entry[0] in ('100644', '100755') and entry[1] == 'blob', 'regular protected blob')
+        value = get('git/blobs/' + entry[2])
+        require(value.get('encoding') == 'base64', 'bounded encoded Git blob')
+        data = base64.b64decode(value['content'], validate=False)
+        require(len(data) <= limit and value.get('size') == len(data), 'blob byte budget')
+        require(hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data, usedforsecurity=False).hexdigest() == entry[2], 'Git blob integrity')
+        return data
+    manifest = json.loads(blob('.github/automation.json', 8192), object_pairs_hook=unique)
+    require(set(manifest) == {'schema', 'repository', 'revision', 'policy', 'interface'} and manifest['schema'] == 1 and manifest['interface'] == 1 and manifest['repository'] == 'Strukturpiloten/boxferry' and manifest['revision'] == implementation, 'protected authority A(B) must equal C')
+    closed = {path for path in base_tree.keys() | tested_tree.keys() if path.startswith('.github/workflows/')} | {'.github/automation.json', manifest['policy']}
+    require(all(base_tree.get(path) == tested_tree.get(path) and base_tree.get(path, (None,))[0] in ('100644', '100755') for path in closed), 'closed workflow/policy source at X/B')
+    caller = blob('.github/workflows/ci.yml', 262144).decode('utf-8')
+    for job, path in (('validation-plan', 'shared-validation-plan.yml'), ('lockfile-release-age', 'shared-dependency-wait.yml')):
+        workflow = 'Strukturpiloten/boxferry/.github/workflows/' + path
+        blocks = re.findall(r'(?ms)^  ' + job + r':\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)', caller)
+        require(len(blocks) == 1 and re.search(r'(?m)^    uses: ' + re.escape(workflow + '@' + implementation) + r'(?: # automation-v1 interface v1)?$', blocks[0]) and '      automation_sha: ' + implementation + '\n' in blocks[0], 'protected caller declaration')
+if event_pr is not None and produce_hint:
+    hint = {'schema': 1, 'capability': 'fresh-pr-base-v1', 'binding_mode': mode,
+            'repository': repo, 'run_id': int(os.environ['GITHUB_RUN_ID']),
+            'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']), 'pull_request': event_pr['number'],
+            'candidate_sha': candidate, 'source_head_sha': event_pr['head']['sha'],
+            'event_base_sha': event_base}
+    encoded = json.dumps(hint, sort_keys=True, separators=(',', ':')).encode()
+    Path(os.environ['BOOTSTRAP_HINT']).write_bytes(encoded + b'\n')
+    print('boxferry-source-plan-v1 sha256=' + hashlib.sha256(encoded).hexdigest())
+with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+    output.write('policy_sha=' + policy + '\n' + 'automation_sha=' + implementation + '\n' + 'binding_mode=' + mode + '\n')

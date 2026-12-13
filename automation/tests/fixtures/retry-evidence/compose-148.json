@@ -1,0 +1,31 @@
+{
+  "repository": "Strukturpiloten/compose-lens",
+  "implementation": "79833af33f6bd48c8989ab36c3353b26c7005995",
+  "run": 47868057665,
+  "reader_job": 146799863833,
+  "gate_job": 146807803741,
+  "waiting_run": 47868070625,
+  "waiting_artifact": 16082510855,
+  "pull_request": 148,
+  "candidate": "d29514d74a64df6c96598bfa4c4868df97055196",
+  "base": "4da7000c0caa6db7cddba4d7b698a23932ae701c",
+  "source": "ab673578bbd4160dd90e9bb132d5282ffdcfe4b5",
+  "reader_completed": "2026-12-07T16:35:10Z",
+  "visibility": "2026-12-07T16:34:52Z",
+  "waiting_observed": "2026-12-07T16:34:26.807913Z",
+  "waiting_completed": "2026-12-07T16:34:57Z",
+  "publication": "2026-12-07T11:21:22.804920Z",
+  "recheck": "2026-12-10T11:21:22.804920Z",
+  "passing_results": 7,
+  "literal_receipt_lines": [
+    "Dependency eligibility: waiting for `d29514d74a64df6c96598bfa4c4868df97055196`.",
+    "Eligibility receipt returned.",
+    "- `block-buffer` version `0.12.2`: waiting; 72-hour publication or artifact observation hold; recheck after `2026-12-10T11:21:22.804920Z`."
+  ],
+  "gate_diagnostic": {
+    "schema": 1,
+    "stage": "gate",
+    "status": "failed",
+    "cause": "selected lockfile-release-age concluded failure"
+  }
+}
