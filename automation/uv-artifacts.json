@@ -3,13 +3,13 @@
   "assets": [
     {
       "filename": "uv-x86_64-unknown-linux-gnu.tar.gz",
-      "currentVersion": "0.13.9",
-      "sha256": "a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
+      "currentVersion": "0.13.14",
+      "sha256": "7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595"
     },
     {
       "filename": "uv-aarch64-unknown-linux-gnu.tar.gz",
-      "currentVersion": "0.13.9",
-      "sha256": "0797542018e541a9288855df555c8077eed06f7a47d206362030480e8ecc9f3d"
+      "currentVersion": "0.13.14",
+      "sha256": "491d65a789c851fd4c05d7bcd053086bcfd0c949f4bacf80dff267da2d2b16bc"
     }
   ]
 }
