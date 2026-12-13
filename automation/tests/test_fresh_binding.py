@@ -1173,6 +1173,30 @@ class FreshBinding(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "closure"):
                 subject.canonical_closure(self.api, C)
 
+    def test_canonical_source_closure_requires_locked_baseline_admission_helper(self) -> None:
+        helper = "automation/src/boxferry_ci/private_api_delta.py"
+        self.assertIn(helper, recovery.READER_CLOSURE)
+        paths = set(recovery.READER_CLOSURE) | set(subject.EXTRA_CLOSURE)
+        original = {path: (ROOT / path).read_bytes() for path in paths}
+        for change in ("matching", "missing", "mismatched"):
+            with self.subTest(change=change):
+                files = original.copy()
+                if change == "missing":
+                    del files[helper]
+                elif change == "mismatched":
+                    files[helper] += b"\n# different immutable helper\n"
+                canonical = API()
+                canonical.files(C, files)
+                self.api._fresh_closure = None
+                with patch.object(core, "GitHub", return_value=canonical):
+                    if change == "matching":
+                        subject.canonical_closure(self.api, C)
+                        self.assertEqual(self.api._fresh_closure, C)
+                    else:
+                        with self.assertRaises(ValueError):
+                            subject.canonical_closure(self.api, C)
+                        self.assertIsNone(self.api._fresh_closure)
+
     def test_inline_bootstrap_precedes_all_selected_code_and_is_identical_in_reader(self) -> None:
         plan = (ROOT / ".github/workflows/shared-validation-plan.yml").read_text()
         reader = (ROOT / ".github/workflows/shared-dependency-wait.yml").read_text()

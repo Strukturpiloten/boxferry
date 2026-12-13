@@ -1397,7 +1397,7 @@ class NativeRenovateContracts(unittest.TestCase):
         # Bootstrap above verifies the selected source. Read its workflow as inert
         # exact-commit data: the deliberately narrow extraction omits workflows.
         program = r"""
-import copy, hashlib, json, os, subprocess, sys, tempfile, textwrap, unittest
+import copy, hashlib, inspect, json, os, subprocess, sys, tempfile, textwrap, unittest
 from pathlib import Path
 root, pin = Path(sys.argv[1]), sys.argv[2]
 cache = root / 'target/boxferry-automation'
@@ -1430,6 +1430,10 @@ configuration = policy.load_policy(root / 'scripts/shared-validation-policy.json
 # Exercise the public CLI's actual export/dispatch wiring. Only runtime work
 # and unrelated Node metadata lookup are replaced with isolated test controls.
 from unittest.mock import patch
+# Only the authenticated selected implementation can declare the event-aware
+# interface. Read its parameter shape before patching qualify.
+parameters = inspect.signature(devcontainer_validation.qualify).parameters
+defaults = {'expected_architecture': None, 'binding_mode': 'event'}
 manifest = dict(schema=1, repositories={name: candidate
     for name in devcontainer_validation.ALL_REPOSITORIES})
 with tempfile.TemporaryDirectory(prefix='boxferry-admitted-cli-') as temporary:
@@ -1463,11 +1467,17 @@ with tempfile.TemporaryDirectory(prefix='boxferry-admitted-cli-') as temporary:
                     '--sources-json', json.dumps(manifest), '--engine', 'docker',
                     '--architecture', architecture, '--output', str(output),
                     '--github-output', str(github)])
-            assert qualify.call_count == 1
-            assert qualify.call_args.kwargs == dict(repository='boxferry', candidate=candidate,
+            expected = dict(repository='boxferry', candidate=candidate,
                 policy_sha=base, automation_sha=pin, source=root.resolve(), policy=root.resolve(),
                 automation=selected.resolve(), manifest=manifest, engine='docker', mode='hosted',
                 work=directory.resolve(), expected_architecture=architecture)
+            if 'binding_mode' in parameters:
+                expected['binding_mode'] = 'event'
+            assert tuple(parameters) == tuple(expected), parameters
+            for name, parameter in parameters.items():
+                assert parameter.kind == inspect.Parameter.KEYWORD_ONLY, parameter
+                assert parameter.default == defaults.get(name, inspect.Parameter.empty), parameter
+            qualify.assert_called_once_with(**expected)
             assert code == (0 if successful else 1)
             assert json.loads(output.read_text()) == report
             fields = dict(line.split('=', 1) for line in

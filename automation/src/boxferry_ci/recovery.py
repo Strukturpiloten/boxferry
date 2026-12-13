@@ -66,6 +66,7 @@ READER_CLOSURE = (
     "automation/src/boxferry_ci/fresh_binding.py",
     "automation/src/boxferry_ci/git_source.py",
     "automation/src/boxferry_ci/operational.py",
+    "automation/src/boxferry_ci/private_api_delta.py",
     "automation/src/boxferry_ci/queue_tree.py",
     "automation/src/boxferry_ci/retry_cutover.py",
     "automation/src/boxferry_ci/retry_evidence.py",

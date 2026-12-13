@@ -1043,9 +1043,13 @@ class RecoveryTests(unittest.TestCase):
     def test_pure_module_reader_closure_refuses_untrusted_source(self) -> None:
         root = Path(subject.__file__).resolve().parents[3]
         files = {path: (root / path).read_bytes() for path in subject.READER_CLOSURE}
-        for module in ("git_source", "eligibility_state"):
+        for module in ("git_source", "eligibility_state", "private_api_delta"):
             owned = f"automation/src/boxferry_ci/{module}.py"
             self.assertIn(owned, files)
+            canonical = API()
+            canonical.files(C, files)
+            with patch.object(core, "GitHub", return_value=canonical):
+                subject.reader_closure(self.api, C)
             for variant in ("missing", "tampered", "symlink", "wrong-source"):
                 canonical = API()
                 snapshot = dict(files)
