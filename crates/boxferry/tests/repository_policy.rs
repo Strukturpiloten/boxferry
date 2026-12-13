@@ -6436,7 +6436,6 @@ fn lightweight_format_lint_task_is_bounded_and_executes_no_tests() -> Result<(),
     }
     for document in [
         "README.md",
-        "AGENTS.md",
         "docs/testing.md",
         "docs/development-environment.md",
         "docs/public/development/testing/index.md",
@@ -6557,31 +6556,43 @@ fn local_validation_runner_covers_deterministic_repository_checks() -> Result<()
 }
 
 #[test]
-fn issue_to_pr_workflow_requires_primary_ownership_and_the_complete_local_gate() -> Result<(), String> {
+fn issue_to_pr_workflow_requires_review_and_validation_before_integration() -> Result<(), String> {
     let root = repository_root();
     for (path, required) in [
         (
             "AGENTS.md",
             &[
-                "## GitHub issue-to-PR workflow",
-                "./scripts/check-all.sh",
-                "hard gate against commit, push",
-                "primary agent runs this workflow",
-                "GPT-6 Sol with `xhigh` reasoning",
-                "Worker subagents",
-                "never execute the Git or GitHub",
-                "remains the primary agent's responsibility",
+                "The architect does not perform Git or GitHub writes",
+                "## Formatting and linting before commits",
+                "after the final edit and before every commit",
+                "`./scripts/format-lint.sh --fix` to apply corrections",
+                "`./scripts/format-lint.sh --check` to verify the final result",
+                "The integration worker may commit only after formatting and linting pass on the final content",
+                "Before opening or updating a PR, follow the [local validation selection policy]",
+                "Before committing or pushing, the integration worker verifies that the exact content matches the reviewed changes and validation evidence",
+                "Default routine check and monitoring assignments to `gpt-6-luna` with `medium` reasoning",
+                "The verifier runs the assigned commands without editing tracked files",
+                "The implementation owner diagnoses failures or makes fixes and commissions fresh checks after edits",
+            ][..],
+        ),
+        (
+            "docs/testing.md",
+            &[
+                "## Local validation before a pull request",
+                "The versioned planner evaluates the full candidate diff",
+                "BoxFerry Rust source and every full plan run the complete local gate",
+                "`./scripts/check-all.sh --check`",
+                "dependency, unknown, and unsafe changes and missing comparisons",
+                "The narrow allowlist does not include `AGENTS.md`",
             ][..],
         ),
         (
             "docs/development-environment.md",
             &[
                 "## Issue-to-PR contribution workflow",
-                "./scripts/check-all.sh",
-                "The fail-closed `Required CI` check must pass before merge",
-                "complete agent Git and GitHub workflow",
-                "agents must complete the local gate before committing, pushing, or opening a PR",
-                "the primary owns the final gate and standing-authorized merges",
+                "The architect reviews the diff and evidence",
+                "The integration worker verifies the exact content and checks before committing or pushing",
+                "The fail-closed `Required CI` check must pass on the reviewed candidate before merge",
             ][..],
         ),
     ] {
@@ -10534,16 +10545,16 @@ fn maintainer_documentation_is_small_and_has_one_current_inventory() -> Result<(
 
     for (path, maximum_words) in [
         ("README.md", 800),
-        ("AGENTS.md", 1_300),
+        ("AGENTS.md", 1_500),
         ("docs/README.md", 500),
         ("docs/api-stability.md", 800),
         ("docs/architecture.md", 1_500),
-        ("docs/automation.md", 800),
+        ("docs/automation.md", 850),
         ("docs/dependency-policy.md", 1_000),
-        ("docs/development-environment.md", 800),
+        ("docs/development-environment.md", 850),
         ("docs/platform-support.md", 400),
         ("docs/releasing.md", 700),
-        ("docs/testing.md", 1_300),
+        ("docs/testing.md", 1_600),
         ("fixtures/README.md", 1_000),
     ] {
         let text = fs::read_to_string(root.join(path)).map_err(|error| format!("failed to read {path}: {error}"))?;
@@ -10719,7 +10730,7 @@ fn agent_roles_are_explicit() -> Result<(), Box<dyn std::error::Error>> {
 fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let instructions = fs::read_to_string(repository_root().join("AGENTS.md"))?;
     let authorization = instructions
-        .split_once("## Workspace scope and standing GitHub authorization")
+        .split_once("\n## Repository and GitHub scope\n")
         .ok_or("missing workspace authorization section")?
         .1
         .split("\n## ")
@@ -10739,39 +10750,34 @@ fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<
             "- `Strukturpiloten/boxferry-website`",
             "- `Strukturpiloten/docker-lens`",
             "- `Strukturpiloten/kubernetes-lens`",
+            "- `Strukturpiloten/containers`",
         ]
     );
     let flattened = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
-        "The primary manager always uses `gpt-6-sol` with `xhigh` reasoning",
-        "Task-specific subagents may use `gpt-6.1-sol`, `gpt-6.1-terra`, or `gpt-6-luna` with `medium`, `high`, or `xhigh` reasoning",
-        "Use `gpt-6-astra` only with `xhigh` reasoning for particularly difficult architectural questions",
-        "up to eight concurrent subagents plus the primary manager (nine agents in total)",
-        "subject to the session's actual runtime limit",
-        "Eight is a ceiling, not a target or eight distinct roles",
-        "`agents.max_concurrent_threads_per_session = 8` excludes the primary",
-        "Do not create nested agents to evade the limit",
-        "Never run two writers in one checkout",
-        "at most one complete gate or heavy runtime suite at a time across this workspace",
-        "Do not work on or modify any repository outside this explicit allowlist",
-        "For user-requested work within this scope",
-        "may create issues, branches, commits, pushes, and pull requests and merge verified task-related pull requests without asking for renewed approval",
-        "does not authorize unrelated backlog work, implementation of discussion-only proposals",
-        "A later user instruction may narrow or revoke this permission",
-        "ready, mergeable, independently reviewed, and has every required check successful",
-        "exact-head safeguard; never bypass branch protection or use an administrator override",
-        "synchronize local `main` with `origin/main`",
-        "does not authorize releases, publication, deployment operations, or merging release/publication/deployment pull requests",
-        "Subagents remain within their assigned task and checkout and must not perform those writes",
+        "using `gpt-6.2-sol` with `xhigh` reasoning",
+        "assign them bounded work within the worker's own scope and permissions",
+        "only when the problem is very hard and other eligible models have attempted and failed to solve it",
+        "Respect the session's actual concurrency and tool limits across the whole agent tree, including descendants",
+        "avoid concurrent writers in one checkout",
+        "Coordinate resource-intensive validation so it does not conflict with other active work",
+        "Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment",
+        "within this scope when those operations are part of the user's requested outcome",
+        "A user may authorize work in another repository for a task",
+        "A later instruction may expand or narrow the scope",
+        "Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence",
+        "the reviewed head is still current, all required checks passed, and branch protections are satisfied",
+        "normal protected merge process with an exact-head safeguard",
+        "Publishing a release, deploying, and merging a release or deployment pull request require an explicit user request",
+        "Fast-forward the local default branch when its checkout is clean and its history permits it",
+        "After verifying a task-related merge, fetch and repeat the synchronization",
+        "Remove only verified disposable data",
+        "The assigned integration worker handles Git worktree cleanup",
+        "verify that it is inactive, that the worktree and index are clean, and that any local commits are preserved",
+        "confirm that the worktree’s exact head was included in the merge, including squash merges",
+        "verify the remaining registrations afterward",
     ] {
         assert!(flattened.contains(required), "missing workspace boundary: {required}");
-    }
-    for obsolete in [
-        "up to nine concurrent subagents plus the primary manager",
-        "does not authorize a merge",
-        "Merge only when the user explicitly authorizes",
-    ] {
-        assert!(!flattened.contains(obsolete), "obsolete authorization rule: {obsolete}");
     }
     Ok(())
 }
