@@ -4,6 +4,10 @@ name: Shared Dev Container validation
 on:
   workflow_call:
     inputs:
+      binding_mode:
+        description: Explicit fresh-pr-base-v1 source proof, or legacy event binding.
+        default: event
+        type: string
       candidate_sha:
         description: Exact caller candidate tested in this attempt.
         required: true
@@ -39,6 +43,27 @@ jobs:
       node_version: ${{ steps.resolve.outputs.node_version }}
       git_worktree_spec: ${{ steps.resolve.outputs.git_worktree_spec_sha256 }}
     steps:
+      - &validate-source-mode
+        name: Validate the explicit source binding mode
+        shell: bash
+        env:
+          BINDING_MODE: ${{ inputs.binding_mode }}
+        run: |
+          set -euo pipefail
+          case "${BINDING_MODE}" in
+            event|fresh-pr-base-v1) ;;
+            *) echo 'Unsupported source binding mode.' >&2; exit 1 ;;
+          esac
+      - &checkout-fresh-source
+        name: Check out the immutable fresh source action
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          ref: ${{ inputs.automation_sha }}
+          sparse-checkout: /.github/actions/shared-source/action.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Check out immutable shared automation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,12 +72,34 @@ jobs:
           path: _automation
           persist-credentials: false
       - name: Bind exact candidate and independently trusted policy
+        if: inputs.binding_mode == 'event'
         uses: ./_automation/.github/actions/shared-source
         with:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
           config-path: ${{ inputs.config_path }}
+      - &verify-fresh-action
+        name: Verify the selected action supports fresh source binding
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        shell: bash
+        env:
+          AUTOMATION_SHA: ${{ inputs.automation_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C _automation rev-parse HEAD)" = "${AUTOMATION_SHA}"
+          test "$(git rev-parse HEAD)" = "${AUTOMATION_SHA}"
+          cmp .github/actions/shared-source/action.yml _automation/.github/actions/shared-source/action.yml
+          grep -Fxq '  binding-mode:' .github/actions/shared-source/action.yml
+      - name: Bind caller candidate and policy in fresh mode
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        uses: ./.github/actions/shared-source
+        with:
+          candidate-sha: ${{ inputs.candidate_sha }}
+          automation-sha: ${{ inputs.automation_sha }}
+          policy-sha: ${{ inputs.policy_sha }}
+          config-path: ${{ inputs.config_path }}
+          binding-mode: fresh-pr-base-v1
       - name: Install the locked shared Python authority
         uses: ./_automation/.github/actions/shared-python
       - name: Resolve public sibling revisions without candidate execution
@@ -111,6 +158,8 @@ jobs:
       git_worktree_status: ${{ steps.qualify.outputs.git_worktree_status }}
       git_worktree_spec: ${{ steps.qualify.outputs.git_worktree_spec_sha256 }}
     steps:
+      - *validate-source-mode
+      - *checkout-fresh-source
       - name: Check out immutable shared automation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,12 +168,23 @@ jobs:
           path: _automation
           persist-credentials: false
       - name: Bind exact candidate and independently trusted policy
+        if: inputs.binding_mode == 'event'
         uses: ./_automation/.github/actions/shared-source
         with:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
           config-path: ${{ inputs.config_path }}
+      - *verify-fresh-action
+      - name: Bind caller candidate and policy in fresh mode
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        uses: ./.github/actions/shared-source
+        with:
+          candidate-sha: ${{ inputs.candidate_sha }}
+          automation-sha: ${{ inputs.automation_sha }}
+          policy-sha: ${{ inputs.policy_sha }}
+          config-path: ${{ inputs.config_path }}
+          binding-mode: fresh-pr-base-v1
       - name: Install the locked shared Python authority
         uses: ./_automation/.github/actions/shared-python
       - name: Install the selected canonical Node authority
@@ -153,6 +213,8 @@ jobs:
           POLICY_SHA: ${{ inputs.policy_sha }}
           AUTOMATION_SHA: ${{ inputs.automation_sha }}
           SOURCE_MANIFEST: ${{ needs.sources.outputs.sources }}
+          BINDING_MODE: ${{ inputs.binding_mode }}
+          GH_TOKEN: ${{ inputs.binding_mode == 'fresh-pr-base-v1' && github.token || '' }}
         run: |
           set -euo pipefail
           case "${GITHUB_REPOSITORY}" in
@@ -164,6 +226,7 @@ jobs:
             --repository "${GITHUB_REPOSITORY#*/}" --candidate-sha "${CANDIDATE_SHA}" \
             --source source --policy _policy --automation _automation \
             --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" \
+            --binding-mode "${BINDING_MODE}" \
             --mode hosted --engine "${engine}" --architecture amd64 \
             --sources-json "${SOURCE_MANIFEST}" \
             --output "${RUNNER_TEMP}/devcontainer-amd64/report.json" --github-output "${GITHUB_OUTPUT}"
@@ -193,6 +256,8 @@ jobs:
       git_worktree_status: ${{ steps.qualify.outputs.git_worktree_status }}
       git_worktree_spec: ${{ steps.qualify.outputs.git_worktree_spec_sha256 }}
     steps:
+      - *validate-source-mode
+      - *checkout-fresh-source
       - name: Check out immutable shared automation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,12 +266,23 @@ jobs:
           path: _automation
           persist-credentials: false
       - name: Bind exact candidate and independently trusted policy
+        if: inputs.binding_mode == 'event'
         uses: ./_automation/.github/actions/shared-source
         with:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
           config-path: ${{ inputs.config_path }}
+      - *verify-fresh-action
+      - name: Bind caller candidate and policy in fresh mode
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        uses: ./.github/actions/shared-source
+        with:
+          candidate-sha: ${{ inputs.candidate_sha }}
+          automation-sha: ${{ inputs.automation_sha }}
+          policy-sha: ${{ inputs.policy_sha }}
+          config-path: ${{ inputs.config_path }}
+          binding-mode: fresh-pr-base-v1
       - name: Install the locked shared Python authority
         uses: ./_automation/.github/actions/shared-python
       - name: Install the selected canonical Node authority
@@ -235,6 +311,8 @@ jobs:
           POLICY_SHA: ${{ inputs.policy_sha }}
           AUTOMATION_SHA: ${{ inputs.automation_sha }}
           SOURCE_MANIFEST: ${{ needs.sources.outputs.sources }}
+          BINDING_MODE: ${{ inputs.binding_mode }}
+          GH_TOKEN: ${{ inputs.binding_mode == 'fresh-pr-base-v1' && github.token || '' }}
         run: |
           set -euo pipefail
           case "${GITHUB_REPOSITORY}" in
@@ -246,6 +324,7 @@ jobs:
             --repository "${GITHUB_REPOSITORY#*/}" --candidate-sha "${CANDIDATE_SHA}" \
             --source source --policy _policy --automation _automation \
             --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" \
+            --binding-mode "${BINDING_MODE}" \
             --mode hosted --engine "${engine}" --architecture arm64 \
             --sources-json "${SOURCE_MANIFEST}" \
             --output "${RUNNER_TEMP}/devcontainer-arm64/report.json" --github-output "${GITHUB_OUTPUT}"

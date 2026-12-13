@@ -209,6 +209,28 @@ class QueueRaceTests(unittest.TestCase):
         for field in ("dependency_state", "reruns", "recoveries", "scan_cursor"):
             self.assertEqual(payload[field], self.previous[field], field)
 
+    def assert_observation_frontier(
+        self, payload: dict[str, Any], *, pending: list[dict[str, int]] | None = None
+    ) -> None:
+        # The recorded shape has no registered sequence fields. Its readable
+        # checkpoint supplies facts while the unenumerated interval stays open.
+        self.assertEqual(
+            payload["recovery_frontier"],
+            {
+                "protocol": 1,
+                "floor": self.api.floor.isoformat(),
+                "service_created_at": self.current["created_at"],
+                "authority": False,
+                "fence": self.previous["recovery_frontier"]["fence"],
+                "pending": [] if pending is None else pending,
+                "predecessor_run_id": None,
+                "observation_only": True,
+                "cutover_refused": False,
+                "observation_gaps": [],
+                "observation_metadata_since": self.prior["created_at"],
+            },
+        )
+
     def test_recorded_shape_defers_and_persists_real_checkpoint_without_any_effect(self) -> None:
         with (
             tempfile.TemporaryDirectory() as temporary,
@@ -219,14 +241,14 @@ class QueueRaceTests(unittest.TestCase):
             patch.object(recovery, "recover") as recover,
         ):
             output = Path(temporary) / core.STATE_FILE
-            expected_frontier = recovery.service_context(
-                self.api, self.current, self.previous, C, "main", NOW
-            ).frontier
             payload = self.service(output)
-            self.assertEqual(payload["recovery_frontier"], expected_frontier)
+            self.assert_observation_frontier(payload)
             self.assertEqual(json.loads(output.read_text()), payload)
             self.assertEqual(payload["reports"], {})
-            self.assertEqual(payload["infrastructure_errors"], [])
+            self.assertEqual(
+                payload["infrastructure_errors"],
+                ["Prior dependency observations remain incomplete within the history window"],
+            )
             self.assertEqual(len(payload["deferred_candidates"]), 1)
             deferred = payload["deferred_candidates"][0]
             self.assertEqual(deferred["source_run_id"], SOURCE_ID)
@@ -263,6 +285,9 @@ class QueueRaceTests(unittest.TestCase):
             output = Path(temporary) / core.STATE_FILE
             original_source = deepcopy(self.api.responses[f"actions/runs/{SOURCE_ID}"])
             deferred = self.service(output)
+            # Give the completed observation a distinct persisted cursor so
+            # the successor must consume it from the digest-verified archive.
+            deferred["scan_cursor"] += 1
             self.api.add({**self.current, "status": "completed", "conclusion": "success"}, deferred)
             self.api.history = {
                 "workflow_runs": [{"id": self.current["id"]}, {"id": self.prior["id"]}],
@@ -304,9 +329,10 @@ class QueueRaceTests(unittest.TestCase):
             self.assertEqual(self.api.responses[f"actions/runs/{SOURCE_ID}"], original_source)
             self.assertEqual(stable["deferred_candidates"], [])
             self.assertEqual(stable["reports"][REBUILT]["status"], "waiting")
-            self.assertEqual(stable["recovery_frontier"]["predecessor_run_id"], SERVICE_ID)
-            self.assertIsNone(stable["recovery_frontier"]["fence"])
-            self.assert_preserved(stable)
+            self.assert_observation_frontier(stable)
+            self.assertEqual(stable["scan_cursor"], deferred["scan_cursor"])
+            for field in ("dependency_state", "reruns", "recoveries"):
+                self.assertEqual(stable[field], self.previous[field], field)
             evaluate.assert_called_once()
             retry.assert_not_called()
             self.assertTrue(all(path == f"statuses/{REBUILT}" for path, _ in self.api.posts))
@@ -323,11 +349,10 @@ class QueueRaceTests(unittest.TestCase):
             patch.object(queue_tree, "verify_queue_tree", side_effect=self.move),
         ):
             output = Path(temporary) / core.STATE_FILE
-            expected_frontier = recovery.service_context(
-                self.api, self.current, self.previous, C, "main", NOW
-            ).frontier
             payload = self.service(output)
-            self.assertEqual(payload["recovery_frontier"], expected_frontier)
+            self.assert_observation_frontier(
+                payload, pending=[{"run_id": active["id"], "run_attempt": 1}]
+            )
             self.assert_preserved(payload)
             self.assertEqual(
                 payload["recovery_frontier"]["fence"], self.previous["recovery_frontier"]["fence"]
@@ -351,7 +376,10 @@ class QueueRaceTests(unittest.TestCase):
             patch.object(queue_tree, "verify_queue_tree", side_effect=self.move),
         ):
             payload = self.service(Path(temporary) / core.STATE_FILE)
-        self.assertIn("may have effected", payload["recovery_frontier"]["fence"])
+        self.assertIn(
+            "lacks completed original writer evidence", payload["recovery_frontier"]["fence"]
+        )
+        self.assertEqual(payload["recovery_frontier"]["observation_gaps"], [SERVICE_ID])
         self.assert_preserved(payload)
         self.assertEqual(self.api.posts, [])
         self.api.add({**self.current, "status": "completed", "conclusion": "success"}, payload)
@@ -359,8 +387,20 @@ class QueueRaceTests(unittest.TestCase):
             SERVICE_ID + 2, CREATED + timedelta(minutes=2), "in_progress", None
         )
         self.api.add(later)
-        advanced = recovery.service_context(self.api, later, payload, C, "main", NOW)
+        self.api.history = {
+            "workflow_runs": [{"id": self.current["id"]}, {"id": self.prior["id"]}],
+            "total_count": 2,
+        }
+        history = core.ObservationHistory(prior_expected=True)
+        previous = core.previous_state(self.api, C, "main", NOW, history=history)
+        self.assertIsNotNone(previous)
+        assert previous is not None
+        self.assertEqual(previous["run_id"], self.current["id"])
+        advanced = recovery.service_context(
+            self.api, later, previous, C, "main", NOW, observations=history
+        )
         self.assertEqual(advanced.frontier["fence"], payload["recovery_frontier"]["fence"])
+        self.assertEqual(advanced.frontier["observation_gaps"], [SERVICE_ID])
         self.assertFalse(advanced.can_prepare)
         self.assertFalse(advanced.can_effect)
 
@@ -534,17 +574,25 @@ class QueueRaceTests(unittest.TestCase):
             api.posts.append((f"actions/runs/{SOURCE_ID}/rerun-failed-jobs", {}))
             raise core.QueueTargetMoved(B, MOVED, binding)
 
+        # Exercise the handler after an authorized dispatch. The no-record
+        # observation path is covered by the real service controls above.
+        authorized = recovery.service_context(
+            self.api, self.current, self.previous, C, "main", NOW, observe_without_record=False
+        )
+        self.assertTrue(authorized.can_effect)
         with (
             tempfile.TemporaryDirectory() as temporary,
             patch.object(queue_tree, "verify_queue_tree"),
             patch.object(core, "evaluate", return_value=report),
-            patch.object(core, "rerun_ready", side_effect=attempted),
+            patch.object(recovery, "service_context", return_value=authorized),
+            patch.object(core, "rerun_ready", side_effect=attempted) as retry,
         ):
             payload = self.service(Path(temporary) / core.STATE_FILE)
         self.assertEqual(payload["deferred_candidates"], [])
         self.assertIn(N, payload["reports"])
         self.assertEqual(payload["reruns"][N], SOURCE_ID)
         self.assertTrue(payload["infrastructure_errors"])
+        retry.assert_called_once()
         self.assertIn((f"actions/runs/{SOURCE_ID}/rerun-failed-jobs", {}), self.api.posts)
 
     def test_main_persists_terminal_deferred_artifact_and_exits_successfully(self) -> None:

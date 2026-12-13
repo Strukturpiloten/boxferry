@@ -58,6 +58,7 @@ class Context:
     policy: str
     automation: str
     repository: str
+    binding_mode: str = "event"
 
     def validate(self) -> None:
         if self.purpose not in {"development", "published"} or self.repository not in REPOSITORIES:
@@ -68,6 +69,12 @@ class Context:
             raise ContractError("API candidate, policy and automation require full commit SHAs")
         if self.event not in {"pull_request", "merge_group", "push", "workflow_dispatch", "local"}:
             raise ContractError("unsupported API baseline event")
+        if self.binding_mode != "event" and (
+            self.binding_mode != "fresh-pr-base-v1"
+            or self.event != "pull_request"
+            or self.purpose != "development"
+        ):
+            raise ContractError("fresh API binding requires a development pull request")
 
 
 class APICommandError(ContractError):
@@ -273,7 +280,26 @@ def select_git(
     git_history(root, context.candidate)
     candidate = context.candidate
     authority: dict[str, str] = {}
-    if context.event in {"pull_request", "merge_group"}:
+    if context.binding_mode == "fresh-pr-base-v1":
+        from .fresh_binding import bind_hosted_job
+
+        binding = bind_hosted_job(
+            repository=context.repository,
+            candidate=candidate,
+            policy=context.policy,
+            implementation=context.automation,
+            event=event,
+        )
+        base = binding.candidate.base
+        parents = git(root, "rev-list", "--parents", "-n", "1", candidate).split()
+        if parents != [candidate, base, binding.candidate.source_head]:
+            raise ContractError("held API candidate differs from the proven ordered parents")
+        authority = {
+            "event_base": binding.descriptor["event_base_sha"],
+            "tested_base": base,
+            "binding_mode": context.binding_mode,
+        }
+    elif context.event in {"pull_request", "merge_group"}:
         key = "pull_request" if context.event == "pull_request" else "merge_group"
         group = event.get(key, {})
         base = group.get("base", {}).get("sha") if key == "pull_request" else group.get("base_sha")
@@ -497,6 +523,7 @@ def prepare(
 ) -> dict[str, Any]:
     context.validate()
     allowance = release_allowance(context.purpose, release_type)
+    fresh_selection = select_git(root, context, event) if context.binding_mode != "event" else None
     tool = cargo_tools.select(root, "cargo-semver-checks")
     candidate_packages = metadata(root, tool.rust_channel)
     selected = (
@@ -515,7 +542,7 @@ def prepare(
     base, authority = None, {}
     baseline_packages: dict[str, dict[str, Any]] = {}
     if context.purpose == "development":
-        base, authority = select_git(root, context, event)
+        base, authority = fresh_selection or select_git(root, context, event)
         with snapshot(root, base) as baseline:
             baseline_paths = sorted(
                 git(root, "ls-tree", "-r", "--name-only", "-z", base).split("\0")[:-1]
@@ -651,6 +678,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidate-sha")
     parser.add_argument("--policy-sha")
     parser.add_argument("--automation-sha")
+    parser.add_argument("--binding-mode", choices=("event", "fresh-pr-base-v1"), default="event")
     parser.add_argument(
         "--repository", default=os.environ.get("GITHUB_REPOSITORY", "Strukturpiloten/boxferry")
     )
@@ -693,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
                 options.policy_sha or candidate,
                 identity["revision"],
                 options.repository,
+                options.binding_mode,
             )
             event: dict[str, Any] = {}
             if options.event != "local":

@@ -21,7 +21,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 from . import eligibility as core
@@ -63,9 +63,12 @@ READER_CLOSURE = (
     "automation/src/boxferry_ci/dependency_snapshots.py",
     "automation/src/boxferry_ci/eligibility.py",
     "automation/src/boxferry_ci/eligibility_state.py",
+    "automation/src/boxferry_ci/fresh_binding.py",
     "automation/src/boxferry_ci/git_source.py",
     "automation/src/boxferry_ci/operational.py",
     "automation/src/boxferry_ci/queue_tree.py",
+    "automation/src/boxferry_ci/retry_cutover.py",
+    "automation/src/boxferry_ci/retry_evidence.py",
     "automation/src/boxferry_ci/recovery.py",
     "automation/src/boxferry_ci/runner.py",
     "automation/pyproject.toml",
@@ -350,6 +353,14 @@ def job_blocks(content: bytes) -> dict[str, str]:
 
 def reader_shape(content: bytes, implementation: str) -> None:
     jobs = job_blocks(content)
+    from . import fresh_binding
+
+    if fresh_binding.PLAN_PATH in jobs.get("validation-plan", ""):
+        try:
+            fresh_binding.caller_shape(content, implementation)
+        except core.EligibilityError as error:
+            raise RecoveryRefused(str(error)) from error
+        return
     reader = jobs.get("lockfile-release-age", "")
     uses = re.findall(r"(?m)^    uses: ([^\s#]+)", reader)
     required = (
@@ -413,6 +424,8 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
     """Read only the canonical immutable closure, matching the executing source."""
     canonical = core.GitHub("Strukturpiloten/boxferry", api.token)
     canonical.deadline = api.deadline
+    canonical.requests = api.requests
+    canonical.request_limit = api.request_limit
     root = Path(__file__).resolve().parents[3]
     try:
         tree = inventory(canonical, implementation)
@@ -423,8 +436,9 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
                 raise RecoveryRefused("immutable reader closure differs from trusted service C")
             if path.endswith("eligibility.py") and core.reader_contract(remote) != 2:
                 raise RecoveryRefused("selected immutable reader lacks expected-base contract 2")
+        canonical.check_deadline()
     finally:
-        api.requests += canonical.requests
+        api.requests = canonical.requests
 
 
 def ruleset_bypasses(
@@ -488,9 +502,8 @@ def ruleset_bypasses(
     return actors
 
 
-def protection(api: core.GitHub, branch: str) -> dict[str, Any]:
-    core.require_single_entry_queue(api, branch)
-    rules = api.items(f"rules/branches/{quote(branch, safe='')}?per_page=100&page=1")
+def active_queue_protection(api: core.GitHub, branch: str) -> tuple[list[dict[str, Any]], str]:
+    rules = core.require_single_entry_queue(api, branch)
     if len(rules) >= 100:
         raise RecoveryRefused("recovery effective rules are incomplete")
     if any(
@@ -529,6 +542,16 @@ def protection(api: core.GitHub, branch: str) -> dict[str, Any]:
         for check in checks
     ):
         raise RecoveryRefused("effective Required CI rule is absent or binds another provider")
+    binding = (
+        "any-app"
+        if any(check.get("integration_id") is None for check in checks)
+        else "github-actions"
+    )
+    return rules, binding
+
+
+def protection(api: core.GitHub, branch: str) -> dict[str, Any]:
+    rules, binding = active_queue_protection(api, branch)
     rulesets = {rule.get("ruleset_id") for rule in rules}
     if not rulesets or any(
         type(identifier) is not int or identifier < 1 for identifier in rulesets
@@ -537,12 +560,56 @@ def protection(api: core.GitHub, branch: str) -> dict[str, Any]:
     bypasses: list[dict[str, Any]] = []
     for identifier in sorted(identifier for identifier in rulesets if isinstance(identifier, int)):
         bypasses.extend(ruleset_bypasses(api, identifier, rules))
+    if active_queue_protection(api, branch)[0] != rules:
+        raise RecoveryRefused("effective branch rules changed during bypass verification")
     return {
-        "required_ci_binding": "any-app"
-        if any(check.get("integration_id") is None for check in checks)
-        else "github-actions",
+        "required_ci_binding": binding,
         "bypass_actors": bypasses,
     }
+
+
+def required_ci_provider(api: core.GitHub, run: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+    """Authenticate the failing Required CI check on the verified original attempt."""
+    run_id, attempt = run["id"], run["run_attempt"]
+    aggregates = [job for job in jobs if isinstance(job, dict) and job.get("name") == "Required CI"]
+    if len(aggregates) != 1:
+        raise RecoveryRefused("original attempt lacks one exact Required CI job")
+    aggregate = aggregates[0]
+    if any(
+        aggregate.get(key) != value
+        for key, value in {
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "status": "completed",
+            "conclusion": "failure",
+        }.items()
+    ):
+        raise RecoveryRefused("Required CI job belongs to another run/attempt or state")
+    url = aggregate.get("check_run_url")
+    if not isinstance(url, str):
+        raise RecoveryRefused("Required CI check URL is missing or malformed")
+    match = re.fullmatch(
+        rf"https://api\.github\.com/repos/{re.escape(api.repository)}/check-runs/([0-9]+)", url
+    )
+    if not match:
+        raise RecoveryRefused("Required CI check URL is outside the fixed repository API")
+    check = api.get(f"check-runs/{match[1]}")
+    app = check.get("app")
+    if (
+        check.get("id") != int(match[1])
+        or check.get("name") != "Required CI"
+        or check.get("head_sha") != run.get("head_sha")
+        or not isinstance(app, dict)
+        or app.get("id") != ACTIONS_APP
+        or app.get("slug") != "github-actions"
+        or check.get("status") != "completed"
+        or check.get("conclusion") != "failure"
+    ):
+        raise RecoveryRefused("actual Required CI check lacks exact GitHub Actions provenance")
+    if aggregate.get("check_suite_id") is not None and aggregate["check_suite_id"] != check.get(
+        "check_suite", {}
+    ).get("id"):
+        raise RecoveryRefused("Required CI check suite does not match the original job")
 
 
 def original_run(
@@ -583,41 +650,7 @@ def original_run(
     jobs = listing.get("jobs")
     if not isinstance(jobs, list) or len(jobs) > 100 or listing.get("total_count") != len(jobs):
         raise RecoveryRefused("original CI attempt job listing is incomplete")
-    aggregates = [job for job in jobs if isinstance(job, dict) and job.get("name") == "Required CI"]
-    if len(aggregates) != 1:
-        raise RecoveryRefused("original attempt lacks one exact Required CI job")
-    aggregate = aggregates[0]
-    if any(
-        aggregate.get(key) != value
-        for key, value in {
-            "run_id": run_id,
-            "run_attempt": attempt,
-            "status": "completed",
-            "conclusion": "failure",
-        }.items()
-    ):
-        raise RecoveryRefused("Required CI job belongs to another run/attempt or state")
-    url = aggregate.get("check_run_url", "")
-    match = re.fullmatch(
-        rf"https://api\.github\.com/repos/{re.escape(api.repository)}/check-runs/([0-9]+)", url
-    )
-    if not match:
-        raise RecoveryRefused("Required CI check URL is outside the fixed repository API")
-    check = api.get(f"check-runs/{match[1]}")
-    if (
-        check.get("id") != int(match[1])
-        or check.get("name") != "Required CI"
-        or check.get("head_sha") != run.get("head_sha")
-        or check.get("app", {}).get("id") != ACTIONS_APP
-        or check.get("app", {}).get("slug") != "github-actions"
-        or check.get("status") != "completed"
-        or check.get("conclusion") != "failure"
-    ):
-        raise RecoveryRefused("actual Required CI check lacks exact GitHub Actions provenance")
-    if aggregate.get("check_suite_id") is not None and aggregate["check_suite_id"] != check.get(
-        "check_suite", {}
-    ).get("id"):
-        raise RecoveryRefused("Required CI check suite does not match the original job")
+    required_ci_provider(api, run, jobs)
     for name in excluded_jobs:
         matches = [job for job in jobs if isinstance(job, dict) and job.get("name") == name]
         if len(matches) != 1 or matches[0].get("conclusion") != "skipped":
@@ -653,7 +686,9 @@ def report_matches(
 ) -> bool:
     return (
         isinstance(report, dict)
-        and report.get("status") in statuses
+        and isinstance(report.get("status"), str)
+        and report["status"] in statuses
+        and type(report.get("pull_request")) is int
         and all(
             report.get(key) == value
             for key, value in {
@@ -858,6 +893,8 @@ def checkpoint_payload(
     branch: str,
     floor: datetime,
     now: datetime,
+    *,
+    expected_digest: str | None = None,
 ) -> dict[str, Any]:
     if immutable_service_source(run) != implementation or not core.trusted_run(
         api, run, implementation, branch
@@ -870,7 +907,13 @@ def checkpoint_payload(
         raise RecoveryRefused("checkpoint run/attempt identity is malformed")
     created = core.utc(run.get("created_at"))
     payload = validate_state(
-        core.run_artifact(api, identifier),
+        core.run_artifact(
+            api,
+            identifier,
+            require_explicit_live_artifact=True,
+            expected_digest=expected_digest,
+            require_digest=True,
+        ),
         repository=api.repository,
         run_id=identifier,
         implementation=implementation,
@@ -878,7 +921,8 @@ def checkpoint_payload(
     )
     frontier = payload.get("recovery_frontier")
     if (
-        payload.get("run_attempt") != attempt
+        attempt != 1
+        or payload.get("run_attempt") != attempt
         or not isinstance(frontier, dict)
         or frontier.get("protocol") != 1
         or frontier.get("floor") != floor.isoformat()
@@ -894,6 +938,7 @@ def merge_budgets(selected: dict[str, Any], evidence: list[dict[str, Any]]) -> d
     """Union only conservative observations/budgets; reports remain one exact receipt."""
     result = deepcopy(selected)
     reruns = result.setdefault("reruns", {})
+    subjects = result.setdefault("ordinary_subjects", {})
     recoveries = result.setdefault("recoveries", {})
     first_seen = result["dependency_state"]["first_seen"]
     for payload in evidence:
@@ -901,12 +946,17 @@ def merge_budgets(selected: dict[str, Any], evidence: list[dict[str, Any]]) -> d
             if head in reruns and reruns[head] != identifier:
                 raise RecoveryRefused("same-C history has conflicting normal retry budgets")
             reruns[head] = identifier
+        for subject, identifier in payload.get("ordinary_subjects", {}).items():
+            if subject in subjects and subjects[subject] != identifier:
+                raise RecoveryRefused("history has conflicting ordinary retry aliases")
+            subjects[subject] = identifier
         for key, entry in payload.get("recoveries", {}).items():
             existing = recoveries.get(key)
             if existing is not None:
                 bindings = (
                     "original_run_id",
                     "original_attempt",
+                    "pull_request",
                     "source_head_sha",
                     "authority",
                     "hinted_candidate_sha",
@@ -929,11 +979,120 @@ def merge_budgets(selected: dict[str, Any], evidence: list[dict[str, Any]]) -> d
     return result
 
 
-def history_runs(api: core.GitHub, lower: datetime) -> list[dict[str, Any]]:
-    listing = api.get(
+def merge_observation_evidence(selected: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    """Union verified facts from observer snapshots without adopting old receipts."""
+    combined = merge_budgets(selected, [other])
+    inherited = other.get("recovery_frontier") or {}
+    frontier = combined.get("recovery_frontier") or {}
+    for key in ("cutover", "predecessor_run_id", "fence", "legacy_fence"):
+        if frontier.get(key) is None and inherited.get(key) is not None:
+            frontier[key] = inherited[key]
+    if frontier.get("legacy_fence") is None and inherited.get("fence") not in (
+        None,
+        frontier.get("fence"),
+    ):
+        frontier["legacy_fence"] = inherited["fence"]
+    for key in ("cutover_refused", "cutover_terminal"):
+        if inherited.get(key) is True:
+            frontier[key] = True
+    pending = {
+        (item["run_id"], item["run_attempt"]): item
+        for state in (frontier, inherited)
+        for item in state.get("pending", [])
+    }
+    if pending:
+        frontier["pending"] = list(pending.values())
+    if frontier:
+        combined["recovery_frontier"] = frontier
+    return combined
+
+
+def retry_observation_history(
+    api: core.GitHub,
+    previous: dict[str, Any] | None,
+    implementation: str,
+    branch: str,
+    now: datetime,
+    history: core.ObservationHistory,
+) -> dict[str, Any] | None:
+    """Retry at most once after establishing that this caller has no record."""
+    retry = core.ObservationHistory(prior_expected=True)
+    try:
+        with api.receipt_budget(deadline=api.deadline - 180):
+            reread = core.previous_state(api, implementation, branch, now, history=retry)
+        if reread is not None and previous is not None:
+            reread = merge_observation_evidence(reread, previous)
+    except (core.EligibilityError, RecoveryRefused):
+        if retry.metadata_since is not None and retry.metadata_through is not None:
+            history.retain_metadata_interval(retry.metadata_since, retry.metadata_through)
+        if retry.overflow:
+            history.overflow = True
+            history.record_gaps(set(history.gaps or []) | set(retry.gaps or []), incomplete=True)
+        return previous
+    if retry.metadata_since is not None and retry.metadata_through is not None:
+        history.retain_metadata_interval(retry.metadata_since, retry.metadata_through)
+    if retry.metadata_coverage is not None:
+        history.remember_metadata_coverage(retry.metadata_coverage)
+    history.writers.update(retry.writers)
+    missing = set(history.gaps or []) - retry.verified
+    history.verified.update(retry.verified)
+    history.retained_gaps = (history.retained_gaps | retry.retained_gaps) - history.verified
+    history.overflow |= retry.overflow
+    history.record_gaps(
+        missing | set(retry.gaps or []), incomplete=bool(missing) or retry.gaps is not None
+    )
+    history.unavailable = retry.unavailable
+    return reread if reread is not None else previous
+
+
+def ordinary_subject(number: int, source_head: str) -> str:
+    return hashlib.sha256(f"{number}:{source_head}".encode()).hexdigest()
+
+
+def spent_ordinary(previous: dict[str, Any] | None, run_id: int, candidate: core.Candidate) -> bool:
+    if previous is None:
+        return False
+    reruns = previous.get("reruns", {})
+    return (
+        run_id in reruns.values()
+        or candidate.head in reruns
+        or ordinary_subject(candidate.number, candidate.source_head)
+        in previous.get("ordinary_subjects", {})
+    )
+
+
+def spent_reservation(
+    reservations: dict[str, Any], run_id: int, candidate: core.Candidate, *, label: bool = False
+) -> bool:
+    for entry in reservations.values():
+        if entry["phase"] == "prepared":
+            continue
+        if (
+            entry["original_run_id"] == run_id
+            or entry.get("hinted_candidate_sha") == candidate.head
+            or (
+                entry.get("pull_request") in (None, candidate.number)
+                and entry.get("source_head_sha") == candidate.source_head
+            )
+        ):
+            return True
+        if (
+            label
+            and entry["kind"] in ("handoff", "native-legacy-handoff")
+            and entry.get("pull_request") in (None, candidate.number)
+        ):
+            return True
+    return False
+
+
+def history_inventory(api: core.GitHub, lower: datetime) -> dict[str, Any]:
+    return api.get(
         "actions/workflows/dependency-eligibility.yml/runs?per_page=100&created="
         + quote(">=" + lower.isoformat(), safe="")
     )
+
+
+def complete_history_rows(listing: dict[str, Any]) -> list[dict[str, Any]]:
     runs = listing.get("workflow_runs")
     if (
         not isinstance(runs, list)
@@ -945,11 +1104,20 @@ def history_runs(api: core.GitHub, lower: datetime) -> list[dict[str, Any]]:
         raise RecoveryRefused(
             "service checkpoint history is incomplete; effect budget is suspended"
         )
-    identifiers = [run.get("id") for run in runs]
+    return runs
+
+
+def history_ids(api: core.GitHub, lower: datetime) -> list[int]:
+    identifiers = [run.get("id") for run in complete_history_rows(history_inventory(api, lower))]
     if any(type(identifier) is not int or identifier < 1 for identifier in identifiers) or len(
         set(identifiers)
     ) != len(identifiers):
         raise RecoveryRefused("service checkpoint history has ambiguous run identities")
+    return cast(list[int], identifiers)
+
+
+def history_runs(api: core.GitHub, lower: datetime) -> list[dict[str, Any]]:
+    identifiers = history_ids(api, lower)
     result = [api.get(f"actions/runs/{identifier}") for identifier in identifiers]
     if any(
         type(run.get("id")) is not int or run["id"] != identifier
@@ -966,6 +1134,9 @@ def service_context(
     implementation: str,
     branch: str,
     now: datetime,
+    *,
+    observe_without_record: bool = True,
+    observations: core.ObservationHistory | None = None,
 ) -> ServiceContext:
     """Advance a bounded same-C checkpoint, preserving every uncertainty and budget."""
     identifier, attempt = current["id"], current["run_attempt"]
@@ -977,10 +1148,41 @@ def service_context(
     evidence: list[dict[str, Any]] = []
     candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
     pending: list[dict[str, int]] = []
+    cutover_refused = False
+    prior = (previous or {}).get("recovery_frontier") or {}
     try:
         if type(identifier) is not int or identifier < 1 or type(attempt) is not int or attempt < 1:
             raise RecoveryRefused("current service run/attempt identity is malformed")
         floor = effect_floor(api, implementation)
+        from . import retry_cutover
+
+        cutover = retry_cutover.load(api, current, branch)
+        if cutover is not None:
+            cutover_refused = True
+            return retry_cutover.context(
+                api,
+                current,
+                previous,
+                implementation,
+                branch,
+                now,
+                floor,
+                cutover,
+                observations=observations,
+            )
+        if observations is not None and observations.unavailable is not None:
+            selected = previous = retry_observation_history(
+                api, previous, implementation, branch, now, observations
+            )
+            prior = (previous or {}).get("recovery_frontier") or {}
+        if observe_without_record and observations is not None:
+            return observation_context(api, current, previous, branch, created, floor, observations)
+        if previous is not None:
+            evidence.append(previous)
+            if previous.get("observations_migrated"):
+                fence = (
+                    "service history crosses a source revision; retry budget needs reconciliation"
+                )
         lower = floor
         if previous is not None and previous.get("implementation_revision") == implementation:
             anchor_id = previous["run_id"]
@@ -1014,6 +1216,9 @@ def service_context(
                 raise RecoveryRefused("service history has unsupported caller provenance")
             source = immutable_service_source(run)
             if source != implementation:
+                fence = (
+                    "service history crosses a source revision; retry budget needs reconciliation"
+                )
                 continue
             if core.utc(run.get("created_at")) < lower:
                 raise RecoveryRefused("service history escaped its exact checkpoint time window")
@@ -1038,6 +1243,9 @@ def service_context(
                 fence = str(error)
                 continue
             evidence.append(state)
+            if state["recovery_frontier"].get("cutover") is not None:
+                fence = "previous protected cutover record is unavailable"
+                cutover_refused = True
             if state["recovery_frontier"]["authority"]:
                 candidates.append((run, state))
         if candidates:
@@ -1056,27 +1264,58 @@ def service_context(
             inherited = state.get("recovery_frontier", {}).get("fence")
             if inherited:
                 fence = inherited
-        # A lost all-artifact history cannot become a clean empty checkpoint next hour.
-        if previous is not None and previous.get("recovery_frontier", {}).get("fence"):
-            fence = previous["recovery_frontier"]["fence"]
+        fence = prior.get("fence") or fence
     except ValueError as error:
         fence = str(error)
+        if previous is not None:
+            selected = previous
+    if checkpoint is None and fence is None:
+        # A new source or missing history cannot prove that earlier writers
+        # left the allowance unused. Keep evaluating metadata under the fence.
+        fence = "no authenticated continuing retry budget; history needs reconciliation"
     if attempt != 1:
         fence = "current service rerun has unresolved prior attempts; effect budget is suspended"
     ordered = all(
         core.utc(run["created_at"]) <= created and run["id"] < identifier for run, _ in candidates
     )
     active = floor is not None and created >= floor
-    authority = active and ordered and not pending
+    incomplete = observations is not None and observations.gaps is not None
+    if observations is not None or prior.get("cutover") is not None:
+        known_pending = {(item["run_id"], item["run_attempt"]): item for item in pending}
+        known_pending.update(
+            ((item["run_id"], item["run_attempt"]), item) for item in prior.get("pending", [])
+        )
+        pending = list(known_pending.values())
+    authority = active and ordered and not pending and not incomplete
     frontier = {
         "protocol": 1,
         "floor": None if floor is None else floor.isoformat(),
         "service_created_at": created.isoformat(),
-        "authority": authority,
+        "authority": authority and not observe_without_record,
         "fence": fence,
         "pending": pending,
         "predecessor_run_id": None if checkpoint is None else checkpoint["id"],
+        "observation_only": observe_without_record
+        or not (authority and fence is None and attempt == 1),
+        "cutover_refused": cutover_refused
+        or bool((previous or {}).get("recovery_frontier", {}).get("cutover_refused")),
     }
+    if observations is not None:
+        observations.write_gaps(frontier)
+    legacy_fence = prior.get("legacy_fence")
+    if legacy_fence is None and prior.get("fence") != fence:
+        legacy_fence = prior.get("fence")
+    if legacy_fence is not None:
+        frontier["legacy_fence"] = legacy_fence
+    if prior.get("cutover") is not None:
+        # A failed record lookup or a changed protected caller can occur before
+        # cutover reconciliation starts. Preserve its last anchor and disputes.
+        frontier["cutover"] = prior["cutover"]
+        frontier["cutover_terminal"] = prior.get("cutover_terminal") is True
+        frontier["authority"] = authority = False
+        frontier["observation_only"] = True
+        frontier["predecessor_run_id"] = prior.get("predecessor_run_id")
+        frontier["fence"] = fence = fence or "protected cutover could not be reconciled"
     if not ordered:
         frontier["refusal"] = (
             "an independently verified newer checkpoint forbids this older execution"
@@ -1089,10 +1328,224 @@ def service_context(
         created,
         identifier,
         attempt,
-        authority and fence is None and attempt == 1,
-        authority and fence is None and attempt == 1 and checkpoint is not None,
+        not observe_without_record
+        and (active and ordered and fence is None and attempt == 1 and not incomplete),
+        not observe_without_record and (authority and fence is None and attempt == 1),
         checkpoint,
     )
+
+
+def observation_sequence_covers(
+    listing: dict[str, Any],
+    current: dict[str, Any],
+    lower: datetime,
+    writers: dict[int, dict[str, Any]],
+    *,
+    initial: bool,
+) -> bool:
+    """An exact inclusive range in the registered workflow's provider ordinals."""
+    workflow, number = current.get("workflow_id"), current.get("run_number")
+    if (
+        type(workflow) is not int
+        or workflow < 1
+        or type(number) is not int
+        or number < 1
+        or current.get("status") != "in_progress"
+        or "conclusion" not in current
+        or current["conclusion"] is not None
+    ):
+        return False
+    try:
+        rows = complete_history_rows(listing)
+        ordinals: set[int] = set()
+        by_id: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            identifier, ordinal = row.get("id"), row.get("run_number")
+            if (
+                type(identifier) is not int
+                or identifier < 1
+                or identifier in by_id
+                or type(ordinal) is not int
+                or ordinal < 1
+                or ordinal in ordinals
+                or type(row.get("workflow_id")) is not int
+                or row["workflow_id"] != workflow
+                or core.utc(row.get("created_at")) < lower
+            ):
+                return False
+            ordinals.add(ordinal)
+            by_id[identifier] = row
+        if not ordinals or max(ordinals) - min(ordinals) + 1 != len(rows):
+            return False
+        end = core.utc(current["created_at"])
+        known = [run for run in writers.values() if lower <= core.utc(run["created_at"]) <= end]
+        if any(
+            type(run.get("workflow_id")) is not int or run["workflow_id"] != workflow
+            for run in known
+        ):
+            return False
+        anchors = [run for run in known if core.utc(run["created_at"]) == lower]
+        if not anchors and min(ordinals) == 1:
+            # A positively identified first writer can cover a retained floor
+            # that predates this registration. An unanchored later row cannot.
+            anchors = [run for run in known if run.get("run_number") == 1]
+        if not anchors and not (initial and number == 1 and end == lower):
+            return False
+        # Confirm both edges and any intervening writer already authenticated,
+        # including writers that used another pin.
+        for run in [current, *known]:
+            row = by_id.get(run["id"])
+            if (
+                row is None
+                or type(run.get("run_number")) is not int
+                or type(row.get("run_attempt")) is not int
+                or core.utc(row["created_at"]) != core.utc(run["created_at"])
+                or "conclusion" not in row
+                or any(
+                    row.get(key) != run.get(key)
+                    for key in (
+                        "run_number",
+                        "workflow_id",
+                        "run_attempt",
+                        "head_sha",
+                        "event",
+                        "path",
+                        "head_branch",
+                        "status",
+                        "conclusion",
+                    )
+                )
+            ):
+                return False
+        return True
+    except (core.EligibilityError, RecoveryRefused):
+        return False
+
+
+def observation_context(
+    api: core.GitHub,
+    current: dict[str, Any],
+    previous: dict[str, Any] | None,
+    branch: str,
+    created: datetime,
+    floor: datetime,
+    observations: core.ObservationHistory,
+) -> ServiceContext:
+    """Keep the recent actor metadata without reopening effect checkpoints."""
+    identifier, attempt = current["id"], current["run_attempt"]
+    prior = (previous or {}).get("recovery_frontier") or {}
+    fence = prior.get("fence")
+    if prior.get("cutover") is not None:
+        fence = fence or "protected cutover could not be reconciled"
+    elif previous is None:
+        fence = "no authenticated continuing retry budget; history needs reconciliation"
+    elif previous.get("observations_migrated"):
+        fence = (
+            fence or "service history crosses a source revision; retry budget needs reconciliation"
+        )
+    if attempt != 1:
+        fence = "current service rerun has unresolved prior attempts; effect budget is suspended"
+
+    pending = {(item["run_id"], item["run_attempt"]): item for item in prior.get("pending", [])}
+    unread: set[int] = set()
+    resolved = observations.verified | {identifier}
+    if previous is not None and previous["run_id"] not in (observations.gaps or []):
+        resolved.add(previous["run_id"])
+    lower = created
+    if previous and previous.get("run_created_at") is not None:
+        lower = min(created, core.utc(previous["run_created_at"]))
+    elif observations.prior_expected or current.get("run_number") != 1:
+        # Without a verified observation, begin at the existing source floor.
+        # The listing and detail budgets still bound the work.
+        lower = min(created, floor)
+    initial = (
+        previous is None
+        and observations.metadata_since is None
+        and observations.gaps is None
+        and observations.unavailable is None
+    )
+    if observations.metadata_since is not None:
+        lower = min(lower, observations.metadata_since)
+    observations.retain_metadata_interval(lower, created)
+    try:
+        with api.receipt_budget(deadline=api.deadline - 180):
+            listing = history_inventory(api, lower)
+            rows = listing.get("workflow_runs")
+            if isinstance(rows, list):
+                unread = {
+                    row["id"]
+                    for row in rows[:100]
+                    if isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
+                } - resolved
+            covered = observation_sequence_covers(
+                listing, current, lower, observations.writers, initial=initial
+            )
+            api.check_deadline()
+            if covered:
+                observations.cover_metadata_interval(core.MetadataCoverage(lower, created), created)
+            for run_id in sorted(unread, reverse=True):
+                run = api.get(f"actions/runs/{run_id}")
+                run_attempt = run.get("run_attempt")
+                if (
+                    type(run.get("id")) is not int
+                    or run["id"] != run_id
+                    or type(run_attempt) is not int
+                    or run_attempt < 1
+                    or not isinstance(run.get("repository"), dict)
+                    or run["repository"].get("full_name") != api.repository
+                    or run.get("path") != core.WORKFLOW_PATH
+                    or run.get("head_branch") != branch
+                    or core.utc(run.get("created_at")) < lower
+                ):
+                    continue
+                source = immutable_service_source(run)
+                if run.get("status") != "completed":
+                    if (run_id, run_attempt) not in pending and not unstarted_service(api, run):
+                        if len(pending) >= core.MAX_OBSERVATION_GAPS:
+                            continue
+                        pending[(run_id, run_attempt)] = {
+                            "run_id": run_id,
+                            "run_attempt": run_attempt,
+                        }
+                    unread.remove(run_id)
+                elif skipped_service(api, run, source, branch):
+                    unread.remove(run_id)
+                elif run.get("conclusion") != "success" or run_attempt != 1:
+                    fence = (
+                        fence or "recent service execution lacks completed original writer evidence"
+                    )
+                # A successful run only closes its observation gap after its
+                # archive is authenticated by the bounded success-page reader.
+    except (core.EligibilityError, RecoveryRefused):
+        observations.record_gaps(
+            set(observations.gaps or []) | (unread - resolved), incomplete=True
+        )
+    else:
+        if unread:
+            observations.record_gaps(set(observations.gaps or []) | unread, incomplete=True)
+
+    frontier = {
+        "protocol": 1,
+        "floor": floor.isoformat(),
+        "service_created_at": created.isoformat(),
+        "authority": False,
+        "fence": fence,
+        "pending": list(pending.values()),
+        "predecessor_run_id": None,
+        "observation_only": True,
+        "cutover_refused": prior.get("cutover_refused") is True,
+    }
+    if prior.get("cutover") is not None:
+        for name in ("cutover", "cutover_terminal", "predecessor_run_id"):
+            if name in prior:
+                frontier[name] = prior[name]
+    legacy_fence = prior.get("legacy_fence") or prior.get("fence")
+    if legacy_fence is not None and (
+        prior.get("legacy_fence") is not None or legacy_fence != fence
+    ):
+        frontier["legacy_fence"] = legacy_fence
+    observations.write_gaps(frontier)
+    return ServiceContext(previous, frontier, created, identifier, attempt, False, False)
 
 
 def require_effect(
@@ -1102,6 +1555,23 @@ def require_effect(
     if not context.can_effect or context.checkpoint_run is None:
         raise RecoveryRefused("no completed clean same-C checkpoint authorizes this service effect")
     current = api.get(f"actions/runs/{context.run_id}")
+    if context.frontier.get("cutover") is not None:
+        from .retry_cutover import PATH
+
+        record = core.file_bytes(api, PATH, core.revision(current.get("head_sha")))
+        protected = core.file_bytes(api, PATH, core.target_revision(api, branch))
+        if (
+            record is None
+            or record != protected
+            or hashlib.sha256(record).hexdigest() != context.frontier["cutover"]
+        ):
+            context.frontier["fence"] = (
+                "protected dependency writer cutover changed before the effect"
+            )
+            context.frontier["authority"] = False
+            context.can_effect = False
+            context.can_prepare = False
+            raise RecoveryRefused(str(context.frontier["fence"]))
     checkpoint = api.get(f"actions/runs/{context.checkpoint_run['id']}")
     if (
         current.get("id") != context.run_id
@@ -1116,11 +1586,18 @@ def require_effect(
         or current.get("path") != core.WORKFLOW_PATH
         or current.get("head_branch") != branch
         or checkpoint.get("run_attempt") != context.checkpoint_run.get("run_attempt")
+        or any(
+            checkpoint.get(key) != context.checkpoint_run.get(key)
+            for key in ("head_sha", "workflow_id", "run_number", "referenced_workflows")
+        )
         or not core.trusted_run(api, checkpoint, implementation, branch)
         or core.utc(checkpoint.get("created_at")) > context.created_at
         or checkpoint.get("id", context.run_id) >= context.run_id
     ):
         context.frontier["fence"] = "effect-time actor/checkpoint changed; budget suspended"
+        context.frontier["authority"] = False
+        if context.frontier.get("cutover") is not None:
+            context.frontier["cutover_terminal"] = True
         context.can_effect = False
         context.can_prepare = False
         raise RecoveryRefused(str(context.frontier["fence"]))
@@ -1211,6 +1688,11 @@ def graph_proof(
     reader_shape(tested_caller, reader_revision)
     reader_reference(run, reader_revision)
     reader_shape(current_caller, implementation)
+    from .fresh_binding import historical_event_selection
+
+    historical_event_selection(
+        api, run, historical, reviewed_caller=tested_caller, executing=implementation
+    )
     kind = "retained-graph"
     if old_authority != new_authority:
         kind = "handoff"
@@ -1324,23 +1806,108 @@ def historical_report(
     api: core.GitHub,
     historical: core.Candidate,
     state: dict[str, Any],
-    previous: dict[str, Any] | None,
     reports: dict[str, Any],
     service_run: int,
     now: datetime,
+    *,
+    implementation: str,
+    reader_revision: str,
+    branch: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     report = core.evaluate(api, historical, state, now)
     state = report.pop("state")
-    report["evidence_kind"] = "independently-evaluated-historical-hint"
-    previous_report = None if previous is None else previous["reports"].get(historical.head)
-    receipt = (
-        previous["run_id"]
-        if previous is not None and report_matches(previous_report, historical)
-        else service_run
+    publish_historical_report(
+        api,
+        historical,
+        report,
+        service_run,
+        now,
+        implementation,
+        reader_revision,
+        branch,
+        protected_queue_required=False,
     )
-    core.report_status(api, report, receipt)
     reports[historical.head] = report
     return report, state
+
+
+HISTORICAL_REPORT = "independently-evaluated-historical-hint"
+
+
+def historical_pass(
+    api: core.GitHub,
+    candidate: core.Candidate,
+    authority: str,
+    branch: str,
+    now: datetime,
+    *,
+    protected_queue_required: bool,
+    discover: bool = False,
+) -> core.VerifiedCandidateReceipt | None:
+    """Use the original waiter's context and only an authenticated completed receipt."""
+    with api.receipt_budget():
+        scope = core.ordinary_receipt_context(api, candidate.base, authority, candidate.number)
+        receipt = core.verified_candidate_receipt(
+            api,
+            candidate.head,
+            authority,
+            branch,
+            now,
+            expected_base_sha=candidate.base,
+            require_explicit_live_artifact=True,
+            require_exact_attempt=True,
+            ordinary_context=scope,
+            allow_incomplete_pass_fallback=True,
+            strict_discovery=discover,
+        )
+        if (
+            receipt is not None
+            and report_matches(receipt.report, candidate)
+            and receipt.report.get("evidence_kind") == HISTORICAL_REPORT
+            and receipt.report.get("protected_queue_required", False) is protected_queue_required
+        ):
+            return receipt
+    return None
+
+
+def publish_historical_report(
+    api: core.GitHub,
+    candidate: core.Candidate,
+    report: dict[str, Any],
+    service_run: int,
+    now: datetime,
+    implementation: str,
+    reader_revision: str,
+    branch: str,
+    *,
+    protected_queue_required: bool,
+) -> None:
+    report["evidence_kind"] = HISTORICAL_REPORT
+    if protected_queue_required:
+        report["protected_queue_required"] = True
+    if reader_revision != implementation:
+        # An authority handoff can retain independently evaluated metadata.
+        # Publishing it as the original reader's receipt would shadow A.
+        return
+    scope = core.ordinary_receipt_context(api, candidate.base, reader_revision, candidate.number)
+    if scope is not None:
+        report["ordinary_receipt_context"] = scope
+    receipt = None
+    if report_matches(report, candidate):
+        try:
+            receipt = historical_pass(
+                api,
+                candidate,
+                reader_revision,
+                branch,
+                now,
+                protected_queue_required=protected_queue_required,
+                discover=True,
+            )
+        except core.EligibilityError:
+            # Keep any usable pass visible while discovery is uncertain.
+            return
+    core.report_status(api, report, receipt.run_id if receipt is not None else service_run)
 
 
 def consume(
@@ -1355,11 +1922,11 @@ def consume(
     context: ServiceContext,
     *,
     retained: RetainedBinding | None = None,
+    historical: core.Candidate | None = None,
 ) -> None:
     identifier = run["id"]
     label_handoff = reservation["kind"] in {"handoff", "native-legacy-handoff"}
     if retained is None:
-        require_effect(api, context, reservation["authority"], branch)
         original_run(api, identifier, candidate, reader_revision)
         protection(api, branch)
         if not core.still_current(api, candidate, branch):
@@ -1379,13 +1946,34 @@ def consume(
         hint = candidate_hint(api, original, candidate)
         if (hint["candidate_sha"], hint["base_sha"]) != (candidate.head, candidate.base):
             raise RecoveryRefused("original hint changed before consuming prepared recovery")
-        # The retained closed proof is more expensive than ordinary resolution.
-        # Recheck the actor/checkpoint immediately after it, not before that work.
-        require_effect(api, context, reservation["authority"], branch)
+        from .fresh_binding import historical_event_selection
+
+        historical_event_selection(api, original, candidate)
     if label_handoff:
         label_unused(
             api, candidate.number, now, source_head=candidate.source_head, since=run["created_at"]
         )
+    else:
+        tested = retained.historical if retained is not None else historical
+        if tested is None or reader_revision is None or reader_revision != reservation["authority"]:
+            raise RecoveryRefused("original retry has no compatible immutable reader")
+        try:
+            receipt = historical_pass(
+                api,
+                tested,
+                reader_revision,
+                branch,
+                now,
+                protected_queue_required=retained is not None,
+            )
+        except core.EligibilityError:
+            return
+        if receipt is None:
+            return
+    # The reader and strict protection checks can take time. Revalidate the
+    # exact writer and retry budget immediately before recording the effect.
+    require_effect(api, context, reservation["authority"], branch)
+    api.check_deadline()
     reservation["phase"] = "attempted"
     reservation["effect_service_run"] = service_run
     try:
@@ -1863,6 +2451,8 @@ def native_handoff(
     now: datetime,
     context: ServiceContext,
 ) -> None:
+    if spent_reservation(reservations, run["id"], candidate, label=True):
+        return
     if not report_matches(report, candidate):
         raise RecoveryRefused("native no-hint handoff requires a full current N/B eligibility pass")
     if core.utc(run.get("created_at")) > context.created_at:
@@ -1873,6 +2463,7 @@ def native_handoff(
         "kind": "native-legacy-handoff",
         "original_run_id": run["id"],
         "original_attempt": run["run_attempt"],
+        "pull_request": candidate.number,
         "source_head_sha": candidate.source_head,
         "authority": implementation,
         **proof,
@@ -1923,7 +2514,9 @@ def recover_run(
 ) -> dict[str, Any]:
     if not context.can_prepare:
         return state
-    if previous is not None and identifier in previous.get("reruns", {}).values():
+    if spent_reservation(reservations, identifier, candidate):
+        return state
+    if spent_ordinary(previous, identifier, candidate):
         # The normal equal-base path already consumed this original run's budget.
         # Do not depend on eventual run_attempt propagation or a changing merge SHA.
         return state
@@ -1958,9 +2551,19 @@ def recover_run(
         historical, kind, reader_revision = graph_proof(
             api, run, candidate, implementation, hint=hint
         )
+        if kind == "handoff" and spent_reservation(reservations, identifier, candidate, label=True):
+            return state
         facts = protection(api, branch)
         old_report, state = historical_report(
-            api, historical, state, previous, reports, service_run, now
+            api,
+            historical,
+            state,
+            reports,
+            service_run,
+            now,
+            implementation=implementation,
+            reader_revision=reader_revision,
+            branch=branch,
         )
         if not core.still_current(api, candidate, branch):
             raise RecoveryRefused("source/current candidate changed during historical evaluation")
@@ -1971,6 +2574,7 @@ def recover_run(
         bindings = {
             "original_run_id": identifier,
             "original_attempt": run["run_attempt"],
+            "pull_request": candidate.number,
             "source_head_sha": candidate.source_head,
             "authority": implementation,
             "hinted_candidate_sha": historical.head,
@@ -2008,7 +2612,16 @@ def recover_run(
             )
         if ready and context.can_effect:
             consume(
-                api, run, candidate, reservation, reader_revision, service_run, branch, now, context
+                api,
+                run,
+                candidate,
+                reservation,
+                reader_revision,
+                service_run,
+                branch,
+                now,
+                context,
+                historical=historical,
             )
         return state
     except ValueError as error:
@@ -2325,8 +2938,10 @@ def recover_retained(
         f"{api.repository}:{original_run_id}:{historical.source_head}:{implementation}".encode()
     ).hexdigest()
     reservation = reservations.get(key)
-    if (reservation is not None and reservation.get("phase") != "prepared") or (
-        previous is not None and original_run_id in previous.get("reruns", {}).values()
+    if spent_reservation(reservations, original_run_id, historical):
+        return state
+    if (reservation is not None and reservation.get("phase") != "prepared") or spent_ordinary(
+        previous, original_run_id, historical
     ):
         return state
     try:
@@ -2346,12 +2961,16 @@ def recover_retained(
         hint = candidate_hint(api, run, historical)
         if (hint["candidate_sha"], hint["base_sha"]) != (historical.head, historical.base):
             raise RecoveryRefused("hint does not locate the observed stale original graph")
+        from .fresh_binding import historical_event_selection
+
+        historical_event_selection(api, run, historical)
         if core.utc(run.get("created_at")) > context.created_at:
             raise RecoveryRefused("earlier-created service cannot target future original CI run")
         facts = protection(api, branch)
         bindings = {
             "original_run_id": original_run_id,
             "original_attempt": run["run_attempt"],
+            "pull_request": historical.number,
             "source_head_sha": historical.source_head,
             "authority": implementation,
             "hinted_candidate_sha": historical.head,
@@ -2367,15 +2986,18 @@ def recover_retained(
         state = report.pop("state")
         if retained_pr(api, number, branch) != observed:
             raise RecoveryRefused("retained original changed during metadata evaluation")
-        report["evidence_kind"] = "independently-evaluated-historical-hint"
-        report["protected_queue_required"] = True
         prior = None if previous is None else previous["reports"].get(historical.head)
-        receipt = (
-            previous["run_id"]
-            if previous is not None and report_matches(prior, historical)
-            else service_run
+        publish_historical_report(
+            api,
+            historical,
+            report,
+            service_run,
+            now,
+            implementation,
+            implementation,
+            branch,
+            protected_queue_required=True,
         )
-        core.report_status(api, report, receipt)
         reports[historical.head] = report
         if reservation is None:
             reservations[key] = {

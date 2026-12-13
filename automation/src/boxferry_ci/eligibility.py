@@ -17,16 +17,19 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import hashlib
 import importlib
 import io
 import json
+import lzma
 import os
 import re
 import sys
 import tempfile
 import time
 import zipfile
-from collections.abc import Generator
+import zlib
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -37,19 +40,24 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .eligibility_state import (
+    MAX_OBSERVATION_GAPS,
     SHA,
     WORKFLOW_PATH,
     EligibilityError,
+    MetadataCoverage,
+    ordinary_status_name,
     revision,
     utc,
     validate_state,
 )
 
 if TYPE_CHECKING:
+    from .fresh_binding import Binding
     from .operational import SnapshotCache
+    from .recovery import ServiceContext
 
 ADMISSION_READER_CONTRACT = 2
 STATUS_CONTEXT = "Dependency eligibility"
@@ -350,6 +358,14 @@ class MissingResource(EligibilityError):
     """An optional authoritative file or artifact does not exist."""
 
 
+class ServiceUnavailable(EligibilityError):
+    """GitHub transiently declined a metadata read."""
+
+
+class ProofDeadline(EligibilityError):
+    """Evidence arrived outside the client's proof window."""
+
+
 class NoRedirect(HTTPRedirectHandler):
     """Keep API credentials away from signed artifact-download redirects."""
 
@@ -374,13 +390,68 @@ class GitHub:
         self.repository = repository
         self.token = token
         self.requests = 0
+        self.request_limit = 500
         self.deadline = time.monotonic() + 480
+        self._fresh_closure: str | None = None
+        self._writer_contracts: dict[str, str] = {}
+        self._writer_catalogs: dict[str, str] = {}
+        self._ordinary_receipt_bases: dict[str, bool] = {}
+
+    def _charge_request(self) -> None:
+        self.check_deadline()
+        if self.requests >= self.request_limit:
+            raise EligibilityError("GitHub metadata request/time budget exhausted")
+        self.requests += 1
+
+    def check_deadline(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise ProofDeadline("GitHub metadata request/time budget exhausted")
+
+    def _timeout(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProofDeadline("GitHub metadata request/time budget exhausted")
+        return min(20, remaining)
+
+    @contextmanager
+    def proof_window(self, deadline: float) -> Generator[None]:
+        previous = self.deadline
+        self.deadline = min(previous, deadline)
+        try:
+            self.check_deadline()
+            yield
+            self.check_deadline()
+        finally:
+            self.deadline = previous
+
+    @contextmanager
+    def observation_budget(self) -> Generator[None]:
+        """Leave capacity below the queue-first evaluation guard."""
+        previous = self.request_limit, self.deadline
+        self.request_limit = min(180, self.request_limit - 32)
+        self.deadline = min(time.monotonic() + 120, self.deadline - 180)
+        try:
+            yield
+        finally:
+            self.request_limit, self.deadline = previous
+
+    @contextmanager
+    def receipt_budget(self, *, deadline: float | None = None) -> Generator[None]:
+        """Keep receipt discovery inside its deadline and leave service work capacity."""
+        previous = self.request_limit, self.deadline
+        self.request_limit = min(self.requests + 12, self.request_limit - 32)
+        cut = min(time.monotonic() + 10, self.deadline - 40)
+        self.deadline = cut if deadline is None else min(cut, deadline)
+        try:
+            self.check_deadline()
+            yield
+            self.check_deadline()
+        finally:
+            self.request_limit, self.deadline = previous
 
     def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
         """Request one bounded GitHub JSON response, without automatic retries."""
-        self.requests += 1
-        if self.requests > 500 or time.monotonic() > self.deadline:
-            raise EligibilityError("GitHub metadata request/time budget exhausted")
+        self._charge_request()
         if not path.startswith("/") or path.startswith("//"):
             raise EligibilityError("GitHub API path must be relative to its fixed origin")
         request = Request(
@@ -396,11 +467,13 @@ class GitHub:
             },
         )
         try:
-            with build_opener(NoRedirect).open(request, timeout=20) as response:
+            with build_opener(NoRedirect).open(request, timeout=self._timeout()) as response:
                 raw = response.read(MAX_JSON_BYTES + 1)
         except HTTPError as error:
             if error.code == 404:
                 raise MissingResource("GitHub metadata resource is absent") from None
+            if error.code == 503 and method == "GET":
+                raise ServiceUnavailable("GitHub metadata request failed with HTTP 503") from None
             raise EligibilityError(
                 f"GitHub metadata request failed with HTTP {error.code}"
             ) from None
@@ -408,14 +481,17 @@ class GitHub:
             raise EligibilityError(
                 f"GitHub metadata transport failed: {type(error).__name__}"
             ) from None
+        self.check_deadline()
         if len(raw) > MAX_JSON_BYTES:
             raise EligibilityError("GitHub metadata response exceeds its size budget")
         if not raw:
             return None
         try:
-            return json.loads(raw)
+            result = json.loads(raw)
         except (ValueError, RecursionError):
             raise EligibilityError("GitHub metadata response is not valid JSON") from None
+        self.check_deadline()
+        return result
 
     def get(self, suffix: str) -> dict[str, Any]:
         value = self.request("GET", f"/repos/{self.repository}" + (f"/{suffix}" if suffix else ""))
@@ -434,47 +510,69 @@ class GitHub:
 
     def artifact(self, artifact_id: int) -> bytes:
         """Follow a trusted API's HTTPS signed URL without forwarding any token."""
+        return self._download(
+            f"actions/artifacts/{artifact_id}/zip", MAX_STATE_BYTES + 65536, "trusted artifact"
+        )
+
+    def step_log(self, job_id: int, step: int) -> bytes:
+        """Acquire one bounded fixed provider step, using the same request ledger."""
+        return self._download(
+            f"actions/jobs/{job_id}/steps/{step}/logs", 128 * 1024, "trusted step log"
+        )
+
+    def _download(self, endpoint: str, maximum: int, resource: str) -> bytes:
+        self._charge_request()
         request = Request(
-            f"https://api.github.com/repos/{self.repository}/actions/artifacts/{artifact_id}/zip",
+            f"https://api.github.com/repos/{self.repository}/{endpoint}",
             headers={
                 "Authorization": f"Bearer {self.token}",
                 "User-Agent": "boxferry-eligibility-v1",
+                "X-GitHub-Api-Version": "2022-11-28",
             },
         )
         try:
-            with build_opener(NoRedirect).open(request, timeout=20) as response:
-                raw = response.read(MAX_STATE_BYTES + 65537)
+            with build_opener(NoRedirect).open(request, timeout=self._timeout()) as response:
+                raw = response.read(maximum + 1)
         except HTTPError as error:
+            if error.code == 503 and endpoint.startswith("actions/artifacts/"):
+                raise ServiceUnavailable("trusted artifact download failed with HTTP 503") from None
             if error.code not in {301, 302, 303, 307, 308}:
                 raise EligibilityError(
-                    f"trusted artifact download failed with HTTP {error.code}"
+                    f"{resource} download failed with HTTP {error.code}"
                 ) from None
             location = error.headers.get("Location", "")
             try:
                 parsed = urlparse(location)
             except ValueError:
-                raise EligibilityError(
-                    "trusted artifact redirect is not a safe HTTPS URL"
-                ) from None
+                raise EligibilityError(f"{resource} redirect is not a safe HTTPS URL") from None
             if (
                 parsed.scheme != "https"
                 or not parsed.hostname
                 or parsed.username
                 or parsed.password
             ):
-                raise EligibilityError(
-                    "trusted artifact redirect is not a safe HTTPS URL"
-                ) from None
+                raise EligibilityError(f"{resource} redirect is not a safe HTTPS URL") from None
+            self._charge_request()
             try:
                 # Deliberately a fresh request: no Authorization header crosses origins.
-                with urlopen(Request(location), timeout=20) as response:
-                    raw = response.read(MAX_STATE_BYTES + 65537)
+                with build_opener(NoRedirect).open(
+                    Request(location), timeout=self._timeout()
+                ) as response:
+                    raw = response.read(maximum + 1)
+            except HTTPError as download_error:
+                if download_error.code == 503 and endpoint.startswith("actions/artifacts/"):
+                    raise ServiceUnavailable(
+                        "trusted artifact download failed with HTTP 503"
+                    ) from None
+                raise EligibilityError(f"{resource} download transport failed") from None
             except (OSError, HTTPException):
-                raise EligibilityError("trusted artifact download transport failed") from None
+                raise EligibilityError(f"{resource} download transport failed") from None
         except (OSError, HTTPException):
-            raise EligibilityError("trusted artifact download transport failed") from None
-        if len(raw) > MAX_STATE_BYTES + 65536:
-            raise EligibilityError("trusted artifact archive exceeds its size budget")
+            raise EligibilityError(f"{resource} download transport failed") from None
+        self.check_deadline()
+        if len(raw) > maximum:
+            label = "archive" if resource == "trusted artifact" else "data"
+            raise EligibilityError(f"{resource} {label} exceeds its size budget")
         return raw
 
 
@@ -532,15 +630,22 @@ def trusted_run(
     default_branch: str,
     *,
     allow_ancestor_observations: bool = False,
+    require_success: bool = True,
 ) -> bool:
     """Validate the default-branch consumer and exact canonical shared source."""
+    event = run.get("event")
+    repository = run.get("repository")
     if (
-        run.get("repository", {}).get("full_name") != api.repository
-        or run.get("event") not in ALLOWED_EVENTS
+        not isinstance(repository, dict)
+        or repository.get("full_name") != api.repository
+        or not isinstance(event, str)
+        or event not in ALLOWED_EVENTS
         or run.get("path") != WORKFLOW_PATH
         or run.get("head_branch") != default_branch
-        or run.get("conclusion") != "success"
-        or run.get("status") != "completed"
+        or (
+            require_success
+            and (run.get("conclusion"), run.get("status")) != ("success", "completed")
+        )
     ):
         return False
     source = service_revision(run)
@@ -554,7 +659,8 @@ def trusted_run(
         return False
     comparison = api.get(f"compare/{head}...{quote(default_branch, safe='')}")
     # Historical main commits remain trusted after normal main advancement.
-    return comparison.get("status") in {"ahead", "identical"}
+    status = comparison.get("status")
+    return isinstance(status, str) and status in {"ahead", "identical"}
 
 
 def decode_artifact(raw: bytes) -> dict[str, Any]:
@@ -567,20 +673,40 @@ def decode_artifact(raw: bytes) -> dict[str, Any]:
             member = members[0]
             if member.file_size > MAX_STATE_BYTES or member.flag_bits & 1:
                 raise EligibilityError("trusted artifact is oversized or encrypted")
-            value = json.loads(archive.read(member))
-    except (OSError, zipfile.BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as error:
+            content = archive.read(member)
+    except NotImplementedError as error:
+        raise EligibilityError(
+            "trusted artifact uses unsupported compression or ZIP features"
+        ) from error
+    except (OSError, zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError) as error:
         raise EligibilityError("trusted artifact cannot be decoded") from error
+    try:
+        value = json.loads(content)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise EligibilityError("trusted artifact JSON cannot be decoded") from error
     if not isinstance(value, dict):
         raise EligibilityError("trusted artifact JSON is not an object")
     return value
 
 
 def run_artifact(
-    api: GitHub, run_id: int, *, require_explicit_live_artifact: bool = False
+    api: GitHub,
+    run_id: int,
+    *,
+    require_explicit_live_artifact: bool = False,
+    expected_digest: str | None = None,
+    require_digest: bool = False,
+    verify_reported_digest: bool = False,
+    inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    artifacts = api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
+    artifacts = (
+        inventory
+        if inventory is not None
+        else api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
+    )
     if require_explicit_live_artifact and (
         not isinstance(artifacts.get("artifacts"), list)
+        or any(not isinstance(item, dict) for item in artifacts["artifacts"])
         or len(artifacts["artifacts"]) > 100
         or type(artifacts.get("total_count")) is not int
         or artifacts["total_count"] != len(artifacts["artifacts"])
@@ -596,64 +722,329 @@ def run_artifact(
     item = matches[0]
     if (
         type(item.get("id")) is not int
-        or item.get("size_in_bytes", MAX_STATE_BYTES + 1) > MAX_STATE_BYTES
+        or item["id"] < 1
+        or type(item.get("size_in_bytes")) is not int
+        or not 0 <= item["size_in_bytes"] <= MAX_STATE_BYTES
     ):
         raise EligibilityError("trusted state artifact metadata exceeds its bounds")
-    return decode_artifact(api.artifact(item["id"]))
+    raw = api.artifact(item["id"])
+    if (
+        require_digest
+        or expected_digest is not None
+        or (verify_reported_digest and "digest" in item)
+    ):
+        digest = hashlib.sha256(raw).hexdigest()
+        if item.get("digest") != f"sha256:{digest}" or (
+            expected_digest is not None and digest != expected_digest
+        ):
+            raise EligibilityError(
+                "checkpoint artifact bytes do not match its authenticated digest"
+            )
+    state = decode_artifact(raw)
+    api.check_deadline()
+    return state
+
+
+@dataclass
+class ObservationHistory:
+    # None means a complete bounded read. An empty list means the gap has no
+    # exact run ID, such as a prior-success listing that could not be read.
+    gaps: list[int] | None = None
+    unavailable: str | None = None
+    verified: set[int] = field(default_factory=set)
+    retained_gaps: set[int] = field(default_factory=set)
+    writers: dict[int, dict[str, Any]] = field(default_factory=dict)
+    prior_expected: bool = False
+    overflow: bool = False
+    metadata_since: datetime | None = None
+    metadata_through: datetime | None = None
+    metadata_coverage: MetadataCoverage | None = None
+
+    def retain_metadata_interval(self, since: datetime, through: datetime) -> None:
+        self.metadata_since = (
+            since if self.metadata_since is None else min(since, self.metadata_since)
+        )
+        self.metadata_through = (
+            through if self.metadata_through is None else max(through, self.metadata_through)
+        )
+
+    def remember_metadata_coverage(self, proof: MetadataCoverage) -> None:
+        prior = self.metadata_coverage
+        if prior is not None and proof.since <= prior.through and prior.since <= proof.through:
+            proof = MetadataCoverage(
+                min(prior.since, proof.since), max(prior.through, proof.through)
+            )
+        if prior is None or proof.through >= prior.through:
+            self.metadata_coverage = proof
+
+    def read_metadata_frontier(self, frontier: dict[str, Any]) -> None:
+        if "observation_metadata_since" in frontier:
+            since = utc(frontier["observation_metadata_since"])
+            observed = utc(frontier["service_created_at"])
+            through = utc(
+                frontier.get("observation_metadata_through", frontier["service_created_at"])
+            )
+            proof = self.metadata_coverage
+            # Only a later authenticated observation can supersede an older
+            # obligation. Equal creation timestamps can belong to distinct actors.
+            if proof is None or proof.through <= observed or not proof.covers(since, through):
+                self.retain_metadata_interval(since, through)
+        proof = MetadataCoverage.from_frontier(frontier)
+        if proof is not None:
+            self.remember_metadata_coverage(proof)
+
+    def cover_metadata_interval(self, proof: MetadataCoverage, through: datetime) -> None:
+        """Clear the obligation only with evidence from this completed read."""
+        self.remember_metadata_coverage(proof)
+        if (
+            self.metadata_since is not None
+            and self.metadata_through is not None
+            and proof.covers(self.metadata_since, max(through, self.metadata_through))
+        ):
+            self.metadata_since = self.metadata_through = None
+
+    def record_gaps(self, identifiers: set[int], *, incomplete: bool) -> None:
+        self.overflow |= len(identifiers) > MAX_OBSERVATION_GAPS
+        self.gaps = (
+            sorted(identifiers)[:MAX_OBSERVATION_GAPS] if incomplete or self.overflow else None
+        )
+
+    def write_metadata_coverage(self, frontier: dict[str, Any]) -> None:
+        proof = self.metadata_coverage
+        if proof is not None and proof.through <= utc(frontier["service_created_at"]):
+            frontier["observation_metadata_coverage"] = {
+                "since": proof.since.isoformat(),
+                "through": proof.through.isoformat(),
+            }
+
+    def write_gaps(self, frontier: dict[str, Any]) -> None:
+        self.write_metadata_coverage(frontier)
+        if self.gaps is not None or self.metadata_since is not None:
+            frontier["observation_gaps"] = self.gaps or []
+        if self.metadata_since is not None:
+            through = utc(frontier["service_created_at"])
+            frontier["observation_metadata_since"] = min(self.metadata_since, through).isoformat()
+            if self.metadata_through is not None and self.metadata_through > through:
+                frontier["observation_metadata_through"] = self.metadata_through.isoformat()
+        if self.overflow:
+            frontier["observation_gap_overflow"] = True
+
+
+def previous_run_state(
+    api: GitHub,
+    run_id: int,
+    implementation: str,
+    default_branch: str,
+    now: datetime,
+    *,
+    history: ObservationHistory | None,
+) -> dict[str, Any] | None:
+    require_exact_history = history is not None
+    run = api.get(f"actions/runs/{run_id}")
+    source = service_revision(run)
+    if (
+        type(run.get("id")) is not int
+        or run["id"] != run_id
+        or source is None
+        or not trusted_run(
+            api, run, implementation, default_branch, allow_ancestor_observations=True
+        )
+    ):
+        if require_exact_history:
+            raise EligibilityError("prior observation has no exact trusted run identity")
+        return None
+    state = validate_state(
+        run_artifact(
+            api,
+            run_id,
+            require_explicit_live_artifact=require_exact_history,
+            verify_reported_digest=require_exact_history,
+        ),
+        repository=api.repository,
+        run_id=run_id,
+        implementation=source,
+        now=now,
+    )
+    api.check_deadline()
+    if require_exact_history and run.get("created_at") is not None:
+        state["run_created_at"] = utc(run["created_at"]).isoformat()
+    exact_attempt = (
+        type(run.get("run_attempt")) is int and run["run_attempt"] == state.get("run_attempt") == 1
+    )
+    if history is not None and exact_attempt and "run_created_at" in state:
+        history.writers[run_id] = run
+    frontier = state.get("recovery_frontier") or {}
+    if require_exact_history and (
+        not exact_attempt or frontier.get("service_created_at") != state.get("run_created_at")
+    ):
+        frontier.pop("observation_metadata_coverage", None)
+    if source == implementation and (exact_attempt or not require_exact_history):
+        return state
+    # Import verified facts across pins, never the older reader's reports or
+    # authority. Legacy ambiguous attempts only supply age observations.
+    carried_frontier = {
+        key: item
+        for key, item in frontier.items()
+        if exact_attempt
+        and key
+        in (
+            "fence",
+            "legacy_fence",
+            "cutover",
+            "pending",
+            "predecessor_run_id",
+            "cutover_terminal",
+            "cutover_refused",
+            "observation_gaps",
+            "observation_gap_overflow",
+            "observation_metadata_since",
+            "observation_metadata_through",
+            "observation_metadata_coverage",
+            "service_created_at",
+        )
+    }
+    if require_exact_history and not exact_attempt:
+        carried_frontier["observation_gaps"] = [run_id]
+        if "observation_metadata_since" in frontier:
+            for key in (
+                "observation_metadata_since",
+                "observation_metadata_through",
+                "service_created_at",
+            ):
+                if key in frontier:
+                    carried_frontier[key] = frontier[key]
+        if frontier.get("observation_gap_overflow") is True:
+            carried_frontier["observation_gap_overflow"] = True
+    return {
+        "run_id": run_id,
+        "implementation_revision": source,
+        "dependency_state": {
+            "schema_version": 1,
+            "first_seen": dict(state["dependency_state"]["first_seen"]),
+        },
+        "reports": {},
+        "reruns": state["reruns"] if exact_attempt else {},
+        "ordinary_subjects": state.get("ordinary_subjects", {}) if exact_attempt else {},
+        "recoveries": {
+            key: entry
+            for key, entry in state.get("recoveries", {}).items()
+            if exact_attempt and entry["phase"] != "prepared"
+        },
+        "recovery_frontier": carried_frontier,
+        "scan_cursor": 0,
+        "observations_migrated": True,
+        "run_created_at": state.get("run_created_at"),
+    }
 
 
 def previous_state(
-    api: GitHub, implementation: str, default_branch: str, now: datetime
+    api: GitHub,
+    implementation: str,
+    default_branch: str,
+    now: datetime,
+    *,
+    history: ObservationHistory | None = None,
 ) -> dict[str, Any] | None:
-    """Restore only this service's successful trusted runs; absence reobserves."""
+    """Restore trusted snapshots and reconcile incomplete observer visits within one page."""
+    from .recovery import RecoveryRefused, merge_observation_evidence
+
+    uncertain = False
+    page_ids: set[int] = set()
     try:
-        runs = api.get(
+        listing = api.get(
             "actions/workflows/dependency-eligibility.yml/runs?per_page=30&status=success"
         )
-    except MissingResource:
+        runs = listing.get("workflow_runs")
+        if not isinstance(runs, list):
+            raise EligibilityError("prior observation list is malformed")
+        if history is not None:
+            count = listing.get("total_count")
+            identities = [row.get("id") for row in runs[:30] if isinstance(row, dict)]
+            page_ids = {
+                identifier
+                for identifier in identities
+                if type(identifier) is int and identifier > 0
+            }
+            uncertain = (
+                type(count) is not int
+                or count < 0
+                or len(runs) != min(count, 30)
+                or (not runs and history.prior_expected)
+                or len(identities) != len(runs)
+                or len(page_ids) != len(identities)
+            )
+    except EligibilityError as error:
+        if history is None:
+            if isinstance(error, MissingResource):
+                return None
+            raise
+        history.gaps = []
+        if isinstance(error, ServiceUnavailable):
+            history.unavailable = str(error)
         return None
-    for summary in runs.get("workflow_runs", [])[:30]:
-        run_id = summary.get("id")
-        if type(run_id) is not int:
+
+    selected = None
+    unread: set[int] = set()
+    carried: set[int] = set()
+    visited: set[int] = set()
+    baseline = False
+    for summary in runs[:30]:
+        run_id = summary.get("id") if isinstance(summary, dict) else None
+        if type(run_id) is not int or run_id < 1 or run_id in visited:
+            uncertain = True
             continue
+        visited.add(run_id)
         try:
-            run = api.get(f"actions/runs/{run_id}")
-            if trusted_run(
+            state = previous_run_state(
                 api,
-                run,
+                run_id,
                 implementation,
                 default_branch,
-                allow_ancestor_observations=True,
-            ):
-                source = service_revision(run)
-                if source is None:
-                    continue
-                state = validate_state(
-                    run_artifact(api, run_id),
-                    repository=api.repository,
-                    run_id=run_id,
-                    implementation=source,
-                    now=now,
-                )
-                if source == implementation:
-                    return state
-                # Compatibility applies to observations only. An older checker
-                # cannot provide reports, retry authority or scan policy to this one.
-                return {
-                    "run_id": run_id,
-                    "implementation_revision": source,
-                    "dependency_state": {
-                        "schema_version": 1,
-                        "first_seen": dict(state["dependency_state"]["first_seen"]),
-                    },
-                    "reports": {},
-                    "reruns": {},
-                    "scan_cursor": 0,
-                    "observations_migrated": True,
-                }
-        except EligibilityError:
+                now,
+                history=history,
+            )
+        except EligibilityError as error:
+            if history is not None:
+                unread.add(run_id)
+                if isinstance(error, ServiceUnavailable):
+                    history.unavailable = str(error)
             continue
-    return None
+        if state is None:
+            continue
+        if history is None:
+            return state
+        frontier = state.get("recovery_frontier") or {}
+        history.overflow |= frontier.get("observation_gap_overflow") is True
+        history.read_metadata_frontier(frontier)
+        if selected is None:
+            selected = state
+        else:
+            try:
+                selected = merge_observation_evidence(selected, state)
+            except RecoveryRefused:
+                unread.add(run_id)
+                continue
+        gap = frontier.get("observation_gaps")
+        if gap is None or run_id not in gap:
+            history.verified.add(run_id)
+        if gap is None:
+            baseline = True
+        else:
+            carried.update(gap)
+        # A complete observation carries earlier facts. Keep looking within
+        # this page only for an outstanding ID or the edge of an older interval.
+        if baseline and not (carried - history.verified) & (page_ids - visited):
+            boundary = history.metadata_since
+            if boundary is None or any(
+                run.get("run_number") == 1 or utc(run["created_at"]) <= boundary
+                for run in history.writers.values()
+            ):
+                break
+    if history is not None:
+        history.retained_gaps = carried - history.verified
+        gaps = unread | history.retained_gaps
+        history.record_gaps(gaps, incomplete=bool(uncertain or gaps or (runs and not baseline)))
+    return selected
 
 
 @dataclass(frozen=True)
@@ -1104,6 +1495,7 @@ def merged_queue_completion(
     The ordinary exact-source receipt reader supplies policy provenance; the closed
     immutable caller and GitHub's run/PR identities independently bind its lifecycle.
     """
+    from . import fresh_binding
     from .admission import AdmissionError, parse_manifest
     from .recovery import RecoveryRefused, reader_reference, reader_shape
 
@@ -1152,7 +1544,11 @@ def merged_queue_completion(
         raise EligibilityError("merged queue lacks a passing exact-source queue receipt")
     number = receipt["pull_request"]
     pr = api.get(f"pulls/{number}")
-    identity = _queue_pr_identity_for_merged(api, pr, number, branch, head, receipt, source, now)
+    # The PR can merge while this callback is reading its evidence.
+    pr_observed_at = datetime.now(UTC)
+    identity = _queue_pr_identity_for_merged(
+        api, pr, number, branch, head, receipt, source, pr_observed_at
+    )
     manifest = file_bytes(api, ".github/automation.json", base)
     if manifest is None or file_bytes(api, ".github/automation.json", head) != manifest:
         raise EligibilityError("merged queue admission authority changed")
@@ -1174,6 +1570,8 @@ def merged_queue_completion(
         reader_shape(caller, implementation)
     except RecoveryRefused as error:
         raise EligibilityError("merged queue caller lacks the supported queue contract") from error
+    if fresh_binding.PLAN_PATH.encode() in caller:
+        fresh_binding.references(source, implementation)
     # All reads precede the candidate loop. Revalidate every mutable binding and
     # the proof deadline; empty queue/target equality alone never closes a callback.
     if (
@@ -1202,7 +1600,7 @@ def _queue_pr_identity_for_merged(
     head: str,
     receipt: dict[str, Any],
     source: dict[str, Any],
-    now: datetime,
+    pr_observed_at: datetime,
 ) -> str:
     """Require the receipt's same-repository PR to have merged this exact commit."""
     try:
@@ -1216,7 +1614,7 @@ def _queue_pr_identity_for_merged(
             and isinstance(pr.get("title"), str)
             and 1 <= len(pr["title"]) <= 512
             and not any(char in pr["title"] for char in "\r\n\0")
-            and utc(source.get("created_at")) <= utc(pr.get("merged_at")) <= now
+            and utc(source.get("created_at")) <= utc(pr.get("merged_at")) <= pr_observed_at
         ):
             return closed.source_head
     raise EligibilityError("absent queue is not bound to a verified exact merged source PR")
@@ -1329,6 +1727,47 @@ def queue_candidate(api: GitHub, head: str, default_branch: str) -> Candidate:
     if target_revision(api, default_branch) != base:
         raise EligibilityError("queue target branch moved during verification; next event rechecks")
     return matching[0]
+
+
+def scheduled_queue_heads(api: GitHub, branch: str) -> list[str]:
+    """Use live queue metadata only to select which CI rows need full proof."""
+    file_name = workflow_file(api.repository).split("/")[-1]
+    runs = api.get(f"actions/workflows/{file_name}/runs?event=merge_group&per_page=20")
+    rows = runs.get("workflow_runs")
+    if not isinstance(rows, list):
+        raise EligibilityError("scheduled merge-group run listing is malformed")
+    heads = list(
+        dict.fromkeys(
+            head
+            for run in rows[:20]
+            if isinstance(run, dict)
+            and isinstance(head := run.get("head_sha"), str)
+            and SHA.fullmatch(head)
+            and candidate_run(api, run, head)
+        )
+    )
+    if not heads:
+        return []
+    nodes = _queue_entries(api, branch)
+    if not nodes:
+        return []
+    exact = {
+        marker["oid"]
+        for node in nodes
+        if isinstance(marker := node.get("headCommit"), dict)
+        and isinstance(marker.get("oid"), str)
+        and SHA.fullmatch(marker["oid"])
+        and isinstance(pull := node.get("pullRequest"), dict)
+        and isinstance(pull.get("headRefOid"), str)
+        and SHA.fullmatch(pull["headRefOid"])
+        and marker["oid"] != pull["headRefOid"]
+    }
+    # Source-only queue markers and older synthetic trees may not identify
+    # the tested SHA. Keep the bounded search when the hint cannot disambiguate.
+    preferred = [head for head in heads if head in exact]
+    if preferred and len(exact) == len(nodes):
+        return preferred
+    return preferred + [head for head in heads if head not in exact]
 
 
 def changed_paths(api: GitHub, candidate: Candidate) -> list[str]:
@@ -1466,10 +1905,13 @@ def still_current(api: GitHub, candidate: Candidate, default_branch: str) -> boo
 def candidate_run(api: GitHub, run: dict[str, Any], candidate_sha: str) -> bool:
     """Only normal CI/Check, in this repository, at this exact tested revision."""
     expected_name = "Check" if api.repository.endswith("/docker-lens") else "CI"
+    repository, head_repository = run.get("repository"), run.get("head_repository")
     return (
-        run.get("repository", {}).get("full_name") == api.repository
-        and (run.get("head_repository") or {}).get("full_name") == api.repository
-        and run.get("event") in {"pull_request", "merge_group"}
+        isinstance(repository, dict)
+        and repository.get("full_name") == api.repository
+        and isinstance(head_repository, dict)
+        and head_repository.get("full_name") == api.repository
+        and run.get("event") in ("pull_request", "merge_group")
         and run.get("name") == expected_name
         and run.get("path") == workflow_file(api.repository)
         and run.get("head_sha") == candidate_sha
@@ -1814,28 +2256,50 @@ def rerun_ready(
     *,
     implementation: str | None = None,
     service_created_at: datetime | None = None,
+    recovery_reservations: dict[str, Any] | None = None,
+    effect_context: ServiceContext | None = None,
+    ordinary_subjects: dict[str, int] | None = None,
 ) -> None:
     """After age eligibility changes, rerun once; never repair or expand a workflow."""
-    if candidate.head in ledger:
+    from .recovery import ordinary_subject, spent_reservation
+
+    subject = ordinary_subject(candidate.number, candidate.source_head)
+    if candidate.head in ledger or subject in (ordinary_subjects or {}):
         return
     file_name = workflow_file(api.repository).split("/")[-1]
     run_head = candidate.head if candidate.scope == "merge_group" else candidate.source_head
     listing = api.get(f"actions/workflows/{file_name}/runs?head_sha={run_head}&per_page=20")
     runs = listing.get("workflow_runs", [])
+    if not isinstance(runs, list):
+        return
     for run in runs[:20]:
-        if not candidate_run(api, run, run_head):
+        if (
+            not isinstance(run, dict)
+            or not candidate_run(api, run, run_head)
+            or run.get("event") != candidate.scope
+        ):
             continue
         if candidate.scope == "pull_request":
-            prs = run.get("pull_requests", [])
-            if len(prs) != 1 or prs[0].get("number") != candidate.number:
-                continue
-            if prs[0].get("head", {}).get("sha") != candidate.source_head:
-                continue
-            if prs[0].get("base", {}).get("sha") != candidate.base:
+            prs = run.get("pull_requests")
+            if (
+                not isinstance(prs, list)
+                or len(prs) != 1
+                or not isinstance(prs[0], dict)
+                or prs[0].get("number") != candidate.number
+                or not isinstance(prs[0].get("head"), dict)
+                or prs[0]["head"].get("sha") != candidate.source_head
+                or not isinstance(prs[0].get("base"), dict)
+                or prs[0]["base"].get("sha") != candidate.base
+            ):
                 continue
         if service_created_at is not None and utc(run.get("created_at")) > service_created_at:
             return
-        if run.get("status") != "completed" or run.get("conclusion") != "failure":
+        if (
+            type(run.get("run_attempt")) is not int
+            or run["run_attempt"] != 1
+            or run.get("status") != "completed"
+            or run.get("conclusion") != "failure"
+        ):
             return
         # A candidate cannot use the trusted service to launch a modified workflow.
         trusted = file_bytes(api, workflow_file(api.repository), default_branch)
@@ -1853,9 +2317,19 @@ def rerun_ready(
         run_id = run.get("id")
         if type(run_id) is not int or run_id < 1:
             raise EligibilityError("candidate CI run has an invalid identifier")
-        jobs = api.get(f"actions/runs/{run_id}/jobs?per_page=100")
+        if run_id in ledger.values() or spent_reservation(
+            recovery_reservations or {}, run_id, candidate
+        ):
+            return
+        jobs = api.get(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
         all_jobs = jobs.get("jobs", [])
-        if jobs.get("total_count") != len(all_jobs) or len(all_jobs) > 100:
+        if (
+            not isinstance(all_jobs, list)
+            or type(jobs.get("total_count")) is not int
+            or jobs["total_count"] != len(all_jobs)
+            or len(all_jobs) >= 100
+            or not all(isinstance(job, dict) for job in all_jobs)
+        ):
             return
         age_names = {
             "Lockfile release age",
@@ -1867,11 +2341,11 @@ def rerun_ready(
         for job in all_jobs:
             name = str(job.get("name", ""))
             conclusion = job.get("conclusion")
-            if job.get("status") != "completed" or conclusion not in {
+            if job.get("status") != "completed" or conclusion not in (
                 "success",
                 "skipped",
                 "failure",
-            }:
+            ):
                 return
             if conclusion == "failure":
                 if name in age_names:
@@ -1881,27 +2355,110 @@ def rerun_ready(
         if not failed_age:
             return
         if candidate.scope == "pull_request":
-            from .recovery import RecoveryRefused, candidate_hint, hint_artifact
-
-            # The run's PR association names the source head, not the synthetic
-            # commit tested by its waiter. A hint can veto, but cannot authorize.
-            try:
-                artifact = hint_artifact(api, run)
-                if artifact is not None:
-                    hint = candidate_hint(api, run, candidate, artifact=artifact)
-                    if (
-                        hint["candidate_sha"] != candidate.head
-                        or hint["base_sha"] != candidate.base
-                    ):
-                        return
-            except (EligibilityError, RecoveryRefused):
+            if implementation is None:
                 return
-        if not still_current(api, candidate, default_branch):
+            if not prove_ordinary_retry(api, run, candidate, all_jobs, implementation):
+                return
+        if effect_context is not None:
+            from .recovery import require_effect
+
+            require_effect(api, effect_context, revision(implementation), default_branch)
+        if candidate.scope == "pull_request":
+            try:
+                current_candidate = pr_candidate(
+                    api, candidate.number, expected_target=default_branch
+                )
+            except EligibilityError:
+                return
+            if current_candidate != candidate:
+                return
+        elif not still_current(api, candidate, default_branch):
             return
+        current = api.get(f"actions/runs/{run_id}")
+        if not candidate_run(api, current, run_head) or any(
+            current.get(key) != run.get(key)
+            for key in (
+                "id",
+                "event",
+                "run_attempt",
+                "created_at",
+                "status",
+                "conclusion",
+                "workflow_id",
+                "check_suite_id",
+                "pull_requests",
+                "repository",
+                "head_repository",
+                "referenced_workflows",
+            )
+        ):
+            return
+        if candidate.scope == "pull_request":
+            from .recovery import active_queue_protection
+
+            active_queue_protection(api, default_branch)
         # Reserve the normal path's original run before a possibly ambiguous POST.
         ledger[candidate.head] = run_id
+        if candidate.scope == "pull_request" and ordinary_subjects is not None:
+            ordinary_subjects[subject] = run_id
         api.post(f"actions/runs/{run_id}/rerun-failed-jobs", {})
         return
+
+
+def prove_ordinary_retry(
+    api: GitHub,
+    run: dict[str, Any],
+    candidate: Candidate,
+    jobs: list[dict[str, Any]],
+    implementation: str,
+) -> bool:
+    from . import fresh_binding, recovery
+
+    exact = api.get(f"actions/runs/{run['id']}/attempts/1")
+    for key in (
+        "id",
+        "run_attempt",
+        "workflow_id",
+        "check_suite_id",
+        "event",
+        "path",
+        "head_sha",
+        "status",
+        "conclusion",
+        "pull_requests",
+        "referenced_workflows",
+        "repository",
+        "head_repository",
+    ):
+        if exact.get(key) != run.get(key):
+            raise EligibilityError("exact original CI attempt changed during retry proof")
+    workflow = api.get(f"actions/workflows/{workflow_file(api.repository).rsplit('/', 1)[1]}")
+    if (
+        type(exact.get("workflow_id")) is not int
+        or workflow.get("id") != exact["workflow_id"]
+        or workflow.get("path") != exact.get("path")
+    ):
+        raise EligibilityError("ordinary retry requires the registered CI entry point")
+    recovery.reader_reference(exact, implementation)
+    try:
+        artifact = recovery.hint_artifact(api, exact)
+        if artifact is not None:
+            hint = recovery.candidate_hint(api, exact, candidate, artifact=artifact)
+            if (hint["candidate_sha"], hint["base_sha"]) != (candidate.head, candidate.base):
+                return False
+    except (EligibilityError, recovery.RecoveryRefused):
+        return False
+    if fresh_binding.opted_run(exact):
+        locator = fresh_binding.hint(api, exact)
+        if locator is None or locator["binding_mode"] != "event":
+            return False
+        fresh_binding.ordinary_attempt_selection(api, exact, candidate.number, locator)
+    else:
+        fresh_binding.legacy_event_emission(api, exact, candidate, jobs)
+    from . import retry_evidence
+
+    retry_evidence.prove_age_failure(api, exact, candidate, jobs, implementation)
+    return True
 
 
 def report_status(api: GitHub, report: dict[str, Any], run_id: int) -> None:
@@ -1919,15 +2476,54 @@ def report_status(api: GitHub, report: dict[str, Any], run_id: int) -> None:
         ),
         "failure": "Dependency eligibility failed; inspect the trusted service evidence",
     }[status]
+    context = report.get("ordinary_receipt_context", STATUS_CONTEXT)
+    if "fresh_binding" in report:
+        from .fresh_binding import status_context
+
+        context = status_context(report["fresh_binding"])
     api.post(
         f"statuses/{revision(report.get('candidate_sha'))}",
         {
             "state": state,
-            "context": STATUS_CONTEXT,
+            "context": context,
             "description": detail[:140],
             "target_url": f"https://github.com/{api.repository}/actions/runs/{run_id}",
         },
     )
+
+
+def ordinary_receipt_context(
+    api: GitHub,
+    base: str,
+    authority: str,
+    number: int,
+) -> str | None:
+    """Keep adopted ordinary receipts isolated from legacy shared-context writers."""
+    from .retry_cutover import PATH
+
+    api.check_deadline()
+    bases = api._ordinary_receipt_bases
+    if base not in bases:
+        raw = file_bytes(api, PATH, revision(base))
+        value = None
+        if raw is not None and len(raw) <= 16_384:
+            try:
+                from .recovery import unique_object
+
+                value = json.loads(raw, object_pairs_hook=unique_object)
+            except (ValueError, RecursionError):
+                raise EligibilityError("protected ordinary receipt scope is malformed") from None
+        bases[base] = (
+            isinstance(value, dict)
+            and type(value.get("schema")) is int
+            and value["schema"] == 2
+            and value.get("repository") == api.repository
+            and value.get("mode") in ("continuing", "first-enablement")
+        )
+    api.check_deadline()
+    if bases[base]:
+        return ordinary_status_name(authority, number)
+    return None
 
 
 def service(
@@ -1975,19 +2571,39 @@ def service(
         "identical",
     }:
         raise EligibilityError("current service policy is outside trusted default-branch history")
-    previous = previous_state(api, implementation, default_branch, now)
+    run_number = current_run.get("run_number")
+    history = ObservationHistory(prior_expected=type(run_number) is int and run_number > 1)
+    with api.observation_budget():
+        previous = previous_state(api, implementation, default_branch, now, history=history)
     from .recovery import (
         RecoveryRefused,
         probe_retained,
         recover,
         recover_retained,
-        require_effect,
         service_context,
     )
 
     effect_context = service_context(
-        api, current_run, previous, implementation, default_branch, now
+        api, current_run, previous, implementation, default_branch, now, observations=history
     )
+    if history.unavailable is not None or history.overflow or history.metadata_since is not None:
+        # The protected selector can recover exact facts while this execution
+        # stays observation-only if its generic history proof remains incomplete.
+        effect_context.can_prepare = effect_context.can_effect = False
+        frontier = effect_context.frontier
+        frontier["authority"] = False
+        frontier["observation_only"] = True
+        if history.unavailable is not None or history.overflow:
+            frontier["fence"] = frontier.get("fence") or (
+                "prior observation gap identities exceeded their bound"
+                if history.overflow
+                else history.unavailable
+            )
+        if history.overflow or history.metadata_since is not None:
+            history.record_gaps(
+                set(history.gaps or []) | set(frontier.get("observation_gaps", [])), incomplete=True
+            )
+            history.write_gaps(frontier)
     previous = effect_context.previous
     dependency_state = (
         {"schema_version": 1, "first_seen": {}}
@@ -1995,13 +2611,18 @@ def service(
         else previous["dependency_state"]
     )
     ledger = {} if previous is None else previous["reruns"]
+    ordinary_subjects = {} if previous is None else previous.get("ordinary_subjects", {})
     recoveries = {} if previous is None else previous.get("recoveries", {})
     scan_cursor = 0 if previous is None else previous.get("scan_cursor", 0)
     initial_scan_cursor = scan_cursor
     evaluated_cursor: int | None = None
     candidates: list[Candidate] = []
+    scheduled_prs: list[dict[str, Any]] = []
+    fresh_candidates: list[Binding] = []
     retained: list[tuple[int, int | None]] = []
     errors: list[str] = []
+    if "observation_gaps" in effect_context.frontier:
+        errors.append("Prior dependency observations remain incomplete within the history window")
     if effect_context.frontier.get("fence"):
         errors.append(f"Recovery suspended: {effect_context.frontier['fence']}")
     if effect_context.frontier.get("pending"):
@@ -2032,27 +2653,110 @@ def service(
                     _resolution_observe(
                         "pull-request", source_pr_count=len(prs) if type(prs) is list else None
                     )
-                    if len(prs) != 1 or type(prs[0].get("number")) is not int:
+                    if (
+                        not isinstance(prs, list)
+                        or len(prs) != 1
+                        or not isinstance(prs[0], dict)
+                        or type(prs[0].get("number")) is not int
+                        or prs[0]["number"] < 1
+                    ):
                         _resolution_guard("source-pr-cardinality")
                         raise EligibilityError("candidate CI run has no unique authoritative PR")
-                    original = probe_retained(api, prs[0]["number"], default_branch, run=source)
-                    if original is not None:
-                        if head not in {original.historical.source_head, original.historical.head}:
-                            raise EligibilityError("source callback differs from retained original")
-                        retained.append((prs[0]["number"], source_id))
-                        candidate = None
+                    from . import fresh_binding
+
+                    number = prs[0]["number"]
+                    fresh_selected, fresh = False, None
+                    locator = None
+                    deferred_reason = "Fresh PR locator arrival window elapsed."
+                    try:
+                        if event.get("action") == "requested" or fresh_binding.opted_run(source):
+                            source = fresh_binding.callback_source(api, source, default_branch)
+                    except (EligibilityError, RecoveryRefused) as error:
+                        fresh_selected = None
+                        deferred_reason = f"Fresh PR binding refused: {error}"
+                    if fresh_selected is not None and fresh_binding.opted_run(source):
+                        if type(source.get("id")) is not int or source["id"] != source_id:
+                            raise EligibilityError("fresh PR callback differs from its source run")
+                        try:
+                            locator = fresh_binding.hint(
+                                api,
+                                source,
+                                timeout=120 if event.get("action") == "requested" else 0,
+                            )
+                            if locator is None:
+                                fresh_selected = None
+                            else:
+                                fresh_selected, fresh = fresh_binding.locate_run(
+                                    api,
+                                    source,
+                                    implementation,
+                                    number,
+                                    now=now,
+                                    locator=locator,
+                                )
+                        except (EligibilityError, RecoveryRefused) as error:
+                            fresh_selected = None
+                            deferred_reason = f"Fresh PR binding refused: {error}"
+                    if fresh is not None:
+                        fresh_candidates.append(fresh)
+                    elif fresh_selected is not False:
+                        deferred.append(
+                            {
+                                "pull_request": number,
+                                "source_run_id": source_id,
+                                "source_head_sha": head,
+                                "reason": deferred_reason,
+                                "next_action": (
+                                    "The completed callback or existing schedule can recheck; "
+                                    "no candidate, status or recovery effect was produced."
+                                ),
+                            }
+                        )
                     else:
-                        candidate = pr_candidate(api, prs[0]["number"])
-                    # REST workflow runs may identify the PR source head rather than the
-                    # synthetic merge SHA. Only the live PR supplies the latter.
-                    if candidate is not None and head not in {
-                        candidate.source_head,
-                        candidate.head,
-                    }:
-                        _resolution_guard("source-head-stale", pr_source_sha=candidate.source_head)
-                        raise EligibilityError("candidate CI run is stale relative to the live PR")
-                    if candidate is not None:
-                        candidates.append(candidate)
+                        original = probe_retained(api, number, default_branch, run=source)
+                        candidate = (
+                            original.historical
+                            if original is not None
+                            else pr_candidate(api, number)
+                        )
+                        if locator is not None and (
+                            candidate.head,
+                            candidate.base,
+                            candidate.source_head,
+                        ) != (
+                            locator["candidate_sha"],
+                            locator["event_base_sha"],
+                            locator["source_head_sha"],
+                        ):
+                            deferred.append(
+                                {
+                                    "pull_request": number,
+                                    "source_run_id": source_id,
+                                    "source_head_sha": head,
+                                    "reason": "Live PR graph differs from original selection",
+                                    "next_action": (
+                                        "A later exact event or schedule can recheck the PR."
+                                    ),
+                                }
+                            )
+                        elif original is not None:
+                            if head not in {
+                                original.historical.source_head,
+                                original.historical.head,
+                            }:
+                                raise EligibilityError(
+                                    "source callback differs from retained original"
+                                )
+                            retained.append((number, source_id))
+                        else:
+                            if head not in {candidate.source_head, candidate.head}:
+                                _resolution_guard(
+                                    "source-head-stale", pr_source_sha=candidate.source_head
+                                )
+                                raise EligibilityError(
+                                    "candidate CI run is stale relative to the live PR"
+                                )
+                            candidates.append(candidate)
             except QueueGroupAbsent as absent:
                 if event.get("action") != "completed" or source.get("id") != source_id:
                     raise EligibilityError(
@@ -2156,43 +2860,100 @@ def service(
             [pr for pr in ordered if pr["number"] > scan_cursor]
             + [pr for pr in ordered if pr["number"] <= scan_cursor]
         )[:MAX_SCHEDULED_PRS]
-        if selected:
-            scan_cursor = selected[-1]["number"]
-        for pr in selected:
+        # Discovery is lazy: evaluate/persist observations for each selected PR
+        # before paying for the next full proof. The cursor follows completed work.
+        scheduled_prs = selected
+        # Queue candidates need rechecks even when their PR's merge SHA differs.
+        try:
+            queue_heads = scheduled_queue_heads(api, default_branch)
+        except EligibilityError as error:
+            errors.append(f"Scheduled queue discovery deferred: {error}")
+        else:
+            for queue_head in queue_heads:
+                try:
+                    candidate = queue_candidate(api, queue_head, default_branch)
+                except EligibilityError:
+                    continue  # Old groups are routinely removed; never waive them.
+                candidates.append(candidate)
+                break  # Reviewed max-build1 means only one live group.
+    reports: dict[str, Any] = {}
+
+    def evaluate_fresh(binding: Binding) -> None:
+        nonlocal dependency_state, evaluated_cursor, scan_cursor
+        candidate = binding.candidate
+        try:
+            # Always evaluate the located X itself. Equal-tree N is only an admission guard.
+            report = evaluate(api, candidate, dependency_state, now)
+            dependency_state = report.pop("state")
+            from . import fresh_binding
+
+            current = fresh_binding.resolve(
+                api,
+                candidate_sha=candidate.head,
+                implementation=implementation,
+                number=candidate.number,
+                run_id=binding.descriptor["source_run_id"],
+                run_attempt=1,
+                event_base=binding.descriptor["event_base_sha"],
+                now=now,
+            )
+            if not fresh_binding.same_descriptor(current.descriptor, binding.descriptor, now):
+                raise EligibilityError("fresh PR binding changed during exact-object evaluation")
+            report["fresh_binding"] = current.descriptor
+            report_status(api, report, run_id)
+            reports[candidate.head] = report
+            if event_name == "schedule":
+                evaluated_cursor = candidate.number
+                scan_cursor = candidate.number
+            # This source-binding capability authorizes no retry/recovery effect.
+        except (EligibilityError, RecoveryRefused) as error:
+            errors.append(f"PR {candidate.number}: fresh binding refused: {error}")
+
+    for binding in fresh_candidates:
+        evaluate_fresh(binding)
+    # Live queue work precedes PR discovery so a backlog cannot starve the queue.
+    for item in [*candidates, *scheduled_prs]:
+        if api.requests >= 250 or time.monotonic() >= api.deadline - 150:
+            errors.append("Remaining candidates deferred to preserve evaluation/state budget")
+            break
+        if isinstance(item, dict):
+            pr = item
             try:
+                from . import fresh_binding
+
+                fresh = fresh_binding.scheduled(api, pr, implementation, now=now)
+                if fresh is not None:
+                    evaluate_fresh(fresh)
+                    if api.requests < 450 and time.monotonic() < api.deadline - 30:
+                        scan_cursor = pr["number"]
+                    continue
                 if (
                     probe_retained(
                         api,
                         pr["number"],
                         default_branch,
-                        source_head=(
-                            pr["head"].get("sha") if isinstance(pr.get("head"), dict) else None
-                        ),
+                        source_head=pr["head"].get("sha")
+                        if isinstance(pr.get("head"), dict)
+                        else None,
                     )
                     is not None
                 ):
                     retained.append((pr["number"], None))
-                else:
-                    candidates.append(pr_candidate(api, pr["number"]))
-            except EligibilityError:
+                    continue
+                candidate = pr_candidate(api, pr["number"])
+            except (EligibilityError, RecoveryRefused):
                 errors.append(
-                    f"PR {pr.get('number')}: merge candidate unavailable; next schedule rechecks"
+                    f"PR {pr['number']}: merge candidate unavailable; next schedule rechecks"
                 )
-        # Queue candidates need rechecks even when their PR's merge SHA differs.
-        file_name = workflow_file(api.repository).split("/")[-1]
-        queue_runs = api.get(f"actions/workflows/{file_name}/runs?event=merge_group&per_page=20")
-        for source in queue_runs.get("workflow_runs", [])[:20]:
-            head = source.get("head_sha")
-            if isinstance(head, str) and SHA.fullmatch(head) and candidate_run(api, source, head):
-                try:
-                    candidate = queue_candidate(api, head, default_branch)
-                    if candidate not in candidates:
-                        candidates.append(candidate)
-                    break  # Reviewed max-build1 means only one live group.
-                except EligibilityError:
-                    continue  # Old groups are routinely removed; never waive them.
-    reports: dict[str, Any] = {}
-    for candidate in candidates:
+                if api.requests < 450 and time.monotonic() < api.deadline - 30:
+                    scan_cursor = pr["number"]
+                else:
+                    # Exhausted work remains unprocessed; keep the last cursor
+                    # and persist queue/prior observations instead of retrying it.
+                    break
+                continue
+        else:
+            candidate = item
         try:
             report = evaluate(api, candidate, dependency_state, now)
             dependency_state = report.pop("state")
@@ -2216,6 +2977,7 @@ def service(
             ready_receipt = (
                 isinstance(previous_report, dict)
                 and previous_report.get("status") == "pass"
+                and "fresh_binding" not in previous_report
                 and all(previous_report.get(key) == value for key, value in bindings.items())
                 and report["status"] == "pass"
             )
@@ -2224,10 +2986,50 @@ def service(
             receipt_run_id = (
                 previous["run_id"] if ready_receipt and previous is not None else run_id
             )
-            report_status(api, report, receipt_run_id)
+            publish = True
+            receipt_context = None
+            if candidate.scope == "pull_request":
+                receipt_context = ordinary_receipt_context(
+                    api,
+                    candidate.base,
+                    implementation,
+                    candidate.number,
+                )
+                if receipt_context is not None:
+                    report["ordinary_receipt_context"] = receipt_context
+            if candidate.scope == "pull_request" and report["status"] == "pass":
+                # Global reports cover only the selected scan slice. Resolve the
+                # candidate's completed receipt before replacing its status URL;
+                # it supplies readiness only, never observations or effect authority.
+                try:
+                    with api.receipt_budget():
+                        receipt = verified_candidate_receipt(
+                            api,
+                            candidate.head,
+                            implementation,
+                            default_branch,
+                            now,
+                            expected_base_sha=candidate.base,
+                            require_explicit_live_artifact=True,
+                            require_exact_attempt=True,
+                            allow_incomplete_pass_fallback=True,
+                            strict_discovery=True,
+                            predecessor_run_id=receipt_run_id if ready_receipt else None,
+                            ordinary_context=receipt_context,
+                        )
+                except EligibilityError:
+                    receipt = None
+                    publish = False
+                ready_receipt = (
+                    receipt is not None
+                    and receipt.report.get("status") == "pass"
+                    and all(receipt.report.get(key) == value for key, value in bindings.items())
+                )
+                receipt_run_id = receipt.run_id if ready_receipt and receipt is not None else run_id
             reports[candidate.head] = report
-            if ready_receipt and effect_context.can_effect:
-                require_effect(api, effect_context, implementation, default_branch)
+            if publish:
+                report_status(api, report, receipt_run_id)
+            if ready_receipt and effect_context.can_effect and candidate.head not in ledger:
                 rerun_ready(
                     api,
                     candidate,
@@ -2235,6 +3037,9 @@ def service(
                     default_branch,
                     implementation=implementation,
                     service_created_at=effect_context.created_at,
+                    recovery_reservations=recoveries,
+                    effect_context=effect_context,
+                    ordinary_subjects=ordinary_subjects,
                 )
             try:
                 if candidate.head in ledger:
@@ -2304,12 +3109,15 @@ def service(
         "observed_at": now.isoformat(),
         "dependency_state": dependency_state,
         "reruns": ledger,
+        "ordinary_subjects": ordinary_subjects,
         "recoveries": recoveries,
         "recovery_frontier": effect_context.frontier,
         "scan_cursor": scan_cursor,
         "reports": reports,
         "state_source": (
-            "new-observation"
+            "incomplete-observation"
+            if "observation_gaps" in effect_context.frontier
+            else "new-observation"
             if previous is None
             else (
                 f"trusted-age-observations:{previous['run_id']}@{previous['implementation_revision']}"
@@ -2363,6 +3171,183 @@ def reader_contract(content: bytes) -> int:
     return 2
 
 
+@dataclass(frozen=True)
+class VerifiedCandidateReceipt:
+    """An authenticated report and the completed service run serving it."""
+
+    report: dict[str, Any]
+    run_id: int
+    run_attempt: int | None = None
+    observed_at: datetime | None = None
+
+
+def verified_candidate_receipt(
+    api: GitHub,
+    head: str,
+    implementation: str,
+    default_branch: str,
+    now: datetime,
+    *,
+    expected_base_sha: str,
+    require_explicit_live_artifact: bool = False,
+    require_exact_attempt: bool = False,
+    expected_binding: dict[str, Any] | None = None,
+    allow_incomplete_pass_fallback: bool = False,
+    strict_discovery: bool = False,
+    predecessor_run_id: int | None = None,
+    ordinary_context: str | None = None,
+) -> VerifiedCandidateReceipt | None:
+    """Accept an exact SHA/base/implementation report from a completed trusted run."""
+    revision(expected_base_sha)
+    context = ordinary_context or STATUS_CONTEXT
+    if expected_binding is not None:
+        from .fresh_binding import status_context, validate_descriptor
+
+        validate_descriptor(expected_binding, now=now)
+        context = status_context(expected_binding)
+    statuses = api.items(f"commits/{head}/statuses?per_page=100")
+    unavailable: set[int] = set()
+    sources: list[tuple[object, int | None]] = [(status, None) for status in statuses[:100]]
+    if predecessor_run_id is not None and len(statuses) < 100:
+        sources.append((None, predecessor_run_id))
+    for status, predecessor in sources:
+        if predecessor is not None:
+            run_id, status_state = predecessor, "success"
+        else:
+            if not isinstance(status, dict):
+                if strict_discovery:
+                    raise EligibilityError("candidate status inventory is malformed")
+                return None
+            if status.get("context") != context:
+                continue
+            target = status.get("target_url", "")
+            match = (
+                re.fullmatch(
+                    rf"https://github\.com/{re.escape(api.repository)}/actions/runs/([1-9][0-9]{{0,19}})",
+                    target,
+                )
+                if isinstance(target, str)
+                else None
+            )
+            creator = status.get("creator")
+            if (
+                not match
+                or not isinstance(creator, dict)
+                or creator.get("login") != "github-actions[bot]"
+            ):
+                if strict_discovery:
+                    raise EligibilityError("candidate status has no exact trusted receipt link")
+                return None
+            status_state = status.get("state")
+            if status_state not in ("success", "pending", "failure"):
+                if strict_discovery:
+                    raise EligibilityError("candidate status state is unsupported")
+                return None
+            run_id = int(match[1])
+        if run_id in unavailable and status_state == "success":
+            continue
+        run = api.get(f"actions/runs/{run_id}")
+        if (
+            type(run.get("id")) is not int
+            or run["id"] != run_id
+            or not isinstance(run.get("repository"), dict)
+            or not trusted_run(api, run, implementation, default_branch, require_success=False)
+        ):
+            return None
+        if strict_discovery and status_state != "success":
+            # Publishing a new independent pass is safe here. Reusing an old
+            # pass is not, even if the latest hold/failure artifact is gone.
+            return None
+        if (run.get("status"), run.get("conclusion")) != ("completed", "success"):
+            # A pass posted before its service finished has no receipt authority.
+            # Keep looking for the previously completed report in this context.
+            if (
+                allow_incomplete_pass_fallback
+                and status_state == "success"
+                and (
+                    (
+                        run.get("status")
+                        in ("requested", "pending", "queued", "waiting", "in_progress")
+                        and "conclusion" in run
+                        and run["conclusion"] is None
+                    )
+                    or (
+                        run.get("status") == "completed"
+                        and run.get("conclusion") in ("cancelled", "failure", "timed_out")
+                    )
+                )
+            ):
+                unavailable.add(run_id)
+                continue
+            return None
+        artifacts = None
+        if strict_discovery:
+            artifacts = api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
+            entries = artifacts.get("artifacts")
+            if (
+                not isinstance(entries, list)
+                or type(artifacts.get("total_count")) is not int
+                or len(entries) != artifacts["total_count"]
+                or len(entries) > 100
+                or not all(isinstance(item, dict) for item in entries)
+            ):
+                raise EligibilityError("candidate receipt inventory is incomplete")
+            matching = [item for item in entries if item.get("name") == ARTIFACT_NAME]
+            if not matching or (len(matching) == 1 and matching[0].get("expired") is True):
+                unavailable.add(run_id)
+                continue
+        payload = validate_state(
+            run_artifact(
+                api,
+                run_id,
+                require_explicit_live_artifact=require_explicit_live_artifact,
+                inventory=artifacts,
+            ),
+            repository=api.repository,
+            run_id=run_id,
+            implementation=implementation,
+            now=now,
+        )
+        if "run_attempt" in payload and payload["run_attempt"] != run.get("run_attempt"):
+            return None
+        if (require_exact_attempt or expected_binding is not None) and (
+            type(run.get("run_attempt")) is not int
+            or run["run_attempt"] < 1
+            or payload.get("run_attempt") != run["run_attempt"]
+        ):
+            return None
+        report = payload["reports"].get(head)
+        if (
+            not isinstance(report, dict)
+            or report.get("candidate_sha") != head
+            or report.get("base_sha") != expected_base_sha
+        ):
+            return None
+        result = report.get("status")
+        if not isinstance(result, str):
+            return None
+        expected = {"pass": "success", "waiting": "pending", "failure": "failure"}.get(result)
+        if expected != status_state:
+            return None
+        if expected_binding is not None:
+            from .fresh_binding import same_descriptor
+
+            if not same_descriptor(report.get("fresh_binding"), expected_binding, now):
+                return None
+        elif "fresh_binding" in report:
+            return None
+        if report.get("ordinary_receipt_context") != ordinary_context:
+            return None
+        receipt = VerifiedCandidateReceipt(
+            report, run_id, run.get("run_attempt"), utc(payload["observed_at"])
+        )
+        api.check_deadline()
+        return receipt
+    # The reader cannot discover receipts below the first page. If the entire
+    # visible page was classified, a new pass can publish its own run URL.
+    return None
+
+
 def candidate_receipt(
     api: GitHub,
     head: str,
@@ -2372,52 +3357,44 @@ def candidate_receipt(
     *,
     expected_base_sha: str,
     require_explicit_live_artifact: bool = False,
+    expected_binding: dict[str, Any] | None = None,
+    allow_incomplete_pass_fallback: bool = False,
+    observe: Callable[[VerifiedCandidateReceipt], None] | None = None,
+    ordinary_context: str | None = None,
 ) -> dict[str, Any] | None:
-    """Accept an exact SHA/base/implementation report from a completed trusted run."""
-    revision(expected_base_sha)
-    statuses = api.items(f"commits/{head}/statuses?per_page=100")
-    for status in statuses[:100]:
-        if status.get("context") != STATUS_CONTEXT:
-            continue
-        target = status.get("target_url", "")
-        match = re.fullmatch(
-            rf"https://github\.com/{re.escape(api.repository)}/actions/runs/([0-9]+)", target
-        )
-        if not match or status.get("creator", {}).get("login") != "github-actions[bot]":
-            return None
-        run_id = int(match[1])
-        run = api.get(f"actions/runs/{run_id}")
-        if not trusted_run(api, run, implementation, default_branch):
-            return None
-        payload = validate_state(
-            run_artifact(
-                api, run_id, require_explicit_live_artifact=require_explicit_live_artifact
-            ),
-            repository=api.repository,
-            run_id=run_id,
-            implementation=implementation,
-            now=now,
-        )
-        if "run_attempt" in payload and payload["run_attempt"] != run.get("run_attempt"):
-            return None
-        report = payload["reports"].get(head)
-        if (
-            not isinstance(report, dict)
-            or report.get("candidate_sha") != head
-            or report.get("base_sha") != expected_base_sha
-        ):
-            return None
-        expected = {"pass": "success", "waiting": "pending", "failure": "failure"}.get(
-            report.get("status")
-        )
-        if expected != status.get("state"):
-            return None
-        return report
-    return None
+    """Preserve the immutable reader's report-only receipt interface."""
+    receipt = verified_candidate_receipt(
+        api,
+        head,
+        implementation,
+        default_branch,
+        now,
+        expected_base_sha=expected_base_sha,
+        require_explicit_live_artifact=require_explicit_live_artifact
+        or ordinary_context is not None,
+        require_exact_attempt=observe is not None or ordinary_context is not None,
+        expected_binding=expected_binding,
+        allow_incomplete_pass_fallback=allow_incomplete_pass_fallback,
+        ordinary_context=ordinary_context,
+    )
+    if receipt is not None and observe is not None:
+        api.check_deadline()
+        observe(receipt)
+        api.check_deadline()
+    return None if receipt is None else receipt.report
 
 
 def wait_for_candidate(
-    api: GitHub, head: str, implementation: str, timeout: int = 90, *, expected_base_sha: str
+    api: GitHub,
+    head: str,
+    implementation: str,
+    timeout: int = 90,
+    *,
+    expected_base_sha: str,
+    expected_binding: dict[str, Any] | None = None,
+    observe: Callable[[VerifiedCandidateReceipt], None] | None = None,
+    ordinary_context: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Bounded read-only wait; age waiting never becomes a synthetic success."""
     revision(head)
@@ -2425,37 +3402,61 @@ def wait_for_candidate(
     revision(expected_base_sha)
     if not 0 <= timeout <= 120:
         raise EligibilityError("candidate status wait must be between zero and 120 seconds")
-    default_branch = api.get("").get("default_branch")
+    end = time.monotonic() + timeout
+    deadline = end if deadline is None else min(end, deadline)
+    if time.monotonic() >= deadline:
+        return receipt_timeout(head, expected_base_sha, expected_binding)
+    try:
+        with api.proof_window(deadline):
+            default_branch = api.get("").get("default_branch")
+    except ProofDeadline:
+        return receipt_timeout(head, expected_base_sha, expected_binding)
     if not isinstance(default_branch, str) or not default_branch:
         raise EligibilityError("repository has no authoritative default branch")
-    deadline = time.monotonic() + timeout
     while True:
         try:
-            report = candidate_receipt(
-                api,
-                head,
-                implementation,
-                default_branch,
-                datetime.now(UTC),
-                expected_base_sha=expected_base_sha,
-            )
+            with api.receipt_budget(deadline=deadline):
+                report = candidate_receipt(
+                    api,
+                    head,
+                    implementation,
+                    default_branch,
+                    datetime.now(UTC),
+                    expected_base_sha=expected_base_sha,
+                    require_explicit_live_artifact=expected_binding is not None
+                    or observe is not None,
+                    expected_binding=expected_binding,
+                    allow_incomplete_pass_fallback=True,
+                    observe=observe,
+                    ordinary_context=ordinary_context,
+                )
         except EligibilityError:
             report = None
-        if report is not None:
+        if report is not None and time.monotonic() < deadline:
             return report
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {
-                "status": "waiting",
-                "candidate_sha": head,
-                "base_sha": expected_base_sha,
-                "retry_eligible": True,
-                "reason": (
-                    "Trusted exact-candidate eligibility receipt is not ready; "
-                    "service events and scheduled rechecks retry automatically"
-                ),
-            }
+            return receipt_timeout(head, expected_base_sha, expected_binding)
         time.sleep(min(10, remaining))
+
+
+def receipt_timeout(
+    head: str, expected_base_sha: str, expected_binding: dict[str, Any] | None
+) -> dict[str, Any]:
+    return {
+        "status": "waiting",
+        "candidate_sha": head,
+        "base_sha": expected_base_sha,
+        "retry_eligible": expected_binding is None,
+        **({"binding_capability": "fresh-pr-base-v1"} if expected_binding else {}),
+        "reason": (
+            "Fresh exact-candidate binding receipt is not ready; "
+            "source binding authorizes no automatic rerun"
+            if expected_binding is not None
+            else "Trusted exact-candidate eligibility receipt is not ready; "
+            "service events and scheduled rechecks retry automatically"
+        ),
+    }
 
 
 _SUMMARY_RESULT_LIMIT = 5
@@ -2530,7 +3531,12 @@ def _wait_summary(payload: dict[str, object]) -> str:
             lines.extend(
                 [
                     "No trusted exact-candidate receipt was returned before the wait timed out.",
-                    "Service events and scheduled rechecks retry automatically.",
+                    (
+                        "Completion callbacks and schedules can evaluate later; "
+                        "this source binding does not authorize an automatic rerun."
+                        if payload.get("binding_capability") == "fresh-pr-base-v1"
+                        else "Service events and scheduled rechecks retry automatically."
+                    ),
                 ]
             )
         elif "reason" in payload:
@@ -2641,6 +3647,33 @@ def summary(payload: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def hosted_ordinary_context(api: GitHub, head: str, base: str, implementation: str) -> str | None:
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if os.environ.get("GITHUB_EVENT_NAME") != "pull_request" or not event_path:
+        return None
+    if (
+        os.environ.get("GITHUB_REPOSITORY") != api.repository
+        or os.environ.get("GITHUB_SHA") != head
+    ):
+        raise EligibilityError("ordinary receipt reader does not match the hosted PR candidate")
+    with Path(event_path).open("rb") as event:
+        raw = event.read(MAX_JSON_BYTES + 1)
+    if len(raw) > MAX_JSON_BYTES:
+        raise EligibilityError("ordinary receipt PR event exceeds its byte bound")
+    payload = json.loads(raw)
+    pull = payload.get("pull_request") if isinstance(payload, dict) else None
+    number = pull.get("number") if isinstance(pull, dict) else None
+    base_ref = pull.get("base") if isinstance(pull, dict) else None
+    if (
+        type(number) is not int
+        or number < 1
+        or not isinstance(base_ref, dict)
+        or base_ref.get("sha") != base
+    ):
+        raise EligibilityError("ordinary receipt reader event has another PR or base")
+    return ordinary_receipt_context(api, base, implementation, number)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -2675,6 +3708,8 @@ def main(argv: list[str] | None = None) -> int:
         if not token:
             raise EligibilityError("GitHub token is required for authoritative metadata")
         api = GitHub(options.repository, token)
+        observed_receipts: list[VerifiedCandidateReceipt] = []
+        deadline = api.deadline
         if options.command == "service":
             if options.event_path.stat().st_size > MAX_JSON_BYTES:
                 raise EligibilityError("GitHub event payload exceeds its size budget")
@@ -2690,19 +3725,54 @@ def main(argv: list[str] | None = None) -> int:
             )
             code = 0  # A policy hold/failure must retain trusted state and its report.
         else:
-            payload = wait_for_candidate(
-                api,
-                options.candidate_sha,
-                options.implementation_revision,
-                options.timeout,
-                expected_base_sha=options.expected_base_sha,
-            )
+            if not 0 <= options.timeout <= 120:
+                raise EligibilityError("candidate status wait must be between zero and 120 seconds")
+            deadline = time.monotonic() + options.timeout
+            try:
+                with api.proof_window(deadline):
+                    receipt_context = hosted_ordinary_context(
+                        api,
+                        options.candidate_sha,
+                        options.expected_base_sha,
+                        options.implementation_revision,
+                    )
+                payload = wait_for_candidate(
+                    api,
+                    options.candidate_sha,
+                    options.implementation_revision,
+                    options.timeout,
+                    expected_base_sha=options.expected_base_sha,
+                    observe=observed_receipts.append
+                    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+                    and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+                    else None,
+                    ordinary_context=receipt_context,
+                    deadline=deadline,
+                )
+            except ProofDeadline:
+                payload = receipt_timeout(options.candidate_sha, options.expected_base_sha, None)
             code = 0 if payload.get("status") == "pass" else 1
         rendered = summary(payload)
+        if options.command == "wait" and time.monotonic() >= deadline:
+            payload = receipt_timeout(options.candidate_sha, options.expected_base_sha, None)
+            rendered = summary(payload)
+            code = 1
         print(rendered, end="")
         if options.summary:
             with options.summary.open("a", encoding="utf-8") as output:
                 output.write(rendered)
+        if observed_receipts and observed_receipts[0].report is payload:
+            from .retry_evidence import hosted_marker
+
+            marker = hosted_marker(
+                observed_receipts[0],
+                options.repository,
+                options.implementation_revision,
+                options.candidate_sha,
+                options.expected_base_sha,
+            )
+            if marker is not None and time.monotonic() < deadline:
+                print(marker)
         return code
     except (EligibilityError, OSError, json.JSONDecodeError) as error:
         print(f"Dependency eligibility infrastructure failure: {error}")

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import hashlib
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
@@ -92,6 +94,158 @@ def archive(payload: dict[str, Any], name: str = subject.HINT_FILE) -> bytes:
     return output.getvalue()
 
 
+def install_continuing_checkpoint(api: API) -> dict[str, Any]:
+    """Author a healthy predecessor without treating a new pin as clean history."""
+    predecessor = {
+        "id": 99,
+        "run_attempt": 1,
+        "created_at": "2026-11-04T10:00:00+00:00",
+        "event": "schedule",
+        "path": core.WORKFLOW_PATH,
+        "head_branch": "main",
+        "head_sha": B,
+        "status": "completed",
+        "conclusion": "success",
+        "repository": {"full_name": REPOSITORY},
+        "referenced_workflows": [{"path": f"{core.SHARED_WORKFLOW_PATH}@{C}", "sha": C}],
+    }
+    payload = {
+        "schema": 1,
+        "repository": REPOSITORY,
+        "workflow_path": core.WORKFLOW_PATH,
+        "implementation_revision": C,
+        "run_id": 99,
+        "run_attempt": 1,
+        "observed_at": predecessor["created_at"],
+        "dependency_state": {"schema_version": 1, "first_seen": {}},
+        "reports": {},
+        "reruns": {},
+        "recoveries": {},
+        "recovery_frontier": {
+            "protocol": 1,
+            "floor": "2026-11-03T12:00:00+00:00",
+            "service_created_at": predecessor["created_at"],
+            "authority": True,
+            "fence": None,
+            "pending": [],
+            "predecessor_run_id": None,
+        },
+    }
+    api.responses["actions/runs/99"] = predecessor
+    api.archives[99] = archive(payload, core.STATE_FILE)
+    api.responses["actions/runs/99/artifacts?per_page=100"] = {
+        "total_count": 1,
+        "artifacts": [
+            {
+                "id": 99,
+                "name": core.ARTIFACT_NAME,
+                "size_in_bytes": len(api.archives[99]),
+                "expired": False,
+                "digest": "sha256:" + hashlib.sha256(api.archives[99]).hexdigest(),
+            }
+        ],
+    }
+    return payload
+
+
+def admit_original_reader(api: API) -> str:
+    from boxferry_ci.retry_cutover import PATH
+
+    raw = json.dumps({"schema": 2, "repository": api.repository, "mode": "continuing"}).encode()
+    api.responses[f"contents/{PATH}?ref={P}"] = {
+        "type": "file",
+        "encoding": "base64",
+        "size": len(raw),
+        "content": base64.b64encode(raw).decode(),
+    }
+    api.responses[""] = {"default_branch": "main"}
+    return core.ordinary_status_name(C, 17)
+
+
+def original_waiter(api: API, *, expected: int = 0) -> str:
+    """The provider-routed attempt-two waiter, with only attempt-one plan data."""
+    with (
+        tempfile.TemporaryDirectory() as directory,
+        patch.object(core, "GitHub", return_value=api),
+        contextlib.redirect_stdout(io.StringIO()) as stdout,
+    ):
+        event = Path(directory) / "event.json"
+        event.write_text(json.dumps({"pull_request": {"number": 17, "base": {"sha": P}}}))
+        with patch.dict(
+            os.environ,
+            {
+                "GH_TOKEN": "fixture",
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_REPOSITORY": api.repository,
+                "GITHUB_SHA": OLD_MERGE,
+                "GITHUB_RUN_ATTEMPT": "2",
+            },
+        ):
+            actual = core.main(
+                [
+                    "wait",
+                    "--repository",
+                    api.repository,
+                    "--candidate-sha",
+                    OLD_MERGE,
+                    "--expected-base-sha",
+                    P,
+                    "--implementation-revision",
+                    C,
+                    "--timeout",
+                    "1",
+                ]
+            )
+        assert actual == expected, stdout.getvalue()
+        return stdout.getvalue()
+
+
+def complete_receipt(api: API, reports: dict[str, Any], run_id: int = 100) -> None:
+    api.responses[f"compare/{B}...main"] = {"status": "ahead"}
+    api.responses[f"actions/runs/{run_id}"] = {
+        "id": run_id,
+        "run_attempt": 1,
+        "created_at": NOW.isoformat(),
+        "event": "workflow_run",
+        "path": core.WORKFLOW_PATH,
+        "head_branch": "main",
+        "head_sha": B,
+        "status": "completed",
+        "conclusion": "success",
+        "repository": {"full_name": api.repository},
+        "referenced_workflows": [{"path": f"{core.SHARED_WORKFLOW_PATH}@{C}", "sha": C}],
+    }
+    raw = archive(
+        {
+            "schema": 1,
+            "repository": api.repository,
+            "workflow_path": core.WORKFLOW_PATH,
+            "implementation_revision": C,
+            "run_id": run_id,
+            "run_attempt": 1,
+            "observed_at": NOW.isoformat(),
+            "reports": deepcopy(reports),
+            "reruns": {},
+            "dependency_state": {"schema_version": 1, "first_seen": {}},
+        },
+        core.STATE_FILE,
+    )
+    api.archives[run_id] = raw
+    api.responses[f"actions/runs/{run_id}/artifacts?per_page=100"] = {
+        "total_count": 1,
+        "artifacts": [
+            {
+                "id": run_id,
+                "name": core.ARTIFACT_NAME,
+                "expired": False,
+                "size_in_bytes": len(raw),
+                "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+            }
+        ],
+    }
+
+
 class API(core.GitHub):
     def __init__(self) -> None:
         super().__init__(REPOSITORY, "test-token")
@@ -132,13 +286,20 @@ class API(core.GitHub):
         return deepcopy(value)
 
     def items(self, suffix: str) -> list[dict[str, Any]]:
-        value = self.responses.get(suffix)
+        default = [] if suffix.startswith("commits/") and "/statuses?" in suffix else None
+        value = self.responses.get(suffix, default)
         if not isinstance(value, list):
             raise core.MissingResource(suffix)
         return deepcopy(value)
 
     def artifact(self, artifact_id: int) -> bytes:
         return self.archives[artifact_id]
+
+    def step_log(self, job_id: int, step: int) -> bytes:
+        value = self.responses.get(f"actions/jobs/{job_id}/steps/{step}/logs")
+        if not isinstance(value, bytes):
+            raise core.MissingResource("fixture has no exact step log")
+        return value
 
     def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
         if method == "GET" and path == f"/repos/Strukturpiloten/boxferry/git/commits/{C}":
@@ -151,6 +312,11 @@ class API(core.GitHub):
 
     def post(self, suffix: str, data: dict[str, Any]) -> None:
         self.posts.append((suffix, data))
+        if suffix.startswith("statuses/"):
+            path = f"commits/{suffix.removeprefix('statuses/')}/statuses?per_page=100"
+            self.responses.setdefault(path, []).insert(
+                0, {**data, "creator": {"login": "github-actions[bot]"}}
+            )
         if self.fail_post and not suffix.startswith("statuses/"):
             raise core.EligibilityError("transport timeout after request acceptance")
 
@@ -346,6 +512,7 @@ class RecoveryTests(unittest.TestCase):
 
     def prepared(self) -> dict[str, Any]:
         self.recover()
+        complete_receipt(self.api, self.reports)
         return {"run_id": 100, "reports": deepcopy(self.reports)}
 
     def test_hint_is_bounded_and_run_attempt_scoped_without_claiming_actual_x(self) -> None:
@@ -497,7 +664,7 @@ class RecoveryTests(unittest.TestCase):
         self.api.responses[organization] = {"id": 17023551, "bypass_actors": []}
         self.api.responses[repository] = {"id": 26438263}
         with self.assertRaisesRegex(
-            subject.RecoveryRefused, "26438263 \(Repository Strukturpiloten/compose-lens\)"
+            subject.RecoveryRefused, r"26438263 \(Repository Strukturpiloten/compose-lens\)"
         ):
             self.recover()
         self.assertEqual((self.reservations, self.api.posts), ({}, []))
@@ -692,6 +859,86 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
         self.recover(previous)
         self.assertEqual(len(self.effects()), 1)
+
+    def test_adopted_historical_graph_is_readable_by_exact_attempt_two_waiter(self) -> None:
+        scope = admit_original_reader(self.api)
+        previous = self.prepared()
+        report = previous["reports"][OLD_MERGE]
+        self.assertEqual(report["ordinary_receipt_context"], scope)
+        self.assertEqual(report["evidence_kind"], subject.HISTORICAL_REPORT)
+        self.assertNotIn("protected_queue_required", report)
+        self.api.post(
+            f"statuses/{OLD_MERGE}",
+            {
+                "context": core.STATUS_CONTEXT,
+                "state": "failure",
+                "target_url": f"https://github.com/{REPOSITORY}/actions/runs/99",
+            },
+        )
+        self.assertIn("Dependency eligibility: pass", original_waiter(self.api))
+        self.assertEqual(self.effects(), [])
+        self.recover(previous)
+        self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+        self.assertIn("Dependency eligibility: pass", original_waiter(self.api))
+        self.assertNotIn("actions/runs/50/attempts/2", self.api.responses)
+
+    def test_historical_graph_requires_visible_exact_completed_receipt(self) -> None:
+        for fault in (
+            "wrong-context",
+            "newer-hold",
+            "wrong-source",
+            "wrong-kind",
+            "missing",
+            "unfinished",
+            "incomplete",
+        ):
+            with self.subTest(fault=fault):
+                self.setUp()
+                scope = admit_original_reader(self.api)
+                previous = self.prepared()
+                status_path = f"commits/{OLD_MERGE}/statuses?per_page=100"
+                listing = self.api.responses["actions/runs/100/artifacts?per_page=100"]
+                if fault == "wrong-context":
+                    self.api.responses[status_path][0]["context"] = core.STATUS_CONTEXT
+                elif fault == "newer-hold":
+                    complete_receipt(self.api, {}, 108)
+                    self.api.responses["actions/runs/108/artifacts?per_page=100"]["artifacts"][0][
+                        "expired"
+                    ] = True
+                    self.api.post(
+                        f"statuses/{OLD_MERGE}",
+                        {
+                            "context": scope,
+                            "state": "pending",
+                            "target_url": f"https://github.com/{REPOSITORY}/actions/runs/108",
+                        },
+                    )
+                elif fault in {"wrong-source", "wrong-kind"}:
+                    altered = deepcopy(previous["reports"])
+                    if fault == "wrong-source":
+                        altered[OLD_MERGE]["source_head_sha"] = "8" * 40
+                    else:
+                        altered[OLD_MERGE].pop("evidence_kind")
+                    complete_receipt(self.api, altered)
+                elif fault == "missing":
+                    del self.api.responses["actions/runs/100/artifacts?per_page=100"]
+                elif fault == "unfinished":
+                    self.api.responses["actions/runs/100"].update(
+                        status="in_progress", conclusion=None
+                    )
+                else:
+                    listing["total_count"] = 2
+                # The current report may get a new URL, but it has not completed yet.
+                complete_receipt(self.api, {}, 101)
+                self.api.responses["actions/runs/101"].update(status="in_progress", conclusion=None)
+                for _ in range(2):
+                    self.recover(previous)
+                    self.assertEqual(self.effects(), [])
+                    self.assertEqual(next(iter(self.reservations.values()))["phase"], "prepared")
+                if fault == "newer-hold":
+                    self.assertIn("wait timed out", original_waiter(self.api, expected=1))
+                    complete_receipt(self.api, self.reports, 101)
+                    self.assertIn("Dependency eligibility: pass", original_waiter(self.api))
 
     def test_current_base_churn_requires_a_new_completed_report_without_resetting_budget(
         self,
@@ -976,7 +1223,7 @@ class RecoveryTests(unittest.TestCase):
             bootstrap.extract_archive(archive_path, destination)
             self.assertEqual((destination / path).read_bytes(), source.read_bytes())
 
-    def test_real_service_persists_two_truthful_reports_before_its_one_recovery_effect(
+    def test_no_record_service_keeps_current_receipt_without_recovery_effect(
         self,
     ) -> None:
         self.api.responses[""] = {"default_branch": "main"}
@@ -992,7 +1239,7 @@ class RecoveryTests(unittest.TestCase):
             evaluated.append(candidate.head)
             return {**passing(candidate), "state": state}
 
-        previous = None
+        previous = install_continuing_checkpoint(self.api)
         with tempfile.TemporaryDirectory() as temporary:
             for identifier in (100, 101, 102):
                 self.api.responses[f"actions/runs/{identifier}"] = {
@@ -1011,8 +1258,8 @@ class RecoveryTests(unittest.TestCase):
                     ],
                 }
                 self.api.history = {
-                    "total_count": identifier - 99,
-                    "workflow_runs": [{"id": run} for run in range(100, identifier + 1)],
+                    "total_count": 2,
+                    "workflow_runs": [{"id": previous["run_id"]}, {"id": identifier}],
                 }
                 output = Path(temporary) / f"state-{identifier}.json"
                 with (
@@ -1032,25 +1279,16 @@ class RecoveryTests(unittest.TestCase):
                         now=NOW,
                     )
                 self.assertEqual(json.loads(output.read_text()), payload)
-                self.assertEqual(payload["infrastructure_errors"], [])
-                if identifier == 100:
-                    self.assertEqual(set(payload["reports"]), {N, OLD_MERGE})
-                    self.assertEqual(evaluated, [N, OLD_MERGE])
-                    self.assertEqual(self.effects(), [])
-                    self.api.archives[2] = archive(payload, core.STATE_FILE)
-                    self.api.responses["actions/runs/100/artifacts?per_page=100"] = {
-                        "artifacts": [
-                            {
-                                "id": 2,
-                                "name": core.ARTIFACT_NAME,
-                                "size_in_bytes": len(self.api.archives[2]),
-                                "expired": False,
-                            }
-                        ],
-                    }
-                    self.api.history = {"total_count": 1, "workflow_runs": [{"id": 100}]}
-                else:
-                    self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+                self.assertEqual(
+                    payload["infrastructure_errors"],
+                    ["Prior dependency observations remain incomplete within the history window"],
+                )
+                self.assertIn("observation_metadata_since", payload["recovery_frontier"])
+                self.assertEqual(set(payload["reports"]), {N})
+                self.assertEqual(evaluated, [N] * (identifier - 99))
+                self.assertTrue(payload["recovery_frontier"]["observation_only"])
+                self.assertEqual(payload["recoveries"], {})
+                self.assertEqual(self.effects(), [])
                 # The executing actor becomes a completed checkpoint only after return.
                 self.api.responses[f"actions/runs/{identifier}"].update(
                     status="completed", conclusion="success"
@@ -1058,17 +1296,20 @@ class RecoveryTests(unittest.TestCase):
                 artifact_id = identifier + 1000
                 self.api.archives[artifact_id] = archive(payload, core.STATE_FILE)
                 self.api.responses[f"actions/runs/{identifier}/artifacts?per_page=100"] = {
+                    "total_count": 1,
                     "artifacts": [
                         {
                             "id": artifact_id,
                             "name": core.ARTIFACT_NAME,
                             "size_in_bytes": len(self.api.archives[artifact_id]),
                             "expired": False,
+                            "digest": "sha256:"
+                            + hashlib.sha256(self.api.archives[artifact_id]).hexdigest(),
                         }
                     ],
                 }
                 previous = payload
-            self.assertEqual(next(iter(previous["recoveries"].values()))["phase"], "attempted")
+            self.assertEqual(previous["recoveries"], {})
         self.assertTrue(
             all(
                 path != f"statuses/{H}" and data.get("context") != "Required CI"
@@ -1210,7 +1451,7 @@ class CheckpointAPI(API):
             matching = sorted(matching, key=lambda run: run["id"] % 7)
             return {
                 "total_count": len(matching) + self.extra_total,
-                "workflow_runs": [{"id": run["id"]} for run in matching[:100]],
+                "workflow_runs": [dict(run) for run in matching[:100]],
             }
         return super().get(suffix)
 
@@ -1222,12 +1463,15 @@ class CheckpointAPI(API):
             artifact_id = identifier + 10000
             self.archives[artifact_id] = archive(state, core.STATE_FILE)
             self.responses[f"actions/runs/{identifier}/artifacts?per_page=100"] = {
+                "total_count": 1,
                 "artifacts": [
                     {
                         "id": artifact_id,
                         "name": core.ARTIFACT_NAME,
                         "size_in_bytes": len(self.archives[artifact_id]),
                         "expired": False,
+                        "digest": "sha256:"
+                        + hashlib.sha256(self.archives[artifact_id]).hexdigest(),
                     }
                 ],
             }
@@ -1306,6 +1550,7 @@ class ServiceCheckpointTests(unittest.TestCase):
             C,
             "main",
             self.now,
+            observe_without_record=False,
         )
 
     def persist(self, context: subject.ServiceContext) -> dict[str, Any]:
@@ -1339,16 +1584,39 @@ class ServiceCheckpointTests(unittest.TestCase):
         assert context.previous is not None
         self.assertEqual(context.previous["run_id"], 1800)
 
-    def test_clean_genesis_seeds_only_then_completed_checkpoint_may_authorize(self) -> None:
+    def test_missing_predecessor_cannot_seed_a_clean_budget(self) -> None:
         self.api.runs.pop(1800)
         first = self.context(genesis=True)
-        self.assertTrue(first.can_prepare)
+        self.assertFalse(first.can_prepare)
         self.assertFalse(first.can_effect)
-        self.assertIsNone(first.frontier["fence"])
+        self.assertIn("no authenticated continuing retry budget", first.frontier["fence"])
         seeded = self.persist(first)
         self.next_run()
         later = self.context(seeded)
-        self.assertTrue(later.can_effect)
+        self.assertFalse(later.can_effect)
+        self.assertEqual(first.frontier["fence"], later.frontier["fence"])
+
+    def test_pin_change_carries_old_spend_and_uncertainty_through_later_checkpoints(self) -> None:
+        old = self.service_run(1800, NOW - timedelta(hours=1), implementation=P)
+        self.api.add(old)
+        migrated = {
+            **self.previous,
+            "implementation_revision": P,
+            "observations_migrated": True,
+            "reruns": {N: 50},
+            "recovery_frontier": {"fence": "earlier source lost a terminal checkpoint"},
+        }
+        first = self.context(migrated)
+        self.assertFalse(first.can_prepare)
+        self.assertFalse(first.can_effect)
+        self.assertEqual(first.frontier["fence"], migrated["recovery_frontier"]["fence"])
+        seeded = self.persist(first)
+        self.next_run()
+        later = self.context(seeded)
+        self.assertFalse(later.can_effect)
+        self.assertEqual(later.frontier["fence"], first.frontier["fence"])
+        assert later.previous is not None
+        self.assertEqual(later.previous["reruns"], {N: 50})
 
     def test_both_creation_and_id_ordering_are_required_without_skipping_newer(self) -> None:
         for checkpoint_id, checkpoint_time in (
@@ -1663,15 +1931,20 @@ class ServiceCheckpointTests(unittest.TestCase):
         api.responses[f"actions/workflows/ci.yml/runs?head_sha={H}&per_page=20"] = {
             "workflow_runs": [original],
         }
-        api.responses["actions/runs/50/jobs?per_page=100"] = {
+        api.responses["actions/runs/50"] = original
+        api.responses["actions/runs/50/attempts/1/jobs?per_page=100"] = {
             "total_count": len(fixture.jobs),
             "jobs": fixture.jobs,
         }
+        from test_eligibility import install_ordinary_provider
+
+        original.update(workflow_id=34, check_suite_id=550)
+        install_ordinary_provider(api, original, CANDIDATE)
         for revision in ("main", N):
             api.files(revision, {".github/workflows/ci.yml": CALLER})
         ledger: dict[str, int] = {}
         api.fail_post = True
-        with patch.object(core, "still_current", return_value=True):
+        with patch.object(core, "pr_candidate", return_value=CANDIDATE):
             with self.assertRaises(ValueError):
                 core.rerun_ready(api, CANDIDATE, ledger, "main", implementation=C)
             self.assertEqual(ledger, {N: 50})
@@ -1801,13 +2074,13 @@ class RecordedSkippedServiceTests(unittest.TestCase):
             skipped_fixture("prior-attempt1-jobs")["jobs"][0]["runner_group_name"], None
         )
 
-    def test_recorded_guarded_skip_seeds_only_then_real_checkpoint_data_advances(self) -> None:
+    def test_recorded_guarded_skip_does_not_create_new_budget_authority(self) -> None:
         self.assertTrue(subject.skipped_service(self.api, self.api.prior, self.source, "main"))
         context = self.context()
-        self.assertTrue(context.can_prepare)
+        self.assertFalse(context.can_prepare)
         self.assertFalse(context.can_effect)
         self.assertIsNone(context.checkpoint_run)
-        self.assertIsNone(context.frontier["fence"])
+        self.assertIn("retry budget needs reconciliation", context.frontier["fence"])
         self.assertEqual(context.frontier["pending"], [])
         self.assertEqual(len(self.api.queries), 1)  # Real unordered history_runs collector.
         state = self.persist(context)
@@ -1820,10 +2093,10 @@ class RecordedSkippedServiceTests(unittest.TestCase):
         self.api.current = later
         self.api.add(later)
         advanced = self.context(state)
-        self.assertTrue(advanced.can_effect)
+        self.assertFalse(advanced.can_effect)
         assert advanced.previous is not None
         self.assertEqual(advanced.previous["reruns"], {"8" * 40: 50})
-        subject.require_effect(self.api, advanced, self.source, "main")
+        self.assertEqual(advanced.frontier["fence"], context.frontier["fence"])
         self.assertEqual(self.api.posts, [])
 
     def test_actual_nonmonotonic_placeholder_timestamps_are_not_dispatch_proof(self) -> None:

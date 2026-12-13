@@ -432,15 +432,19 @@ class CargoTools(unittest.TestCase):
                 PR_BASE_SHA="a" * 40,
                 QUEUE_BASE_SHA="b" * 40,
                 EVENT_NAME=event,
+                BINDING_MODE="event",
             )
             with self.subTest(event=event):
-                self.assertEqual(
-                    subprocess.run(
-                        ["bash", "-c", script], env=environment, capture_output=True
-                    ).returncode,
-                    0,
+                result = subprocess.run(
+                    ["bash", "-c", script], env=environment, capture_output=True
                 )
-                for field in ("CANDIDATE_SHA", "POLICY_SHA", "TEST_AUTOMATION_HEAD"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for field in (
+                    "CANDIDATE_SHA",
+                    "POLICY_SHA",
+                    "TEST_AUTOMATION_HEAD",
+                    "BINDING_MODE",
+                ):
                     result = subprocess.run(
                         ["bash", "-c", script],
                         env={**environment, field: "e" * 40},

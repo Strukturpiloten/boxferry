@@ -1630,6 +1630,7 @@ def qualify(
     mode: str,
     work: Path,
     expected_architecture: str | None = None,
+    binding_mode: str = "event",
 ) -> dict[str, object]:
     """Execute a fresh build and verifier; every error including cleanup blocks success."""
     if repository not in OWNERS:
@@ -1648,18 +1649,29 @@ def qualify(
         raise ValidationError("hosted tested candidate differs from the current workflow SHA")
     if expected_architecture is not None and expected_architecture != ARCHITECTURES[machine]:
         raise ValidationError("native host differs from the required architecture lane")
+    if binding_mode not in ("event", "fresh-pr-base-v1") or (
+        mode != "hosted" and binding_mode != "event"
+    ):
+        raise ValidationError("fresh qualification binding requires a supported hosted PR")
     if mode == "hosted":
         if os.environ.get("GITHUB_REPOSITORY") != f"Strukturpiloten/{repository}":
             raise ValidationError("hosted repository differs from the scoped candidate owner")
         event_path = Path(os.environ.get("GITHUB_EVENT_PATH", "/nonexistent"))
         if event_path.stat().st_size > 2 * 1024**2:
             raise ValidationError("hosted event evidence exceeds its byte bound")
-        validate_binding(
-            candidate,
-            policy_sha,
-            os.environ.get("GITHUB_EVENT_NAME", ""),
-            _json(event_path.read_bytes()),
-        )
+        event = _json(event_path.read_bytes())
+        if binding_mode == "fresh-pr-base-v1":
+            from .fresh_binding import bind_hosted_job
+
+            bind_hosted_job(
+                repository=f"Strukturpiloten/{repository}",
+                candidate=candidate,
+                policy=policy_sha,
+                implementation=automation_sha,
+                event=event,
+            )
+        else:
+            validate_binding(candidate, policy_sha, os.environ.get("GITHUB_EVENT_NAME", ""), event)
     private = Path(tempfile.mkdtemp(prefix="devcontainer-", dir=work))
     private.chmod(0o700)
     commands = Commands(private)
@@ -2189,6 +2201,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--automation", type=Path)
     parser.add_argument("--policy-sha")
     parser.add_argument("--automation-sha")
+    parser.add_argument("--binding-mode", choices=("event", "fresh-pr-base-v1"), default="event")
     parser.add_argument("--sources-json")
     parser.add_argument("--engine", choices=("podman", "docker"))
     parser.add_argument("--architecture", choices=("amd64", "arm64"))
@@ -2246,6 +2259,7 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.mode,
                 work=args.output.parent.resolve(),
                 expected_architecture=args.architecture,
+                binding_mode=args.binding_mode,
             )
     except (OSError, ValueError, RunCancelled, KeyboardInterrupt) as error:
         result = {

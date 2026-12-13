@@ -4,6 +4,10 @@ name: Shared Rust CI
 on:
   workflow_call:
     inputs:
+      binding_mode:
+        description: Explicit fresh-pr-base-v1 source proof, or legacy event binding.
+        default: event
+        type: string
       candidate_sha:
         description: Exact caller revision tested in this run.
         required: true
@@ -47,6 +51,25 @@ jobs:
       CARGO_TERM_COLOR: always
       RUSTDOCFLAGS: -D warnings
     steps:
+      - name: Validate the explicit source binding mode
+        shell: bash
+        env:
+          BINDING_MODE: ${{ inputs.binding_mode }}
+        run: |
+          set -euo pipefail
+          case "${BINDING_MODE}" in
+            event|fresh-pr-base-v1) ;;
+            *) echo 'Unsupported source binding mode.' >&2; exit 1 ;;
+          esac
+      - name: Check out the immutable fresh source action
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          ref: ${{ inputs.automation_sha }}
+          sparse-checkout: /.github/actions/shared-source/action.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Check out immutable shared automation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,12 +79,34 @@ jobs:
           persist-credentials: false
       - name: Bind caller candidate and trusted policy
         id: source
+        if: inputs.binding_mode == 'event'
         uses: ./_automation/.github/actions/shared-source
         with:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ inputs.automation_sha }}
           policy-sha: ${{ inputs.policy_sha }}
           config-path: ${{ inputs.config_path }}
+      - name: Verify the selected action supports fresh source binding
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        shell: bash
+        env:
+          AUTOMATION_SHA: ${{ inputs.automation_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C _automation rev-parse HEAD)" = "${AUTOMATION_SHA}"
+          test "$(git rev-parse HEAD)" = "${AUTOMATION_SHA}"
+          cmp .github/actions/shared-source/action.yml _automation/.github/actions/shared-source/action.yml
+          grep -Fxq '  binding-mode:' .github/actions/shared-source/action.yml
+      - name: Bind caller candidate and policy in fresh mode
+        id: fresh-source
+        if: inputs.binding_mode == 'fresh-pr-base-v1'
+        uses: ./.github/actions/shared-source
+        with:
+          candidate-sha: ${{ inputs.candidate_sha }}
+          automation-sha: ${{ inputs.automation_sha }}
+          policy-sha: ${{ inputs.policy_sha }}
+          config-path: ${{ inputs.config_path }}
+          binding-mode: fresh-pr-base-v1
       - name: Install the locked shared Python project
         uses: ./_automation/.github/actions/shared-python
       - name: Validate shared Rust task selector
@@ -79,7 +124,7 @@ jobs:
         shell: bash
         env:
           TASK: ${{ inputs.task }}
-          POLICY_CONFIG: ${{ steps.source.outputs.config }}
+          POLICY_CONFIG: ${{ steps.fresh-source.outputs.config || steps.source.outputs.config }}
           POLICY_SHA: ${{ inputs.policy_sha }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           AUTOMATION_SHA: ${{ inputs.automation_sha }}
@@ -134,7 +179,7 @@ jobs:
         shell: bash
         env:
           TASK: ${{ inputs.task }}
-          POLICY_CONFIG: ${{ steps.source.outputs.config }}
+          POLICY_CONFIG: ${{ steps.fresh-source.outputs.config || steps.source.outputs.config }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           AUTOMATION_SHA: ${{ inputs.automation_sha }}
           RUST_MSRV: ${{ steps.msrv.outputs.version }}

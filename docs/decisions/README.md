@@ -8,6 +8,9 @@ active table; superseded records are history and are read only when that history
 
 ## Proposed decisions
 
+[ADR 0104](0104-fresh-pr-tested-base-binding.md) adds explicit ordinary-PR source binding
+for stale event bases, with independent service graph evaluation and immutable-job SHA proof.
+
 [ADR 0102](0102-imageless-candidate-coverage-source.md) proposes the exact one-line
 coverage version file for image-less callers, preserving existing image and SemVer selection.
 

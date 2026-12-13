@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 WORKFLOW_PATH = ".github/workflows/dependency-eligibility.yml"
+MAX_OBSERVATION_GAPS = 100
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -32,6 +34,33 @@ def utc(value: object) -> datetime:
     if parsed.tzinfo is None:
         raise EligibilityError("persisted time has no timezone")
     return parsed.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class MetadataCoverage:
+    """The inclusive interval enumerated by an authenticated metadata read."""
+
+    since: datetime
+    through: datetime
+
+    def covers(self, since: datetime, through: datetime) -> bool:
+        return self.since <= since <= through <= self.through
+
+    @classmethod
+    def from_frontier(cls, frontier: dict[str, Any]) -> MetadataCoverage | None:
+        if "observation_metadata_coverage" not in frontier:
+            return None
+        value = frontier["observation_metadata_coverage"]
+        if not isinstance(value, dict) or set(value) != {"since", "through"}:
+            raise EligibilityError("trusted metadata coverage is malformed")
+        since, through = utc(value["since"]), utc(value["through"])
+        if not since <= through <= utc(frontier["service_created_at"]):
+            raise EligibilityError("trusted metadata coverage is outside its observation")
+        return cls(since, through)
+
+
+def ordinary_status_name(implementation: str, pull_request: int) -> str:
+    return f"Dependency eligibility / ordinary {revision(implementation)} PR {pull_request}"
 
 
 def validate_state(
@@ -76,6 +105,33 @@ def validate_state(
             raise EligibilityError("trusted first-seen time is later than its observation")
     if not isinstance(value.get("reports"), dict) or len(value["reports"]) > 100:
         raise EligibilityError("trusted candidate reports are malformed")
+    for head, report in value["reports"].items():
+        if isinstance(report, dict) and "ordinary_receipt_context" in report:
+            number = report.get("pull_request")
+            if (
+                type(number) is not int
+                or number < 1
+                or report.get("scope") != "pull_request"
+                or report.get("candidate_sha") != revision(head)
+                or report["ordinary_receipt_context"]
+                != ordinary_status_name(implementation, number)
+            ):
+                raise EligibilityError("ordinary receipt does not match its protected PR context")
+        if isinstance(report, dict) and "fresh_binding" in report:
+            from .fresh_binding import validate_descriptor
+
+            binding = validate_descriptor(report["fresh_binding"], now=observed)
+            if (
+                binding["candidate_sha"] != head
+                or binding["repository"] != repository
+                or binding["service_implementation_sha"] != implementation
+                or any(
+                    report.get(key) != binding[key]
+                    for key in ("candidate_sha", "base_sha", "source_head_sha", "pull_request")
+                )
+                or report.get("scope") != "pull_request"
+            ):
+                raise EligibilityError("fresh report and exact binding descriptor disagree")
     for metadata_key in ("deferred_candidates", "no_action_candidates"):
         items = value.get(metadata_key, [])
         if not isinstance(items, list) or len(items) > 1:
@@ -131,6 +187,18 @@ def validate_state(
         revision(key)
         if type(run) is not int or run < 1:
             raise EligibilityError("trusted rerun ledger has an invalid run identifier")
+    subjects = value.get("ordinary_subjects", {})
+    if not isinstance(subjects, dict) or len(subjects) > 4096:
+        raise EligibilityError("trusted ordinary retry subject ledger is malformed")
+    spent_runs = set(reruns.values())
+    if any(
+        not isinstance(key, str)
+        or re.fullmatch(r"[0-9a-f]{64}", key) is None
+        or type(run) is not int
+        or run not in spent_runs
+        for key, run in subjects.items()
+    ):
+        raise EligibilityError("ordinary retry subject does not bind a spent run")
     frontier = value.get("recovery_frontier")
     if frontier is not None:
         if (
@@ -145,6 +213,47 @@ def validate_state(
         ):
             raise EligibilityError("trusted recovery frontier is malformed")
         utc(frontier.get("service_created_at"))
+        for flag in ("cutover_refused", "cutover_terminal", "observation_only"):
+            if flag in frontier and type(frontier[flag]) is not bool:
+                raise EligibilityError("trusted recovery frontier has a malformed writer flag")
+        if "observation_gaps" in frontier:
+            gaps = frontier["observation_gaps"]
+            if (
+                not isinstance(gaps, list)
+                or len(gaps) > MAX_OBSERVATION_GAPS
+                or any(type(identifier) is not int or identifier < 1 for identifier in gaps)
+                or len(set(gaps)) != len(gaps)
+                or frontier.get("observation_only") is not True
+                or frontier["authority"] is not False
+            ):
+                raise EligibilityError("trusted prior observation gaps are malformed")
+        MetadataCoverage.from_frontier(frontier)
+        if "observation_metadata_since" in frontier:
+            if "observation_gaps" not in frontier or utc(
+                frontier["observation_metadata_since"]
+            ) > utc(frontier["service_created_at"]):
+                raise EligibilityError("trusted prior observation interval is malformed")
+        if "observation_metadata_through" in frontier and (
+            "observation_metadata_since" not in frontier
+            or not utc(frontier["service_created_at"])
+            < utc(frontier["observation_metadata_through"])
+            <= observed
+        ):
+            raise EligibilityError("trusted prior observation interval has an invalid end")
+        if "observation_gap_overflow" in frontier and (
+            frontier["observation_gap_overflow"] is not True or "observation_gaps" not in frontier
+        ):
+            raise EligibilityError("trusted prior observation overflow is malformed")
+        proof = frontier.get("cutover")
+        if proof is not None and (
+            not isinstance(proof, str) or re.fullmatch(r"[a-f0-9]{64}", proof) is None
+        ):
+            raise EligibilityError("trusted recovery frontier has a malformed cutover digest")
+        legacy_fence = frontier.get("legacy_fence")
+        if legacy_fence is not None and (
+            not isinstance(legacy_fence, str) or len(legacy_fence) > 2000
+        ):
+            raise EligibilityError("trusted recovery frontier has a malformed legacy fence")
         if frontier.get("floor") is not None:
             utc(frontier["floor"])
         elif frontier["authority"]:
@@ -166,9 +275,13 @@ def validate_state(
             not isinstance(key, str)
             or re.fullmatch(r"[0-9a-f]{64}", key) is None
             or not isinstance(entry, dict)
-            or entry.get("phase") not in {"prepared", "attempted", "uncertain", "suspended"}
+            or entry.get("phase") not in ("prepared", "attempted", "uncertain", "suspended")
             or entry.get("kind")
-            not in {"retained-graph", "handoff", "native-legacy-handoff", "retained-original"}
+            not in ("retained-graph", "handoff", "native-legacy-handoff", "retained-original")
+            or (
+                "pull_request" in entry
+                and (type(entry["pull_request"]) is not int or entry["pull_request"] < 1)
+            )
             or type(entry.get("original_run_id")) is not int
             or entry["original_run_id"] < 1
             or type(entry.get("original_attempt")) is not int

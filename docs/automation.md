@@ -9,10 +9,11 @@ Historical workflows retain the [original bootstrap evidence](decisions/0097-rea
 
 Immutable caller identities: `candidate_sha` is tested `github.sha`; `automation_sha` matches the reusable workflow's full BoxFerry SHA; `policy_sha` is the trusted PR/merge-queue base, or candidate for other events. Validate policy paths against the trusted checkout. The [admission reader](../.github/workflows/shared-dependency-wait.yml) reads the exact base manifest: for base A/candidate B, A checks the exact candidate, reporting implementation A; CI validates B. There is no candidate fallback. Ordinary changed dependencies retain the 72-hour hold and the complete first-party Lens exemption; push/manual/release validation adds no age hold. See [ADR 0093](decisions/0093-exact-candidate-cargo-tools.md) and [ADR 0095](decisions/0095-bounded-older-base-dependency-recovery.md).
 
-[Snapshot acquisition](../automation/src/boxferry_ci/dependency_snapshots.py) uses exact revisions, inert storage and a shared blob cache.
-At 300 files it compares verified Git trees within budget.
-Eligibility owns policy/state/effects and registry budgets. Recovery authenticates acquisition and transitive
-readers, including lazy dependency/Cargo-tool imports. Historical contracts remain unchanged.
+[Fresh PR binding](development/fresh-pr-binding.md) documents the proposed immutable
+bootstrap, stale-event selection, exact receipts, split proof and adoption limits.
+Current event bases retain ordinary admission and retry; ambiguous stale proof refuses.
+The [protected dependency retry cutover](development/dependency-retry-cutover.md) defines
+when a new listener can carry forward the finite allowances and resume ordinary effects.
 
 ## Validation and repository boundaries
 
@@ -53,11 +54,14 @@ Release evidence binds the exact candidate. Publication requires the caller’s 
 
 The shared workflow passes Cargo Deny `--config` before `check` and sets `manifest-path`. The required Box-only producer job tests a nested fixture with non-default policy and four audit categories; default policy rejects its synthetic license. Its guarded `dependency-action-fixture/` stays isolated from `_automation`. The [fixture README](../automation/tests/fixtures/cargo-deny-action/README.md) records controls, provenance and ownership. Hosted fixture success and complete gates precede admission; consumer adoption, native qualification, image and App evidence, and publication approval remain separate.
 
-The complete unittest entrypoint uses bounded descriptor capture, redacted/neutralized diagnostics and inert workflow-command fixtures. Test/reporting failures remain distinct. CI, local validation and inherited Release share one discovery. Clipping is reported; exceeded capture/result/report budgets or incomplete drainage fail validation.
+The shared unittest entrypoint bounds and redacts capture, neutralizes workflow commands,
+and distinguishes test/reporting failures. CI, local and Release share discovery;
+incomplete drainage or exceeded budgets fail validation.
 
 ## Eligibility resolution diagnostics
 
-Non-authorizing diagnostics report validated event/run/attempt/SHA, stage/guard, counts and bindings; unknowns are `null`. Raw API, error, environment, credential and URL values are excluded. At most four 4 KiB records preserve original failures; receipt, retry, merge and callback semantics remain unchanged.
+Diagnostics contain validated identities, stages and counts; unknowns are `null`.
+Four bounded records exclude raw API, environment and credential values and confer no authority.
 
 ## Read-only release inventory
 

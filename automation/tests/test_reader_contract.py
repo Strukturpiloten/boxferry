@@ -49,6 +49,12 @@ class ReaderContractTests(unittest.TestCase):
     def test_receipt_requires_exact_tested_base(self) -> None:
         api = Mock(spec=subject.GitHub)
         api.repository = "Strukturpiloten/boxferry"
+        api.get.return_value = {
+            "id": 10,
+            "repository": {"full_name": api.repository},
+            "status": "completed",
+            "conclusion": "success",
+        }
         api.items.return_value = [
             {
                 "context": subject.STATUS_CONTEXT,
@@ -58,7 +64,7 @@ class ReaderContractTests(unittest.TestCase):
             }
         ]
         report = {"status": "pass", "candidate_sha": HEAD, "base_sha": BASE}
-        payload = {"reports": {HEAD: report}}
+        payload = {"reports": {HEAD: report}, "observed_at": datetime.now(UTC).isoformat()}
         with (
             patch.object(subject, "trusted_run", return_value=True),
             patch.object(subject, "run_artifact", return_value={}),
@@ -313,7 +319,15 @@ class ReaderContractTests(unittest.TestCase):
                 },
                 f"compare/{BASE}...main": {"status": "ahead"},
                 "actions/runs/10/artifacts?per_page=100": {
-                    "artifacts": [{"id": 1, "name": subject.ARTIFACT_NAME, "size_in_bytes": 2048}],
+                    "total_count": 1,
+                    "artifacts": [
+                        {
+                            "id": 1,
+                            "name": subject.ARTIFACT_NAME,
+                            "size_in_bytes": 2048,
+                            "expired": False,
+                        }
+                    ],
                 },
             },
             "statuses": [
@@ -327,6 +341,10 @@ class ReaderContractTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            event_path = root / "pull-request.json"
+            event_path.write_text(
+                json.dumps({"pull_request": {"number": 17, "base": {"sha": BASE}}})
+            )
             fixture_path = root / "fixture.json"
             fixture_path.write_text(json.dumps(fixture))
             archive_path = root / "state.zip"
@@ -338,6 +356,8 @@ class ReaderContractTests(unittest.TestCase):
                 "fixture = json.loads(Path(os.environ['READER_FIXTURE']).read_text())\n"
                 "class API(core.GitHub):\n"
                 " def get(self, path):\n"
+                f"  if path == 'contents/.github/dependency-eligibility-cutover.json?ref={BASE}':\n"
+                "   raise core.MissingResource('fixture no activation record')\n"
                 "  return fixture['get'][path]\n"
                 " def items(self, path):\n"
                 f"  assert path == 'commits/{HEAD}/statuses?per_page=100'\n"
@@ -350,7 +370,11 @@ class ReaderContractTests(unittest.TestCase):
                 "core.GitHub = API\n"
             )
             environment = {
-                **os.environ,
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_EVENT_PATH": str(event_path),
+                "GITHUB_REPOSITORY": repository,
+                "GITHUB_SHA": HEAD,
+                "GITHUB_RUN_ATTEMPT": "1",
                 "GH_TOKEN": "test-token",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONPATH": os.pathsep.join((temporary, str(ROOT / "automation/src"))),
@@ -374,6 +398,28 @@ class ReaderContractTests(unittest.TestCase):
             )
             self.assertEqual(capability.returncode, 0, capability.stdout + capability.stderr)
             self.assertEqual(capability.stdout.strip(), "2")
+            command = [
+                sys.executable,
+                "-m",
+                "boxferry_ci.eligibility",
+                "wait",
+                "--repository",
+                repository,
+                "--implementation-revision",
+                AUTHORITY,
+                "--candidate-sha",
+                HEAD,
+                "--expected-base-sha",
+                BASE,
+                "--timeout",
+                "1",
+            ]
+
+            def read(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    command, env=env, capture_output=True, text=True, check=False, timeout=20
+                )
+
             for receipt_base, exit_code, status in ((BASE, 0, "pass"), ("d" * 40, 1, "waiting")):
                 payload = {
                     "schema": 1,
@@ -397,33 +443,27 @@ class ReaderContractTests(unittest.TestCase):
                 with zipfile.ZipFile(raw, "w") as archive:
                     archive.writestr(subject.STATE_FILE, json.dumps(payload))
                 archive_path.write_bytes(raw.getvalue())
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "boxferry_ci.eligibility",
-                        "wait",
-                        "--repository",
-                        repository,
-                        "--implementation-revision",
-                        AUTHORITY,
-                        "--candidate-sha",
-                        HEAD,
-                        "--expected-base-sha",
-                        BASE,
-                        "--timeout",
-                        "0",
-                    ],
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=20,
-                )
+                result = read(environment)
                 with self.subTest(receipt_base=receipt_base):
                     self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
                     self.assertIn(status, result.stdout)
                     self.assertNotIn("Traceback", result.stderr)
+
+            for conflicting in (
+                {"GITHUB_SHA": "d" * 40},
+                {"GITHUB_REPOSITORY": "Strukturpiloten/compose-lens"},
+            ):
+                with self.subTest(conflicting=conflicting):
+                    result = read(environment | conflicting)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("does not match the hosted PR candidate", result.stdout)
+
+            event_path.write_text(
+                json.dumps({"pull_request": {"number": 17, "base": {"sha": "d" * 40}}})
+            )
+            result = read(environment)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("event has another PR or base", result.stdout)
 
     def test_leftover_artifact_from_earlier_service_attempt_is_not_a_current_receipt(self) -> None:
         api = Mock(spec=subject.GitHub)

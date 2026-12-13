@@ -50,6 +50,31 @@ and the service still checks that the candidate is current before retrying. Base
 reset consumed or uncertain budgets. Timeout, cancellation, failed or missing history, changed
 attempts and incomplete artifacts keep their existing fences. No ambiguous POST is repeated.
 
+Ordinary current PR readiness also survives intervening successful scans that omit that PR.
+After fresh full-graph evaluation passes, the service may resolve the exact candidate's existing
+status through the authenticated completed-run receipt validator before replacing its URL.
+The report must match candidate, base, source head, PR, scope and implementation; the unique
+artifact must be explicitly live in a complete bounded listing. The status then serves that
+completed run before the bounded retry. Both receipt routes verify the original immutable
+reader, actual event and tested commit, GitHub Actions Required CI check, and current effective
+ALLGREEN queue rules. The same-run request carries no bypass proof. Historical and label operations
+still require explicit bypass evidence. Receipt discovery supplies readiness only and preserves
+current observations when evidence is unavailable. Queue and historical receipts keep their own
+candidate bindings.
+The ordinary effect reads the first attempt's jobs and then rechecks the exact run before the
+request. It treats an original run already spent by either path as consumed, even when the live
+merge SHA changes or GitHub still reports attempt 1 after an ambiguous response.
+A pass status pointing to an authenticated service that has yet to complete successfully can
+leave an earlier completed receipt discoverable. A pending or failed policy status still blocks
+reuse. The earlier receipt must pass the same exact candidate checks before serving a retry.
+
+A first adoption requires the [protected retry-budget cutover](../development/dependency-retry-cutover.md).
+Subsequent healthy pins can continue an authenticated, contiguous writer history under the same
+protected record. Known spent and uncertain entries carry across pins. A missing predecessor,
+incompatible rollback or unresolved writer history keeps the affected operations fenced.
+Candidate evaluation and whole-run receipt validation continue while retries and rebase handoffs
+are fenced.
+
 Original green permits only normal admission into the protected ALLGREEN queue with build
 and merge limits one. A real fresh combined candidate must independently pass its complete
 reviewed gate and current candidate/base age/integrity checks. Historical reports cannot
