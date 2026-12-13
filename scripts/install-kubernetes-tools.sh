@@ -15,9 +15,9 @@ readonly kind_amd64_release="v0.33.0" kind_amd64_checksum="aee6151561422756b764a
 # renovate: datasource=github-release-attachments depName=kubernetes-sigs/kind depType=kind-linux-arm64
 readonly kind_arm64_release="v0.33.0" kind_arm64_checksum="20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2"
 # renovate: datasource=github-releases depName=kubernetes/kubernetes
-readonly kubectl_version="1.37.2"
+readonly kubectl_version="1.37.4"
 # renovate: datasource=github-releases depName=helm/helm
-readonly helm_version="4.3.2"
+readonly helm_version="4.3.3"
 # renovate: datasource=github-releases depName=kubernetes-sigs/kustomize
 readonly kustomize_version="5.8.3"
 
@@ -35,16 +35,16 @@ case "$(uname -m)" in
     readonly architecture="amd64"
     readonly kind_release="${kind_amd64_release}"
     readonly kind_checksum="${kind_amd64_checksum}"
-    readonly kubectl_checksum="c04487523e7aa7d1493f7808174c899db93d7a9cf57531420cd76b9bd415f8f4"
-    readonly helm_checksum="d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983"
+    readonly kubectl_checksum="dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8"
+    readonly helm_checksum="6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656"
     readonly kustomize_checksum="cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61"
     ;;
   aarch64 | arm64)
     readonly architecture="arm64"
     readonly kind_release="${kind_arm64_release}"
     readonly kind_checksum="${kind_arm64_checksum}"
-    readonly kubectl_checksum="fcc16f63186659d9722014b7e02d5fdd2d4e669cb8c0ab66365d7d3b8ba03509"
-    readonly helm_checksum="df31cb61680ef728f82c770e5280dd565617bee6b039d37e85c677288be4bbb0"
+    readonly kubectl_checksum="266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871"
+    readonly helm_checksum="4df87b2eb63600185b960efb3eb16524e4cc50a0165555943639fae4ca462637"
     readonly kustomize_checksum="9867b76482cfc6d25b546abc1d2b5a32bd137505aba640649b4b378f64f6d68f"
     ;;
   *)
