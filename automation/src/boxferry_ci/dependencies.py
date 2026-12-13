@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from .git_source import CHECKSUMS, INVENTORY, inventory, match_checksums, source_record
+from .private_api_delta import LOCK_PATCH_PATH, lock_delta
 
 SCHEMA_VERSION = 1
 HOLD = timedelta(hours=72)
@@ -271,6 +272,12 @@ def _packages(root: Path) -> set[Package]:
         Package("cargo-tool", name, version, CRATES_SOURCE, ())
         for name, version in declarations(root).items()
     )
+    comparator_patch = root / LOCK_PATCH_PATH
+    if comparator_patch.exists() or comparator_patch.is_symlink():
+        result.update(
+            Package("private-api-tool", name, version, CRATES_SOURCE, (checksum,))
+            for (name, version), checksum in lock_delta(_read(comparator_patch)).items()
+        )
     source_path = root / INVENTORY
     if source_path.exists() or source_path.is_symlink():
         _document, sources = inventory(_read(source_path))
@@ -438,11 +445,12 @@ def _metadata(
         # before the existing trusted first-seen ledger can observe the identity.
         digest = match_checksums(source, fetch(CHECKSUMS))
         return CHECKSUMS, [], (digest,)
-    if package.ecosystem not in {"cargo", "cargo-tool", "npm", "python"}:
+    cargo = {"cargo", "cargo-tool", "private-api-tool"}
+    if package.ecosystem not in cargo | {"npm", "python"}:
         raise DependencyError("unsupported dependency metadata provider")
     name = urllib.parse.quote(package.name, safe="")
     version = urllib.parse.quote(package.version, safe="")
-    if package.ecosystem in {"cargo", "cargo-tool"}:
+    if package.ecosystem in cargo:
         url = f"https://crates.io/api/v1/crates/{name}/{version}"
     elif package.ecosystem == "npm":
         url = f"https://registry.npmjs.org/{name}/{version}"
@@ -454,17 +462,19 @@ def _metadata(
     data = json.loads(raw)
     times: list[Any]
     integrity = package.integrity
-    if package.ecosystem in {"cargo", "cargo-tool"}:
+    if package.ecosystem in cargo:
         record = data["version"]
         if record.get("crate") != package.name or record.get("num") != package.version:
             raise DependencyError("Cargo metadata identity mismatch")
         digest = _sha256(record.get("checksum"))
-        if package.ecosystem == "cargo" and digest != package.integrity[0]:
+        if package.integrity and digest != package.integrity[0]:
             raise DependencyError("Cargo checksum differs from authoritative version metadata")
         integrity = (digest,)
         times = [record.get("created_at")]
-        if package.ecosystem == "cargo-tool" and times[0] is None:
+        if package.ecosystem in {"cargo-tool", "private-api-tool"} and times[0] is None:
             raise DependencyError("standalone Cargo tool requires canonical publication timestamp")
+        if package.ecosystem == "private-api-tool" and record.get("yanked") is not False:
+            raise DependencyError("changed private API tool dependency is yanked or unverifiable")
     elif package.ecosystem == "npm":
         if data.get("name") != package.name or data.get("version") != package.version:
             raise DependencyError("npm metadata identity mismatch")
@@ -551,8 +561,8 @@ def _first_party_scope(
     after: set[Package],
     context: DependencyContext | None,
 ) -> tuple[bool, str]:
-    if {p for p in before if p.ecosystem == "cargo-tool"} != {
-        p for p in after if p.ecosystem == "cargo-tool"
+    if {p for p in before if p.ecosystem in {"cargo-tool", "private-api-tool"}} != {
+        p for p in after if p.ecosystem in {"cargo-tool", "private-api-tool"}
     }:
         return False, "standalone Cargo tool changes retain their own third-party age hold"
     if {p for p in before if p.ecosystem == "git-source"} != {
@@ -731,6 +741,8 @@ def check_dependencies(
             "retry_eligible": False,
             "age_evidence": None,
         }
+        if package.ecosystem == "private-api-tool":
+            result["source"] = package.source
         try:
             url, timestamps, integrity = _metadata(package, bounded, instant)
             result["metadata_url"] = url

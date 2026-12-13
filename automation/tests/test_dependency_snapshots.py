@@ -13,7 +13,7 @@ from typing import Any
 from unittest.mock import patch
 
 from boxferry_ci import dependency_snapshots as subject
-from boxferry_ci import eligibility
+from boxferry_ci import eligibility, private_api_delta
 from boxferry_ci.operational import OperationalError, SnapshotCache
 
 BASE, TESTED = "a" * 40, "b" * 40
@@ -453,6 +453,7 @@ class DependencySnapshots(unittest.TestCase):
                 "typing",
                 "git_source",
                 "operational",
+                "private_api_delta",
             },
         )
         self.assertEqual(
@@ -463,6 +464,20 @@ class DependencySnapshots(unittest.TestCase):
                 for alias in node.names
             },
             {"hashlib", "re"},
+        )
+        contract = ast.parse(Path(private_api_delta.__file__).read_text())
+        self.assertEqual(
+            {node.module for node in ast.walk(contract) if isinstance(node, ast.ImportFrom)},
+            {"__future__", "contracts"},
+        )
+        self.assertEqual(
+            {
+                alias.name
+                for node in ast.walk(contract)
+                if isinstance(node, ast.Import)
+                for alias in node.names
+            },
+            {"hashlib", "re", "tomllib"},
         )
 
 

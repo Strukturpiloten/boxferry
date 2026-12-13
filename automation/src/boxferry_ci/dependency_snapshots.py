@@ -24,6 +24,7 @@ from .operational import (
     inventory_blobs,
     snapshot_paths,
 )
+from .private_api_delta import LOCK_PATCH_PATH, PRODUCER_REPOSITORY
 
 ReadJSON = Callable[[str], dict[str, Any]]
 ReadRegularFile = Callable[[str, str], bytes | None]
@@ -255,11 +256,20 @@ def materialize(
     extra = (
         (INVENTORY, PODMAN_NATIVE_PINS) if repository == PODMAN_LENS_REPOSITORY else (INVENTORY,)
     )
+    if repository == PRODUCER_REPOSITORY:
+        extra += (LOCK_PATCH_PATH,)
     blobs = inventory_blobs(read_json(f"git/trees/{head}?recursive=1"), extra_paths=extra)
     operational.update(snapshot_paths(list(blobs)))
     operational.update(path for path in extra if path in blobs)
     pending: dict[str, bytes] = {}
     total = 0
+    if (
+        repository == PRODUCER_REPOSITORY
+        and LOCK_PATCH_PATH in validated
+        and LOCK_PATCH_PATH not in blobs
+        and read_regular_file(LOCK_PATCH_PATH, head) is not None
+    ):
+        raise AcquisitionError("private tool lock patch read contradicts its absence from the tree")
     selected = {_path(path) for path in lock_paths} | manifests | {"Cargo.toml"} | operational
     for path in sorted(selected):
         sha = blobs.get(path)
@@ -302,8 +312,26 @@ def materialize(
     return Materialization(tuple(pending), total)
 
 
-def validate_pair(base: Path, tested: Path, paths: Sequence[str]) -> None:
+def validate_pair(
+    base: Path,
+    tested: Path,
+    paths: Sequence[str],
+    *,
+    repository: str | None = None,
+) -> None:
     """Distinguish historical absence from a removed/contradictory current input."""
     before, after = (base / INVENTORY).is_file(), (tested / INVENTORY).is_file()
     if (before and not after) or (INVENTORY in paths and not before and not after):
         raise AcquisitionError("canonical tool inventory is missing from the tested snapshot")
+    if repository == PRODUCER_REPOSITORY:
+        snapshots = [root / LOCK_PATCH_PATH for root in (base, tested)]
+        if LOCK_PATCH_PATH in paths and not any(path.is_file() for path in snapshots):
+            raise AcquisitionError(
+                "changed private tool lock patch is absent from both exact trees"
+            )
+        if LOCK_PATCH_PATH not in paths:
+            before, after = (path.read_bytes() if path.is_file() else None for path in snapshots)
+            if before != after:
+                raise AcquisitionError(
+                    "private tool lock patch difference is missing from inventory"
+                )

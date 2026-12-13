@@ -53,6 +53,7 @@ from .eligibility_state import (
     utc,
     validate_state,
 )
+from .private_api_delta import LOCK_PATCH_PATH, PRODUCER_REPOSITORY
 
 if TYPE_CHECKING:
     from .fresh_binding import Binding
@@ -1799,6 +1800,10 @@ def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
         raise EligibilityError("candidate metadata file content is malformed") from error
     if len(data) != value.get("size"):
         raise EligibilityError("candidate metadata file size does not match its content")
+    if api.repository == PRODUCER_REPOSITORY and path == LOCK_PATCH_PATH:
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False)
+        if value.get("sha") != blob.hexdigest():
+            raise EligibilityError("private tool lock patch response disagrees with its blob bytes")
     return data
 
 
@@ -1868,7 +1873,7 @@ def evaluate(
         try:
             snapshot(api, candidate.base, base, paths, cache)
             snapshot(api, candidate.head, head, paths, cache)
-            validate_pair(base, head, paths)
+            validate_pair(base, head, paths, repository=api.repository)
         except (AcquisitionError, OperationalError) as error:
             raise EligibilityError(str(error)) from error
         result = check_dependencies(
