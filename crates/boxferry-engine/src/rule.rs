@@ -897,8 +897,8 @@ mod tests {
             assert_eq!(rule.id().definition(), rule);
             assert!(codes.insert(rule.code()), "duplicate code {}", rule.code());
             assert!(names.insert(rule.name()), "duplicate name {}", rule.name());
-            assert!(!rule.description().is_empty());
-            assert!(!rule.help().is_empty());
+            assert_ne!(rule.description(), "");
+            assert_ne!(rule.help(), "");
             assert_ne!(
                 rule.owner(),
                 "BoxFerry engine",

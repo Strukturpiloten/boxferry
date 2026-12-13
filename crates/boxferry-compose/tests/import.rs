@@ -87,7 +87,7 @@ fn keeps_compose_runtime_fields_on_the_service_without_inventing_a_group_runtime
     assert!(result.diagnostics().is_empty(), "{:#?}", result.diagnostics());
     let application = result.application().ok_or("application")?;
     let service = application.services().first().ok_or("service")?.value();
-    assert!(application.service_groups().is_empty());
+    assert_eq!(application.service_groups(), []);
     assert_eq!(service.host_mappings().len(), 1);
     assert_eq!(service.ports().len(), 1);
     assert_eq!(service.networks().len(), 1);
@@ -380,15 +380,13 @@ fn imports_the_core_fixture_without_loss_and_excludes_inactive_profiles() -> Res
     assert_eq!(web.mounts()[3].value().selinux_relabel(), Some(SelinuxRelabel::Private));
     assert_eq!(web.networks()[0].value().aliases(), ["web.local"]);
     assert_eq!(
-        web.image()
-            .map(|image| {
-                image
-                    .origins()
-                    .iter()
-                    .map(|origin| origin.source_id().as_str())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+        web.image().map_or_default(|image| {
+            image
+                .origins()
+                .iter()
+                .map(|origin| origin.source_id().as_str())
+                .collect::<Vec<_>>()
+        }),
         ["compose.yaml", "compose.override.yaml"]
     );
     Ok(())
@@ -761,7 +759,7 @@ fn imports_dns_collections_with_order_empty_state_and_special_outcomes() -> Resu
             .collect::<Vec<_>>(),
         ["ndots:5", "none", "none"]
     );
-    assert!(!service.dns_options_origins().is_empty());
+    assert_ne!(service.dns_options_origins(), []);
     assert!(
         result
             .outcomes()
@@ -1091,7 +1089,10 @@ fn protects_interpolated_label_values_and_rejects_ambiguous_sensitive_compact_en
         .iter()
         .find(|service| service.value().name().as_str() == "worker")
         .ok_or("worker service expected")?;
-    assert!(worker.value().labels().is_empty());
+    assert!(
+        worker.value().labels().is_empty(),
+        "ambiguous sensitive labels must be omitted"
+    );
     assert!(result.outcomes().iter().any(|outcome| {
         outcome.subject() == "services.worker.labels[0]" && outcome.kind() == ConversionKind::Unsupported
     }));
@@ -1443,16 +1444,13 @@ fn imports_execution_identity_context_with_order_and_provenance() -> Result<(), 
         Some(&true)
     );
     assert_eq!(
-        service
-            .working_directory()
-            .map(|value| {
-                value
-                    .origins()
-                    .iter()
-                    .map(|origin| origin.source_id().as_str())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+        service.working_directory().map_or_default(|value| {
+            value
+                .origins()
+                .iter()
+                .map(|origin| origin.source_id().as_str())
+                .collect::<Vec<_>>()
+        }),
         ["compose.yaml", "compose.override.yaml"]
     );
     assert_eq!(service.supplementary_groups()[0].origins().len(), 1);
@@ -1596,7 +1594,7 @@ fn imports_all_typed_security_options_in_order_with_provenance_and_redaction() -
     assert!(matches!(options[9].value(), SecurityOption::Unmask(value) if value.expose() == "/proc/acpi"));
     assert!(matches!(options[10].value(), SecurityOption::Mask(value) if value.expose() == "/proc/acpi:/proc/kcore"));
     assert!(options.iter().all(|option| !option.origins().is_empty()));
-    assert!(!service.security_options_origins().is_empty());
+    assert_ne!(service.security_options_origins(), []);
     assert!(!format!("{service:?}").contains("/run/credentials/seccomp.json"));
     assert!(
         result
@@ -2054,9 +2052,9 @@ fn rejects_obsolete_external_name_mapping_without_preserving_its_runtime_name() 
     assert!(modern.runtime_name().is_none());
 
     assert_eq!(application.volumes().len(), 1);
-    assert!(application.networks().is_empty());
-    assert!(application.configs().is_empty());
-    assert!(application.secrets().is_empty());
+    assert_eq!(application.networks(), []);
+    assert_eq!(application.configs(), []);
+    assert_eq!(application.secrets(), []);
     for subject in [
         "volumes.deprecated",
         "networks.deprecated",
@@ -2473,16 +2471,13 @@ fn assert_core_healthcheck(service: &Service) -> Result<(), Box<dyn Error>> {
     ));
     assert_eq!(healthcheck.interval().map(|value| value.value().as_str()), Some("45s"));
     assert_eq!(
-        healthcheck
-            .interval()
-            .map(|value| {
-                value
-                    .origins()
-                    .iter()
-                    .map(|origin| origin.source_id().as_str())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+        healthcheck.interval().map_or_default(|value| {
+            value
+                .origins()
+                .iter()
+                .map(|origin| origin.source_id().as_str())
+                .collect::<Vec<_>>()
+        }),
         ["compose.yaml", "compose.override.yaml"]
     );
     assert_eq!(healthcheck.timeout().map(|value| value.value().as_str()), Some("5s"));
@@ -2498,14 +2493,12 @@ fn assert_core_runtime_name(service: &Service) {
     let runtime_name = service.runtime_name();
     assert_eq!(runtime_name.map(|name| name.value().expose()), Some("ferry-web"));
     assert_eq!(
-        runtime_name
-            .map(|name| {
-                name.origins()
-                    .iter()
-                    .map(|origin| origin.source_id().as_str())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+        runtime_name.map_or_default(|name| {
+            name.origins()
+                .iter()
+                .map(|origin| origin.source_id().as_str())
+                .collect::<Vec<_>>()
+        }),
         ["compose.yaml", "compose.override.yaml"]
     );
 }
@@ -2518,16 +2511,13 @@ fn assert_core_restart_policy(service: &Service) {
         }) if maximum_retries.get() == 3
     ));
     assert_eq!(
-        service
-            .restart_policy()
-            .map(|restart| {
-                restart
-                    .origins()
-                    .iter()
-                    .map(|origin| origin.source_id().as_str())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+        service.restart_policy().map_or_default(|restart| {
+            restart
+                .origins()
+                .iter()
+                .map(|origin| origin.source_id().as_str())
+                .collect::<Vec<_>>()
+        }),
         ["compose.yaml", "compose.override.yaml"]
     );
 }

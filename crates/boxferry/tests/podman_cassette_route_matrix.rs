@@ -197,7 +197,10 @@ fn opted_in_support_bundle_contains_only_redacted_podman_snapshots() -> Result<(
         .into());
     }
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
-    assert!(result.stderr.is_empty());
+    assert!(
+        result.stderr.is_empty(),
+        "redacted support bundle output must leave stderr empty"
+    );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_podman_diagnostic_context(&report)?;
     assert!(report["redaction"]["count"].as_u64().is_some_and(|count| count > 0));
@@ -292,7 +295,10 @@ fn blocked_exact_validation_still_writes_the_opted_in_support_bundle() -> Result
     }
 
     assert_eq!(result.status.code(), Some(2));
-    assert!(result.stderr.is_empty());
+    assert!(
+        result.stderr.is_empty(),
+        "blocked support bundle output must leave stderr empty"
+    );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_podman_diagnostic_context(&report)?;
     assert_eq!(report["status"], "blocked");
@@ -852,7 +858,10 @@ fn assert_failed_without_output(
     native_code: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     assert!(!result.status.success());
-    assert!(result.stderr.is_empty());
+    assert!(
+        result.stderr.is_empty(),
+        "failed Podman conversion must leave stderr empty"
+    );
     assert!(!directory.exists(), "blocked conversion wrote output");
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_podman_diagnostic_context(&report)?;
@@ -1062,7 +1071,7 @@ fn assert_report(bytes: &[u8], output: &str, directory: &Path) -> Result<(), Box
     let artifacts = report["output_artifacts"]
         .as_array()
         .ok_or("report output_artifacts missing")?;
-    assert!(!artifacts.is_empty());
+    assert_ne!(artifacts.as_slice(), &[] as &[serde_json::Value]);
     assert!(directory.is_dir());
     Ok(())
 }
@@ -1121,9 +1130,9 @@ fn assert_podman_output(directory: &Path) -> Result<(), Box<dyn Error>> {
     let external = deployment["external_preconditions"]
         .as_array()
         .ok_or("Podman external_preconditions missing")?;
-    assert!(!external.is_empty());
+    assert_ne!(external.as_slice(), &[] as &[serde_json::Value]);
     let operations = deployment["operations"].as_array().ok_or("Podman operations missing")?;
-    assert!(!operations.is_empty());
+    assert_ne!(operations.as_slice(), &[] as &[serde_json::Value]);
     for operation in operations {
         assert_eq!(operation["cli"]["program"], "podman");
         assert_eq!(operation["libpod"]["method"], "POST");

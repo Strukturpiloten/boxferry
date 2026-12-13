@@ -148,7 +148,10 @@ fn explicit_observed_network_names_take_precedence_once() -> TestResult {
                     .filter(|outcome| outcome.subject() == "networks.edge")
                     .collect();
                 match ownership {
-                    ResourceOwnership::Application => assert!(lifecycle.is_empty()),
+                    ResourceOwnership::Application => assert!(
+                        lifecycle.is_empty(),
+                        "application-owned networks must have no lifecycle outcome"
+                    ),
                     ResourceOwnership::External => {
                         assert_eq!(lifecycle.len(), 1);
                         assert_eq!(lifecycle[0].kind(), ConversionKind::Exact);

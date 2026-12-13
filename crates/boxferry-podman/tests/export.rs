@@ -1044,8 +1044,7 @@ fn volume_mapping_application_with_ownership(
         .collect::<Vec<_>>();
     let worker_mounts = volumes
         .first()
-        .map(|(logical, _)| vec![(*logical, "/worker/data", false)])
-        .unwrap_or_default();
+        .map_or_default(|(logical, _)| vec![(*logical, "/worker/data", false)]);
     volume_application_with_mounts(values, &web_mounts, &worker_mounts)
 }
 

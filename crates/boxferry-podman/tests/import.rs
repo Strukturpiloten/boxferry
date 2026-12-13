@@ -416,8 +416,8 @@ fn configured_local_image_reference_is_retained_without_inventing_build_or_runti
     )?;
     let result = PodmanImporter::new()?.import(&source);
     let application = result.application().ok_or("legacy application")?;
-    assert!(application.retained_native_evidence().is_empty());
-    assert!(application.image_builds().is_empty());
+    assert_eq!(application.retained_native_evidence(), []);
+    assert_eq!(application.image_builds(), []);
     let service = application.services().first().ok_or("legacy service")?.value();
     assert_eq!(
         service.image().map(|image| image.value().as_str()),
@@ -446,7 +446,7 @@ fn typed_creation_evidence_corroborates_image_and_bind_relabel_without_retaining
 
     let result = PodmanImporter::new()?.import(&source);
     let application = result.application().ok_or("application")?;
-    assert!(application.image_builds().is_empty());
+    assert_eq!(application.image_builds(), []);
     let service = application.services().first().ok_or("service")?.value();
     assert_eq!(
         service.image().map(|image| image.value().as_str()),
@@ -722,7 +722,7 @@ fn malformed_optional_creation_evidence_on_a_selected_infra_container_is_non_inv
     let source = legacy_source_with_options(modern_responses(inspect)?, &request, AcquisitionOptions::redacted())?;
     let result = PodmanImporter::new()?.import(&source);
     let application = result.application().ok_or("infra application remains usable")?;
-    assert!(application.services().is_empty());
+    assert_eq!(application.services(), []);
     assert!(
         result
             .diagnostics()
@@ -770,7 +770,7 @@ fn local_id_creation_hint_is_actionable_but_does_not_invent_image_build() -> Res
     let source = legacy_source_with_options(modern_responses(inspect)?, &request, AcquisitionOptions::redacted())?;
     let result = PodmanImporter::new()?.import(&source);
     let application = result.application().ok_or("application")?;
-    assert!(application.image_builds().is_empty());
+    assert_eq!(application.image_builds(), []);
     assert!(result.diagnostics().iter().any(|diagnostic| {
         diagnostic.code().as_str() == "BFP0002"
             && diagnostic.fields().iter().any(|field| {
@@ -1509,11 +1509,9 @@ fn effective_network_aliases_need_portable_settings_after_named_network_promotio
     let result = PodmanImporter::new()?.import(&source);
     let application = result.application().ok_or("application")?;
     assert_eq!(application.services()[0].value().networks().len(), 1);
-    assert!(
-        application.services()[0].value().networks()[0]
-            .value()
-            .aliases()
-            .is_empty()
+    assert_eq!(
+        application.services()[0].value().networks()[0].value().aliases(),
+        &[] as &[String]
     );
     assert!(result.diagnostics().iter().any(|diagnostic| {
         diagnostic.code().as_str() == "BFP0003"
@@ -1541,7 +1539,10 @@ fn malformed_network_aliases_do_not_remove_topology_and_stay_value_free() -> Res
     let application = result.application().ok_or("application")?;
     let attachment = &application.services()[0].value().networks()[0];
     assert_eq!(attachment.value().network().as_str(), "legacy-net");
-    assert!(attachment.value().aliases().is_empty());
+    assert!(
+        attachment.value().aliases().is_empty(),
+        "malformed network aliases must be omitted"
+    );
     assert!(result.diagnostics().iter().any(|diagnostic| {
         diagnostic.code().as_str() == "BFP0001"
             && diagnostic.fields().iter().any(|field| {
@@ -1564,7 +1565,7 @@ fn unavailable_network_aliases_do_not_remove_topology() -> Result<(), Box<dyn Er
     let application = result.application().ok_or("application")?;
     let attachment = &application.services()[0].value().networks()[0];
     assert_eq!(attachment.value().network().as_str(), "legacy-net");
-    assert!(attachment.value().aliases().is_empty());
+    assert_eq!(attachment.value().aliases(), &[] as &[String]);
     assert!(result.diagnostics().iter().any(|diagnostic| {
         diagnostic.code().as_str() == "BFP0001"
             && diagnostic.fields().iter().any(|field| {

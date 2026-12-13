@@ -847,7 +847,7 @@ fn run_route(
     let missing = observe_prerequisites(manifest, fixture)?;
     validate_diagnostics(&route.unavailable_prerequisites, &missing)?;
     if !missing.is_empty() {
-        assert!(expected_artifacts.is_empty());
+        assert_eq!(expected_artifacts, Vec::<String>::new());
         validate_diagnostics(&expected_diagnostics, &[])?;
         validate_losses(&expected_losses, &[], &route.version_scope())?;
         validate_diagnostics(&route.semantic_gaps, &[])?;
@@ -4448,7 +4448,7 @@ fn sourced_live_helpers_validate_catalogues_without_provisioning() -> Result<(),
         ),
         "scenario adapter must preserve the human action and complete Podman command",
     );
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr.as_slice(), b"");
     Ok(())
 }
 
@@ -5404,7 +5404,7 @@ fn physical_quadlet_service_alias_reimport_refuses_sensitive_text_but_keeps_alia
                         format!("services.web.networks.backend.aliases[{index}]")
                     );
                     assert_eq!(outcome.kind(), ConversionKind::Unsupported);
-                    assert!(!outcome.origins().is_empty());
+                    assert_ne!(outcome.origins(), []);
                     assert_eq!(
                         outcome.diagnostic().map(boxferry::DiagnosticCode::as_str),
                         Some("BFC0007")
@@ -5515,8 +5515,8 @@ fn assert_public_metadata(
     for (metadata, (namespace, value)) in application.vendor_metadata().iter().zip(expected) {
         assert!(matches!(metadata.scope(), boxferry::MetadataScope::Application));
         assert_eq!(metadata.namespace().value().expose(), *namespace);
-        assert!(!metadata.namespace().origins().is_empty());
-        assert!(!metadata.payload().origins().is_empty());
+        assert_ne!(metadata.namespace().origins(), []);
+        assert_ne!(metadata.payload().origins(), []);
         assert_eq!(public_metadata_value(metadata.payload().value())?, *value);
     }
     Ok(())

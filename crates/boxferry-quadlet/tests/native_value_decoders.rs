@@ -204,7 +204,10 @@ fn malformed_native_environment_does_not_expose_stale_assignments() -> Result<()
         .iter()
         .find(|service| service.value().name().as_str() == "malformed")
         .ok_or("malformed service")?;
-    assert!(service.value().environment().is_empty());
+    assert!(
+        service.value().environment().is_empty(),
+        "malformed Quadlet environment entries must be omitted"
+    );
 
     let build = application
         .image_builds()
@@ -308,7 +311,7 @@ fn document_native_views_preserve_pod_build_resets_and_exact_lens_spans() -> Res
         .collect::<Vec<_>>();
     assert_eq!(environments.len(), 3);
     assert_eq!(environments[0].values().len(), 2);
-    assert!(environments[1].values().is_empty());
+    assert_eq!(environments[1].values(), []);
     assert_eq!(environments[2].values()[0].value().name().expose(), "AFTER");
     assert_eq!(
         environments[2].values()[0]

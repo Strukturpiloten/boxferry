@@ -555,13 +555,7 @@ fn native_namespace_grammar_is_symmetric_on_import_and_export() -> Result<(), Bo
                     .any(|outcome| outcome.kind() == ConversionKind::Invalid)
             );
             assert!(format!("{:?}", imported.diagnostics()).contains("native X- section grammar"));
-            assert!(
-                imported
-                    .application()
-                    .ok_or("application")?
-                    .vendor_metadata()
-                    .is_empty()
-            );
+            assert_eq!(imported.application().ok_or("application")?.vendor_metadata(), []);
         } else {
             assert!(imported.diagnostics().is_empty(), "{:?}", imported.diagnostics());
             let app = imported.application().ok_or("application")?;

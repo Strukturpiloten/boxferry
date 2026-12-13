@@ -6695,7 +6695,7 @@ mod tests {
             let diagnostic = output_write_diagnostic(&error, &aliases);
             assert_eq!(diagnostic.code, expected);
             assert_ne!(diagnostic.name, "uncatalogued-diagnostic");
-            assert!(!diagnostic.help.is_empty());
+            assert_ne!(diagnostic.help, "");
         }
     }
 

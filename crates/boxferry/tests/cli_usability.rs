@@ -47,7 +47,7 @@ fn single_quadlet_unit_infers_application_for_validation_and_every_exporter() ->
                 "{verb} quadlet {output}: {}",
                 String::from_utf8_lossy(&result.stdout)
             );
-            assert!(result.stderr.is_empty());
+            assert_eq!(result.stderr.as_slice(), b"");
             let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
             assert_eq!(report["application"], "web", "{verb} quadlet {output}");
             assert_eq!(report["status"], "success");
@@ -262,7 +262,7 @@ fn minimal_compose_discovery_fails_closed_on_no_match_and_ambiguity() -> Result<
         .args(["--console-format", "json"])
         .output()?;
     assert_eq!(no_match.status.code(), Some(1));
-    assert!(no_match.stderr.is_empty());
+    assert_eq!(no_match.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&no_match.stdout)?;
     assert_eq!(report["failed_stage"], "input-discovery");
     assert_eq!(report["primary_diagnostic_code"], "BFO1000");
@@ -286,7 +286,7 @@ fn minimal_compose_discovery_fails_closed_on_no_match_and_ambiguity() -> Result<
         .args(["validate", "compose", "quadlet", "--console-format", "json"])
         .output()?;
     assert_eq!(ambiguous.status.code(), Some(1));
-    assert!(ambiguous.stderr.is_empty());
+    assert_eq!(ambiguous.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&ambiguous.stdout)?;
     assert_eq!(report["failed_stage"], "input-discovery");
     assert_eq!(report["primary_diagnostic_code"], "BFO1000");
@@ -473,7 +473,10 @@ fn portable_podman_import_does_not_silently_relax_exact_loss_policy() -> Result<
         .output()?;
     server.finish()?;
     assert_eq!(result.status.code(), Some(2));
-    assert!(result.stderr.is_empty());
+    assert!(
+        result.stderr.is_empty(),
+        "JSON policy diagnostics must leave stderr empty"
+    );
     assert_no_private_canaries(&result.stdout, "exact Podman policy");
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(report["status"], "blocked");
@@ -718,7 +721,7 @@ fn assert_unsupported_quadlet_ranges(input: &Path) -> Result<(), Box<dyn Error>>
             ])
             .output()?;
         assert_eq!(unsupported.status.code(), Some(1), "{minimum} through {maximum}");
-        assert!(unsupported.stderr.is_empty());
+        assert_eq!(unsupported.stderr.as_slice(), b"");
         let report: serde_json::Value = serde_json::from_slice(&unsupported.stdout)?;
         assert_eq!(report["status"], "failure");
         assert_eq!(report["failed_stage"], "conversion");
@@ -960,7 +963,7 @@ fn reviewed_core_fixture_checks_representative_structure_and_selected_losses() -
             "compose -> {output}: {}",
             String::from_utf8_lossy(&result.stdout)
         );
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr.as_slice(), b"");
         let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
         assert_eq!(report["status"], "success");
         assert_structured_diagnostics(&report, output)?;
