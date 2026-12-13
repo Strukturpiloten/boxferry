@@ -252,7 +252,7 @@ fn every_positive_importer_fixture_covers_every_registered_exporter() -> Result<
                     String::from_utf8_lossy(&result.stdout),
                     String::from_utf8_lossy(&result.stderr)
                 );
-                assert!(result.stderr.is_empty());
+                assert!(result.stderr.is_empty(), "fixture conversion must leave stderr empty");
                 let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
                 assert_eq!(report["status"], "success");
                 assert_eq!(report["source_type"], scenario.input);
@@ -297,7 +297,10 @@ fn every_positive_importer_fixture_covers_every_registered_exporter() -> Result<
                         String::from_utf8_lossy(&repeated.stdout),
                         String::from_utf8_lossy(&repeated.stderr)
                     );
-                    assert!(repeated.stderr.is_empty());
+                    assert!(
+                        repeated.stderr.is_empty(),
+                        "repeated fixture conversion must leave stderr empty"
+                    );
                     let repeated_report: serde_json::Value = serde_json::from_slice(&repeated.stdout)?;
                     assert_eq!(
                         report_diagnostic_codes(&repeated_report)?,

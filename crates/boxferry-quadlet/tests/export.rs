@@ -1660,7 +1660,7 @@ fn references_external_resources_without_generating_lifecycle_files() -> Result<
             "Network=shared\n",
         ))
     );
-    assert!(output.document_set().graph().references().is_empty());
+    assert_eq!(output.document_set().graph().references(), []);
     Ok(())
 }
 

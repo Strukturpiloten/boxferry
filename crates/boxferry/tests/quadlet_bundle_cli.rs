@@ -336,7 +336,7 @@ fn podman_quadlet_output_route_uses_the_same_authorized_bundle_layout() -> Resul
     server.finish()?;
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
     let bundle = QuadletBundle::decode(&fs::read(destination.join("quadlet.bundle"))?)?;
-    assert!(!bundle.members().is_empty());
+    assert_ne!(bundle.members(), []);
     let json = report(&result)?;
     assert_eq!(json["output_artifacts"][0]["name"], "quadlet.bundle");
     assert!(json["fidelity"]["unsupported"].as_u64().is_some_and(|count| count > 0));

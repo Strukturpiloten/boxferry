@@ -922,7 +922,10 @@ fn supabase_success_contract_mismatch_summary_is_bounded_and_privacy_safe() -> R
             .map(supabase_contract_diagnostic)
             .collect::<Vec<_>>(),
     });
-    assert!(supabase_contract_mismatches(&root, "compose", "podman", "storage", &report)?.is_empty());
+    assert_eq!(
+        supabase_contract_mismatches(&root, "compose", "podman", "storage", &report)?,
+        Vec::<String>::new()
+    );
 
     let cases = [
         ("schema-version", serde_json::json!(2)),
@@ -6540,12 +6543,11 @@ fn local_validation_runner_covers_deterministic_repository_checks() -> Result<()
         }
     }
 
-    for opt_in in ["ci-real-world-compose"] {
-        if script.contains(opt_in) {
-            return Err(format!(
-                "local validation runner must not invoke opt-in tier `{opt_in}`"
-            ));
-        }
+    let opt_in = "ci-real-world-compose";
+    if script.contains(opt_in) {
+        return Err(format!(
+            "local validation runner must not invoke opt-in tier `{opt_in}`"
+        ));
     }
 
     if script.contains("lychee --config lychee.toml --root-dir . --cache") {

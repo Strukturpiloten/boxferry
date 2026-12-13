@@ -523,7 +523,7 @@ fn published_rule_data_matches_the_runtime_catalogue() -> Result<(), Box<dyn Err
         .args(["rules", "--console-format", "json"])
         .output()?;
     assert!(output.status.success());
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr.as_slice(), b"");
     let runtime: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let published: serde_json::Value = serde_json::from_slice(&fs::read(
         repository.join("docs/public/reference/diagnostics/rules.json"),

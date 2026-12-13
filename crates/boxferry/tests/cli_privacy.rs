@@ -1148,7 +1148,10 @@ fn quadlet_cli_report_satisfies_application_protected_alias_contract() -> Result
             "{}",
             String::from_utf8_lossy(&validation.stderr)
         );
-        assert!(validation.stdout.is_empty());
+        assert!(
+            validation.stdout.is_empty(),
+            "the protected-alias validator must leave stdout empty"
+        );
     }
     Ok(())
 }

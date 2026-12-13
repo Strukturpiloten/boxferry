@@ -105,7 +105,7 @@ fn every_document_route_writes_reviewed_deterministic_bytes_and_stable_success_r
                 route.output,
                 String::from_utf8_lossy(&result.stderr)
             );
-            assert!(result.stderr.is_empty());
+            assert_eq!(result.stderr.as_slice(), b"");
             assert_success_report(&result.stdout, &route, "convert")?;
             let expected_names = route
                 .artifacts
@@ -248,7 +248,10 @@ fn realistic_lossy_chain_is_policy_controlled_stable_and_redacted() -> Result<()
             !result.status.success(),
             "{policy} unexpectedly authorized a partial conversion"
         );
-        assert!(result.stderr.is_empty());
+        assert!(
+            result.stderr.is_empty(),
+            "the redacted JSON report must leave stderr empty"
+        );
         let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
         assert_eq!(report["status"], "blocked");
         assert_eq!(report["exit_category"], "policy-blocked");
@@ -331,7 +334,7 @@ fn realistic_lossy_chain_is_policy_controlled_stable_and_redacted() -> Result<()
         &compose_fixed_point,
         "exact",
     )?;
-    assert!(report_diagnostic_codes(&fixed_report)?.is_empty());
+    assert_eq!(report_diagnostic_codes(&fixed_report)?, Vec::<&str>::new());
     assert_eq!(
         artifact_bytes(&chained_compose)?,
         artifact_bytes(&compose_fixed_point)?,
@@ -436,7 +439,7 @@ fn every_document_route_validates_planned_artifacts_without_writing() -> Result<
             route.output,
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr.as_slice(), b"");
         assert_success_report(&result.stdout, &route, "validate")?;
         assert_eq!(artifact_names(root.path())?, Vec::<String>::new());
     }
@@ -484,7 +487,7 @@ fn malformed_native_input_fails_before_writing_for_every_document_route() -> Res
             .output()?;
 
         assert!(!result.status.success(), "{input} -> {output} unexpectedly succeeded");
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr.as_slice(), b"");
         let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
         assert_eq!(report["status"], "failure");
         assert_eq!(report["exit_category"], "input-or-execution");
@@ -694,7 +697,7 @@ fn assert_success_report(bytes: &[u8], route: &Route, command_kind: &str) -> Res
         assert_eq!(report["resolved_versions"]["minimum"], "5.4.0");
         assert_eq!(report["resolved_versions"]["maximum"], "6.1.2");
     }
-    assert!(report_diagnostic_codes(&report)?.is_empty());
+    assert_eq!(report_diagnostic_codes(&report)?, Vec::<&str>::new());
     assert_eq!(report["events"], serde_json::json!([]));
     assert_eq!(
         report["output_artifacts"]

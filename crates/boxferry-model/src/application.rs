@@ -4385,9 +4385,9 @@ mod tests {
         assert_eq!(network.driver_options().map(<[_]>::len), Some(0));
         assert_eq!(network.labels().map(<[_]>::len), Some(0));
         assert_eq!(network.ipam_configs().map(<[_]>::len), Some(0));
-        assert!(network.driver_options_origins().is_empty());
-        assert!(network.labels_origins().is_empty());
-        assert!(network.ipam_configs_origins().is_empty());
+        assert_eq!(network.driver_options_origins(), []);
+        assert_eq!(network.labels_origins(), []);
+        assert_eq!(network.ipam_configs_origins(), []);
         Ok(())
     }
 
@@ -4711,12 +4711,12 @@ mod tests {
         service.set_ulimits(Vec::<Sourced<ResourceLimit>>::new());
         service.set_devices(Vec::<Sourced<Device>>::new());
 
-        assert!(service.cap_add_origins().is_empty());
-        assert!(service.cap_drop_origins().is_empty());
-        assert!(service.tmpfs_origins().is_empty());
-        assert!(service.sysctls_origins().is_empty());
-        assert!(service.ulimits_origins().is_empty());
-        assert!(service.devices_origins().is_empty());
+        assert_eq!(service.cap_add_origins(), []);
+        assert_eq!(service.cap_drop_origins(), []);
+        assert_eq!(service.tmpfs_origins(), []);
+        assert_eq!(service.sysctls_origins(), []);
+        assert_eq!(service.ulimits_origins(), []);
+        assert_eq!(service.devices_origins(), []);
         Ok(())
     }
 
@@ -5294,7 +5294,7 @@ mod tests {
 
         service.set_security_options(Vec::new());
         assert_eq!(service.security_options().map(<[_]>::len), Some(0));
-        assert!(service.security_options_origins().is_empty());
+        assert_eq!(service.security_options_origins(), []);
         Ok(())
     }
 
@@ -5479,7 +5479,7 @@ mod tests {
         assert_eq!(attachment.alias_origins().len(), 3);
         assert_eq!(attachment.alias_origins()[0].len(), 1);
         assert_eq!(attachment.alias_origins()[1], std::slice::from_ref(&origin));
-        assert!(attachment.alias_origins()[2].is_empty());
+        assert_eq!(attachment.alias_origins()[2].as_slice(), []);
         assert_eq!(
             attachment.ipv4_address().map(|address| address.value().expose()),
             Some("192.0.2.10")

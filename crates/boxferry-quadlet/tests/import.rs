@@ -726,7 +726,8 @@ fn leaves_context_dependent_environment_file_paths_explicit() -> Result<(), Stri
         result.application().ok_or("expected application")?.services()[0]
             .value()
             .environment_files()
-            .is_empty()
+            .is_empty(),
+        "context-dependent Quadlet environment files must be omitted"
     );
     assert_eq!(
         result
@@ -1186,8 +1187,8 @@ fn decoded_native_forms_enter_the_model_while_deferred_forms_remain_explicit() -
     assert_eq!(service.ports()[0].value().host_address(), Some("::1"));
     assert_eq!(service.ports()[0].value().published(), Some(8080));
     assert_eq!(service.ports()[0].value().container(), 80);
-    assert!(service.mounts().is_empty());
-    assert!(service.networks().is_empty());
+    assert_eq!(service.mounts(), []);
+    assert_eq!(service.networks(), []);
     assert_eq!(
         result
             .outcomes()
@@ -1474,9 +1475,9 @@ fn incomplete_or_conflicting_systemd_dependency_pairs_do_not_enter_the_model() -
         .map_err(|error| error.to_string())?
         .import(&source);
     let application = result.application().ok_or("expected imported application")?;
-    assert!(application.services()[0].value().dependencies().is_empty());
-    assert!(application.services()[1].value().dependencies().is_empty());
-    assert!(application.services()[2].value().dependencies().is_empty());
+    assert_eq!(application.services()[0].value().dependencies(), []);
+    assert_eq!(application.services()[1].value().dependencies(), []);
+    assert_eq!(application.services()[2].value().dependencies(), []);
     assert_eq!(
         result
             .outcomes()
@@ -1759,8 +1760,8 @@ fn leaves_environment_and_unreviewed_secret_forms_explicit() -> Result<(), Strin
         .map_err(|error| error.to_string())?
         .import(&source);
     let application = result.application().ok_or("expected imported application")?;
-    assert!(application.secrets().is_empty());
-    assert!(application.services()[0].value().secret_grants().is_empty());
+    assert_eq!(application.secrets(), []);
+    assert_eq!(application.services()[0].value().secret_grants(), []);
     assert_eq!(
         result
             .outcomes()
@@ -1837,7 +1838,7 @@ fn parse_boundary_rejects_malformed_input_before_import() -> Result<(), String> 
     )
     .err()
     .ok_or("malformed source should fail")?;
-    assert!(error.failures().is_empty());
+    assert_eq!(error.failures(), []);
     assert!(
         error
             .diagnostics()
@@ -1876,16 +1877,16 @@ fn parse_retains_all_native_diagnostics_without_source_contents() -> Result<(), 
     assert_eq!(diagnostics[2].severity(), QuadletParseDiagnosticSeverity::Error);
     assert_eq!(diagnostics[2].labels()[0].source_id(), 9);
     for diagnostic in diagnostics {
-        assert!(!diagnostic.summary().is_empty());
+        assert_ne!(diagnostic.summary(), "");
         for label in diagnostic.labels() {
             assert!(label.start() <= label.end());
-            assert!(!label.message().is_empty());
+            assert_ne!(label.message(), "");
         }
     }
     let debug = format!("{error:?}");
     assert!(!debug.contains("secret-value-canary"));
     assert!(!debug.contains("first.container"));
-    assert!(error.failures().is_empty());
+    assert_eq!(error.failures(), []);
 
     Ok(())
 }

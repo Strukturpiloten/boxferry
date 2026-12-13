@@ -91,7 +91,10 @@ fn automatic_publications_move_to_pod_scope_without_additional_loss() -> Result<
         let output = result.output().ok_or("pod publication output expected")?;
         let pod = output.file("automatic-ports.pod").ok_or("pod expected")?.text();
         assert_eq!(publication_lines(pod), automatic_publication_lines());
-        assert!(publication_lines(output.file("web.container").ok_or("container expected")?.text()).is_empty());
+        assert_eq!(
+            publication_lines(output.file("web.container").ok_or("container expected")?.text()),
+            Vec::<&str>::new()
+        );
         let imported = reimport_port_output(output)?;
         let application = imported.application().ok_or("reimported pod application expected")?;
         let runtime = application.service_groups()[0]
@@ -100,7 +103,7 @@ fn automatic_publications_move_to_pod_scope_without_additional_loss() -> Result<
             .ok_or("pod runtime expected")?
             .value();
         assert_port_intent(runtime.ports().ok_or("pod publications expected")?);
-        assert!(application.services()[0].value().ports().is_empty());
+        assert_eq!(application.services()[0].value().ports(), []);
     }
     Ok(())
 }
@@ -161,7 +164,7 @@ fn assert_port_intent(ports: &[boxferry::Sourced<boxferry::Port>]) {
                 &boxferry::Protocol::Tcp
             }
         );
-        assert!(!port.origins().is_empty());
+        assert_ne!(port.origins(), []);
     }
 }
 
@@ -732,7 +735,7 @@ fn converts_a_compatible_project_into_an_explicitly_authorized_pod() -> Result<(
         .find(|outcome| outcome.subject() == "application.grouping")
         .ok_or("grouping outcome expected")?;
     assert_eq!(grouping.kind(), ConversionKind::Approximate);
-    assert!(!grouping.origins().is_empty());
+    assert_ne!(grouping.origins(), []);
     assert_eq!(
         approximate
             .diagnostics()
@@ -747,7 +750,7 @@ fn converts_a_compatible_project_into_an_explicitly_authorized_pod() -> Result<(
         .find(|outcome| outcome.subject() == "services.worker.dependencies[0]")
         .ok_or("pod-grouped dependency outcome expected")?;
     assert_eq!(dependency.kind(), ConversionKind::Exact);
-    assert!(!dependency.origins().is_empty());
+    assert_ne!(dependency.origins(), []);
     Ok(())
 }
 

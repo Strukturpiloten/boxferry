@@ -95,7 +95,7 @@ fn compose_import_failure_preserves_every_diagnostic_in_human_and_json_output() 
         .args(["--console-format", "json"])
         .output()?;
     assert_eq!(json.status.code(), Some(1));
-    assert!(json.stderr.is_empty());
+    assert_eq!(json.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&json.stdout)?;
     assert_eq!(report["failed_stage"], "conversion");
     let diagnostics = report["diagnostics"].as_array().ok_or("missing diagnostics")?;
@@ -198,7 +198,7 @@ fn generic_convert_preserves_mixed_input_occurrence_order_and_directory_priority
         .output()?;
 
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert!(result.stderr.is_empty());
+    assert_eq!(result.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(report["inputs"].as_array().map(Vec::len), Some(2));
     assert_eq!(report["inputs"][0]["alias"], "<input-1>");
@@ -285,7 +285,7 @@ fn compose_implicit_discovery_works_for_convert_and_validate_on_every_output_rou
             "{output_type}: {}",
             String::from_utf8_lossy(&validation.stderr)
         );
-        assert!(validation.stderr.is_empty());
+        assert_eq!(validation.stderr.as_slice(), b"");
         let report: serde_json::Value = serde_json::from_slice(&validation.stdout)?;
         assert_eq!(report["inputs"][0]["alias"], "<input-1>");
         assert_eq!(report["inputs"][0]["kind"], "discovered");
@@ -354,7 +354,7 @@ fn compose_implicit_discovery_rejects_collisions_and_preserves_explicit_selectio
         .args(["validate", "compose", "quadlet", "--console-format", "json"])
         .output()?;
     assert_eq!(json_failure.status.code(), Some(1));
-    assert!(json_failure.stderr.is_empty());
+    assert_eq!(json_failure.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&json_failure.stdout)?;
     assert_eq!(report["failed_stage"], "input-discovery");
     assert!(!String::from_utf8(json_failure.stdout)?.contains(path_text(project.path())?));
@@ -535,7 +535,7 @@ fn generic_convert_handles_a_large_repository_owned_offline_scenario() -> Result
         ])
         .output()?;
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert!(result.stderr.is_empty());
+    assert_eq!(result.stderr.as_slice(), b"");
     let stdout = String::from_utf8(result.stdout)?;
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
@@ -1098,7 +1098,7 @@ fn empty_interpolation_environment_preserves_native_warnings_before_import_error
     }
     let json = json_command.output()?;
     assert_eq!(json.status.code(), Some(1));
-    assert!(json.stderr.is_empty());
+    assert_eq!(json.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&json.stdout)?;
     let diagnostics = report["diagnostics"].as_array().ok_or("missing diagnostics")?;
     for variable in INTERPOLATION_VARIABLES {
@@ -1170,7 +1170,10 @@ fn partial_interpolation_environment_is_complete_in_human_and_json_diagnostics_w
     }
     let json = json_command.output()?;
     assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
-    assert!(json.stderr.is_empty());
+    assert!(
+        json.stderr.is_empty(),
+        "JSON interpolation diagnostics must leave stderr empty"
+    );
     let encoded = String::from_utf8(json.stdout)?;
     let report: serde_json::Value = serde_json::from_str(&encoded)?;
     let diagnostics = report["diagnostics"].as_array().ok_or("missing diagnostics")?;
@@ -1889,7 +1892,7 @@ fn json_reports_structured_fix_first_guidance_and_paired_source_target_findings(
         ])
         .output()?;
     assert_eq!(json.status.code(), Some(1));
-    assert!(json.stderr.is_empty());
+    assert_eq!(json.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&json.stdout)?;
     assert_eq!(report["primary_diagnostic_code"], "BFQ0014");
     assert_eq!(report["fix_first"]["code"], "BFQ0014");
@@ -2171,8 +2174,8 @@ fn help_version_and_json_stream_contracts_remain_conventional() -> Result<(), Bo
     ] {
         let result = boxferry_command().args(arguments).output()?;
         assert!(result.status.success());
-        assert!(result.stderr.is_empty());
-        assert!(!result.stdout.is_empty());
+        assert_eq!(result.stderr.as_slice(), b"");
+        assert_ne!(result.stdout.as_slice(), b"");
     }
     let help = boxferry_command().args(["--help"]).output()?;
     assert!(!String::from_utf8(help.stdout)?.contains("compose-to-quadlet"));
@@ -2194,7 +2197,7 @@ fn help_version_and_json_stream_contracts_remain_conventional() -> Result<(), Bo
         ])
         .output()?;
     assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
-    assert!(json.stderr.is_empty());
+    assert_eq!(json.stderr.as_slice(), b"");
     let _: serde_json::Value = serde_json::from_slice(&json.stdout)?;
     assert_eq!(std::str::from_utf8(&json.stdout)?.lines().count(), 1);
     Ok(())
@@ -2220,7 +2223,7 @@ fn assert_filesystem_metavariables_are_specific(help: &str) {
 fn top_level_help_lists_commands_alphabetically() -> Result<(), Box<dyn Error>> {
     let output = boxferry_command().arg("help").output()?;
     assert!(output.status.success());
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr.as_slice(), b"");
     let help = String::from_utf8(output.stdout)?;
     let commands = help
         .lines()
@@ -3068,7 +3071,7 @@ fn quadlet_to_quadlet_rebuilds_a_canonical_document_set() -> Result<(), Box<dyn 
 fn rules_and_explain_expose_one_sorted_machine_readable_catalogue() -> Result<(), Box<dyn Error>> {
     let human = boxferry_command().args(["rules"]).output()?;
     assert!(human.status.success());
-    assert!(human.stderr.is_empty());
+    assert_eq!(human.stderr.as_slice(), b"");
     let human = String::from_utf8(human.stdout)?;
     let lines = human.lines().collect::<Vec<_>>();
     assert!(lines.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -3089,7 +3092,7 @@ fn rules_and_explain_expose_one_sorted_machine_readable_catalogue() -> Result<()
         .args(["rules", "--console-format", "json"])
         .output()?;
     assert!(json.status.success());
-    assert!(json.stderr.is_empty());
+    assert_eq!(json.stderr.as_slice(), b"");
     let catalogue: serde_json::Value = serde_json::from_slice(&json.stdout)?;
     let rules = catalogue["rules"].as_array().ok_or("rules array")?;
     assert!(rules.iter().any(|rule| {
@@ -3221,7 +3224,7 @@ fn generic_clap_json_and_stdin_failure_contracts_are_fail_closed() -> Result<(),
         ])
         .output()?;
     assert_eq!(json.status.code(), Some(1));
-    assert!(json.stderr.is_empty());
+    assert_eq!(json.stderr.as_slice(), b"");
     let report: serde_json::Value = serde_json::from_slice(&json.stdout)?;
     assert_eq!(report["status"], "failure");
     assert!(!String::from_utf8_lossy(&json.stdout).contains("success"));
@@ -3259,7 +3262,7 @@ fn generic_accepts_finite_short_and_exact_podman_selectors() -> Result<(), Box<d
             "{minimum} through {maximum}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr.as_slice(), b"");
         let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
         assert_eq!(report["resolved_versions"]["minimum"], resolved_minimum);
         assert_eq!(report["resolved_versions"]["maximum"], resolved_maximum);
@@ -3287,7 +3290,7 @@ fn generic_accepts_finite_short_and_exact_podman_selectors() -> Result<(), Box<d
             ])
             .output()?;
         assert_eq!(result.status.code(), Some(1), "{minimum} through {maximum}");
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr.as_slice(), b"");
         let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
         assert!(
             report["diagnostics"]
@@ -3317,7 +3320,10 @@ fn generic_json_preprocessing_failure_is_one_redacted_document() -> Result<(), B
         ])
         .output()?;
     assert_eq!(result.status.code(), Some(1));
-    assert!(result.stderr.is_empty());
+    assert!(
+        result.stderr.is_empty(),
+        "JSON preprocessing diagnostics must leave stderr empty"
+    );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(report["status"], "failure");
     assert_eq!(report["inputs"].as_array().map(Vec::len), Some(1));
@@ -3353,7 +3359,10 @@ fn compose_post_discovery_failures_preserve_context_without_serializing_paths() 
         ])
         .output()?;
     assert_eq!(target_failure.status.code(), Some(1));
-    assert!(target_failure.stderr.is_empty());
+    assert!(
+        target_failure.stderr.is_empty(),
+        "JSON conversion diagnostics must leave stderr empty"
+    );
     let target_report: serde_json::Value = serde_json::from_slice(&target_failure.stdout)?;
     assert_eq!(target_report["failed_stage"], "conversion");
     assert_eq!(target_report["inputs"].as_array().map(Vec::len), Some(1));
@@ -3399,7 +3408,10 @@ fn compose_post_discovery_failures_preserve_context_without_serializing_paths() 
         ])
         .output()?;
     assert_eq!(interpolation_failure.status.code(), Some(1));
-    assert!(interpolation_failure.stderr.is_empty());
+    assert!(
+        interpolation_failure.stderr.is_empty(),
+        "JSON interpolation diagnostics must leave stderr empty"
+    );
     let interpolation_json = String::from_utf8(interpolation_failure.stdout)?;
     let interpolation_report: serde_json::Value = serde_json::from_str(&interpolation_json)?;
     assert_eq!(interpolation_report["failed_stage"], "interpolation");
@@ -3454,7 +3466,7 @@ fn report_file_matches_json_and_refuses_existing_paths() -> Result<(), Box<dyn E
         ])
         .output()?;
     assert_eq!(duplicate.status.code(), Some(1));
-    assert!(duplicate.stderr.is_empty());
+    assert_eq!(duplicate.stderr.as_slice(), b"");
     let value: serde_json::Value = serde_json::from_slice(&duplicate.stdout)?;
     assert_eq!(value["exit_category"], "report-write");
     Ok(())
@@ -4313,7 +4325,12 @@ fn quadlet_parse_failure_uses_the_route_specific_report_stage() -> Result<(), Bo
     assert_eq!(result.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(report["failed_stage"], "quadlet-parse");
-    assert!(!report["diagnostics"].as_array().unwrap_or(&Vec::new()).is_empty());
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .is_some_and(|diagnostics| !diagnostics.is_empty()),
+        "the Quadlet parse failure report must include diagnostics"
+    );
     assert_eq!(report["inputs"].as_array().map(Vec::len), Some(1));
     assert_eq!(report["discovery"].as_array().map(Vec::len), Some(1));
     assert!(

@@ -87,13 +87,13 @@ fn envelope_bounds_cover_operation_and_extension_truncations() {
         size: 0,
     });
     assert!(report.reduce_for_json());
-    assert!(report.bundle_members.is_empty());
+    assert_eq!(report.bundle_members.as_slice(), []);
     report.input_bundle_members.push(InputBundleMember {
         transport_alias: "<bundle-input-1>".into(),
         member_alias: "<input-1>".into(),
     });
     assert!(report.reduce_for_json());
-    assert!(report.input_bundle_members.is_empty());
+    assert_eq!(report.input_bundle_members.as_slice(), []);
     assert!(!report.reduce_for_json());
 }
 

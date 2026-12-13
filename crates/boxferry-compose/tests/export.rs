@@ -703,7 +703,7 @@ fn requires_an_exact_recognized_compose_provider_target() -> Result<(), Box<dyn 
     let exporter = ComposeExporter::new()?;
     let podman_compose = exporter.plan(&application, &exact_target(PODMAN_COMPOSE_TARGET, version(1, 5, 0))?)?;
     assert!(podman_compose.candidate().is_some());
-    assert!(podman_compose.diagnostics().is_empty());
+    assert_eq!(podman_compose.diagnostics(), []);
     for target in [
         TargetProfile::new("podman compose", version(1, 5, 0), Some(version(1, 5, 0)))?,
         TargetProfile::new(DOCKER_COMPOSE_TARGET, version(5, 3, 1), None)?,
@@ -725,7 +725,7 @@ fn supports_the_provider_neutral_compose_specification_target() -> Result<(), Bo
     let exporter = ComposeExporter::new()?;
     let plan = exporter.plan(&application, &target)?;
     assert!(plan.candidate().is_some());
-    assert!(plan.diagnostics().is_empty());
+    assert_eq!(plan.diagnostics(), []);
 
     let wrong_revision = exact_target(COMPOSE_SPECIFICATION_TARGET, version(1, 0, 1))?;
     let rejected = exporter.plan(&application, &wrong_revision)?;
