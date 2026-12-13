@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
 from unittest.mock import patch
 
@@ -30,6 +32,87 @@ class FreshValidatorEntrypoints(unittest.TestCase):
             "GITHUB_RUN_ATTEMPT": "1",
             "GH_TOKEN": "fixture",
         }
+
+    def test_source_action_keeps_event_bases_and_binds_fresh_action_checkout(self) -> None:
+        action = Path(__file__).resolve().parents[2] / ".github/actions/shared-source/action.yml"
+        command = dedent(
+            action.read_text().split("      run: |\n", 1)[1].split("\n    - name:", 1)[0]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = root / "git"
+            git.write_text(
+                "#!/bin/bash\n"
+                'test "$1" = -C && test "$3 $4" = "rev-parse HEAD" || exit 1\n'
+                'case "$2" in\n'
+                '  _automation) echo "$AUTOMATION_SHA" ;;\n'
+                '  "$SOURCE_ACTION_PATH") echo "$ACTION_HEAD" ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n"
+            )
+            python = root / "python3"
+            python.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+            for executable in (git, python):
+                executable.chmod(0o755)
+            env = self.env | {
+                "AUTOMATION_SHA": C,
+                "ACTION_HEAD": C,
+                "CANDIDATE_SHA": X,
+                "CONFIG_PATH": "scripts/validation-policy.json",
+                "EVENT_NAME": "pull_request",
+                "GITHUB_WORKSPACE": str(root),
+                "PATH": directory,
+                "PR_BASE_SHA": P,
+                "QUEUE_BASE_SHA": B,
+                "SOURCE_ACTION_PATH": str(root / ".github/actions/shared-source"),
+            }
+            fresh = {"BINDING_MODE": "fresh-pr-base-v1", "POLICY_SHA": B}
+            event = {"BINDING_MODE": "event", "POLICY_SHA": P}
+            queue = event | {"EVENT_NAME": "merge_group", "POLICY_SHA": B}
+            for overrides, admitted in (
+                (event, True),
+                (event | {"POLICY_SHA": B}, False),
+                (queue, True),
+                (queue | {"POLICY_SHA": P}, False),
+                (fresh, True),
+                (fresh | {"EVENT_NAME": "merge_group"}, False),
+                (fresh | {"ACTION_HEAD": N}, False),
+                (event | {"BINDING_MODE": "other"}, False),
+                (fresh | {"GITHUB_SHA": N}, False),
+            ):
+                with self.subTest(overrides=overrides):
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", command],
+                        env=env | overrides,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    self.assertEqual(
+                        result.returncode == 0, admitted, result.stdout + result.stderr
+                    )
+                    if overrides == fresh:
+                        self.assertEqual(
+                            result.stdout.splitlines(),
+                            [
+                                "-P",
+                                "-m",
+                                "boxferry_ci.fresh_binding",
+                                "source",
+                                "--candidate-sha",
+                                X,
+                                "--automation-sha",
+                                C,
+                                "--policy-sha",
+                                B,
+                                "--config-path",
+                                env["CONFIG_PATH"],
+                                "--source-only",
+                            ],
+                        )
+                    else:
+                        self.assertEqual(result.stdout, "")
 
     def test_api_selects_protected_tested_base_and_keeps_other_purposes_separate(self) -> None:
         context = api.Context("development", "pull_request", X, B, C, REPO, "fresh-pr-base-v1")

@@ -332,6 +332,15 @@ jobs:
           path: ${{ runner.temp }}/dependency-fresh-binding.json
           if-no-files-found: error
           retention-days: 30
+      - name: Check out the immutable fresh source action
+        if: steps.bootstrap.outputs.binding_mode == 'fresh-pr-base-v1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          ref: ${{ steps.bootstrap.outputs.automation_sha }}
+          sparse-checkout: /.github/actions/shared-source/action.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Check out the admitted immutable implementation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -351,18 +360,31 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C _automation rev-parse HEAD)" = "${AUTOMATION_SHA}"
+          test "$(git rev-parse HEAD)" = "${AUTOMATION_SHA}"
+          cmp .github/actions/shared-source/action.yml _automation/.github/actions/shared-source/action.yml
+          grep -Fxq '  binding-mode:' .github/actions/shared-source/action.yml
           PYTHONPATH="${GITHUB_WORKSPACE}/_automation/automation/src" python3 -P -m boxferry_ci.fresh_binding source \
             --candidate-sha "${CANDIDATE_SHA}" --automation-sha "${AUTOMATION_SHA}" --policy-sha "${POLICY_SHA}" \
             --github-output "${GITHUB_OUTPUT}"
       - name: Bind exact candidate and common trusted policy
         id: source
+        if: steps.bootstrap.outputs.binding_mode == 'event'
         uses: ./_automation/.github/actions/shared-source
         with:
           candidate-sha: ${{ inputs.candidate_sha }}
           automation-sha: ${{ steps.bootstrap.outputs.automation_sha }}
           policy-sha: ${{ steps.bootstrap.outputs.policy_sha }}
           config-path: ${{ inputs.config_path }}
-          binding-mode: ${{ steps.bootstrap.outputs.binding_mode }}
+      - name: Bind caller candidate and policy in fresh mode
+        id: fresh-source
+        if: steps.bootstrap.outputs.binding_mode == 'fresh-pr-base-v1'
+        uses: ./.github/actions/shared-source
+        with:
+          candidate-sha: ${{ inputs.candidate_sha }}
+          automation-sha: ${{ steps.bootstrap.outputs.automation_sha }}
+          policy-sha: ${{ steps.bootstrap.outputs.policy_sha }}
+          config-path: ${{ inputs.config_path }}
+          binding-mode: fresh-pr-base-v1
       - name: Install admitted locked Python tooling
         uses: ./_automation/.github/actions/shared-python
       - name: Plan against the independently proven common base
@@ -372,7 +394,7 @@ jobs:
           POLICY_SHA: ${{ steps.bootstrap.outputs.policy_sha }}
           AUTOMATION_SHA: ${{ steps.bootstrap.outputs.automation_sha }}
           HEAD_SHA: ${{ steps.fresh.outputs.source_head_sha || github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-          POLICY_CONFIG: ${{ steps.source.outputs.config }}
+          POLICY_CONFIG: ${{ steps.fresh-source.outputs.config || steps.source.outputs.config }}
         run: |
           uv run --locked --project _automation/automation python -m boxferry_ci plan \
             --repository-root source --config "${POLICY_CONFIG}" --event "${GITHUB_EVENT_NAME}" \

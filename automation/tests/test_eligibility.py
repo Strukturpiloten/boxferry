@@ -3230,7 +3230,7 @@ jobs_extra:
             receipt = {"status": status, "candidate_sha": HEAD, "results": [result]}
             original = deepcopy(receipt)
             with (
-                patch.dict("os.environ", {"GH_TOKEN": "test-token"}),
+                patch.dict("os.environ", {"GH_TOKEN": "test-token"}, clear=True),
                 patch.object(subject, "GitHub", return_value=self.api),
                 patch.object(subject, "wait_for_candidate", return_value=receipt),
                 patch("builtins.print") as printed,

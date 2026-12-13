@@ -36,6 +36,7 @@ runs:
         BINDING_MODE: ${{ inputs.binding-mode }}
         CONFIG_PATH: ${{ inputs.config-path }}
         GH_TOKEN: ${{ github.token }}
+        SOURCE_ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         case "${GITHUB_REPOSITORY}" in
@@ -49,6 +50,7 @@ runs:
         test "$(git -C _automation rev-parse HEAD)" = "${AUTOMATION_SHA}"
         if [[ "${BINDING_MODE}" == fresh-pr-base-v1 ]]; then
           test "${EVENT_NAME}" = pull_request
+          test "$(git -C "${SOURCE_ACTION_PATH}" rev-parse HEAD)" = "${AUTOMATION_SHA}"
           PYTHONPATH="${GITHUB_WORKSPACE}/_automation/automation/src" python3 -P -m boxferry_ci.fresh_binding source \
             --candidate-sha "${CANDIDATE_SHA}" --automation-sha "${AUTOMATION_SHA}" \
             --policy-sha "${POLICY_SHA}" --config-path "${CONFIG_PATH}" --source-only

@@ -36,6 +36,14 @@ verification does not request run/job metadata. No write permission or organizat
 scope is added. In fresh mode, selected code executes only after inline bootstrap admission.
 Actual source-job/check provider proof runs only in the trusted service under its
 existing `checks:read` scope; reader/source jobs add no check permission.
+The shared task workflows keep the installed four-input `shared-source` action for
+`event`. For fresh mode they first sparsely check out the action at the same immutable
+revision into the workspace root, then check out that revision at `_automation` for
+its implementation. Before dispatch, the workflow confirms that the selected
+action bytes match and declare the fresh input. The fresh action verifies both
+checkout revisions before running the source proof. This keeps local action metadata and runtime inputs aligned when
+repository CI has an older installed action alongside candidate workflows.
+
 The plan uploads its distinct locator before Python installation and never waits
 for dependency eligibility, so an age hold does not suppress ordinary validation.
 For PRs this also applies to the wrapper's default or explicit `event` mode;

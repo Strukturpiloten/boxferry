@@ -187,12 +187,23 @@ class CoverageTools(unittest.TestCase):
         binding = inputs.split("      binding_mode:\n", 1)[1].split("      candidate_sha:\n", 1)[0]
         self.assertIn("type: string", binding)
         self.assertIn("default: event", binding)
-        self.assertIn("binding-mode: ${{ inputs.binding_mode }}", workflow)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("RUSTDOCFLAGS: -D warnings", workflow)
         self.assertNotIn("cargo install --locked --version", workflow)
         self.assertNotIn("depName=cargo-llvm-cov", workflow)
         blocks = re.split(r"(?m)^      - name: ", workflow)[1:]
+        event_source = next(block for block in blocks if "id: source\n" in block)
+        fresh_source = next(block for block in blocks if "id: fresh-source\n" in block)
+        self.assertIn("if: inputs.binding_mode == 'event'", event_source)
+        self.assertIn("uses: ./_automation/.github/actions/shared-source", event_source)
+        self.assertNotIn("binding-mode:", event_source)
+        self.assertIn("if: inputs.binding_mode == 'fresh-pr-base-v1'", fresh_source)
+        self.assertIn("uses: ./.github/actions/shared-source", fresh_source)
+        self.assertIn("binding-mode: fresh-pr-base-v1", fresh_source)
+        for option in ("candidate-sha", "automation-sha", "policy-sha", "config-path"):
+            identity = option + ": ${{ inputs." + option.replace("-", "_") + " }}"
+            self.assertIn(identity, event_source)
+            self.assertIn(identity, fresh_source)
         selected = [block for block in blocks if "cargo_tools" in block]
         self.assertEqual(len(selected), 2)
         for block in selected:
@@ -227,12 +238,18 @@ class CoverageTools(unittest.TestCase):
         self.assertIn("python -m boxferry_ci check-task", preflight)
         self.assertNotIn("--report-json", preflight)
         self.assertIn("--policy-sha", preflight)
-        self.assertIn("POLICY_CONFIG: ${{ steps.source.outputs.config }}", preflight)
+        policy_config = (
+            "POLICY_CONFIG: ${{ steps.fresh-source.outputs.config || steps.source.outputs.config }}"
+        )
+        self.assertIn(policy_config, preflight)
+        self.assertIn(policy_config, execute)
         for identity in ("policy_sha", "candidate_sha", "automation_sha"):
             self.assertIn("${{ inputs." + identity + " }}", preflight)
-        self.assertLess(
-            workflow.index("./_automation/.github/actions/shared-source"), workflow.index(preflight)
-        )
+        for action in (
+            "./_automation/.github/actions/shared-source",
+            "./.github/actions/shared-source",
+        ):
+            self.assertLess(workflow.index(action), workflow.index(preflight))
         self.assertLess(
             workflow.index("./_automation/.github/actions/shared-python"), workflow.index(selector)
         )

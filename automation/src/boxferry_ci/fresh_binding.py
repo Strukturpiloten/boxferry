@@ -57,6 +57,7 @@ HISTORICAL_PLAN_CONTRACTS = frozenset(
         # The emitter runs inline before any checkout or mutable plan code.
         "eb6c198aa89ccceb4f39788207cfa616da9c352cf92d5813597c2aca8f4a21c1",
         "d604adb27f48b5a119a7f2b908da135275614ad96e4ac28722ea5b6f6fcd10e4",
+        "353ff1c38f17a312d4f938893f9ed86d15212c6bb7a85f0b51f64d3089361708",
     }
 )
 DESCRIPTOR_KEYS = frozenset(

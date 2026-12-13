@@ -15,7 +15,7 @@ import time
 import unittest
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -157,7 +157,9 @@ class MergedQueueTests(unittest.TestCase):
         self.assertEqual(payload["reports"], {})
         self.assertEqual(self.api.posts, [])
 
-    def service(self, output: Path, *, action: str = "completed") -> dict[str, Any]:
+    def service(
+        self, output: Path, *, action: str = "completed", now: datetime = NOW
+    ) -> dict[str, Any]:
         with contextlib.redirect_stdout(io.StringIO()):
             return core.service(
                 self.api,
@@ -167,7 +169,7 @@ class MergedQueueTests(unittest.TestCase):
                 run_id=self.api.current["id"],
                 run_attempt=1,
                 output=output,
-                now=NOW,
+                now=now,
             )
 
     def test_recorded_incident_closes_without_candidate_or_effect_and_restores_checkpoint(
@@ -226,6 +228,71 @@ class MergedQueueTests(unittest.TestCase):
             self.assertTrue(context.frontier["observation_only"])
             self.assertFalse(context.can_prepare)
             self.assertFalse(context.can_effect)
+
+    def test_merge_after_service_start_can_close_at_the_first_pr_read(self) -> None:
+        merged_at = core.utc(self.api.responses["pulls/209"]["merged_at"])
+        started_at = merged_at - timedelta(seconds=2)
+        observed_at = merged_at + timedelta(seconds=1)
+        get = self.api.get
+        pr_reads = 0
+
+        def read(path: str) -> dict[str, Any]:
+            nonlocal pr_reads
+            value = get(path)
+            if path == "pulls/209":
+                pr_reads += 1
+            return value
+
+        def wall_clock(zone: object) -> datetime:
+            self.assertIs(zone, UTC)
+            self.assertEqual(pr_reads, 1)
+            return observed_at
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(self.api, "get", side_effect=read),
+            patch.object(core, "datetime", wraps=datetime) as clock,
+            patch.object(core, "candidate_receipt", wraps=core.candidate_receipt) as receipt,
+            patch.object(core, "evaluate") as evaluate,
+            patch.object(core, "rerun_ready") as retry,
+            patch.object(recovery, "recover") as recover,
+        ):
+            clock.now.side_effect = wall_clock
+            output = Path(temporary) / core.STATE_FILE
+            payload = self.service(output, now=started_at)
+            self.assertEqual(json.loads(output.read_text()), payload)
+        clock.now.assert_called_once_with(UTC)
+        self.assertEqual(pr_reads, 2)
+        self.assertEqual(receipt.call_args.args[4], started_at)
+        self.assertEqual(core.utc(payload["observed_at"]), started_at)
+        self.assertEqual(payload["no_action_candidates"][0]["pull_request"], 209)
+        self.assertEqual(payload["reports"], {})
+        self.assertTrue(payload["recovery_frontier"]["observation_only"])
+        self.assertFalse(payload["recovery_frontier"]["authority"])
+        for operation in (evaluate, retry, recover):
+            operation.assert_not_called()
+        self.assertEqual(self.api.posts, [])
+
+    def test_merge_time_must_fall_inside_the_observed_interval(self) -> None:
+        for timestamp in (
+            core.utc(FIXTURE["source"]["created_at"]) - timedelta(seconds=1),
+            NOW + timedelta(microseconds=1),
+        ):
+            with self.subTest(timestamp=timestamp):
+                self.setUp()
+                self.api.responses["pulls/209"]["merged_at"] = timestamp.isoformat()
+                with (
+                    tempfile.TemporaryDirectory() as temporary,
+                    patch.object(core, "datetime", wraps=datetime) as clock,
+                ):
+                    clock.now.return_value = NOW
+                    output = Path(temporary) / core.STATE_FILE
+                    with self.assertRaisesRegex(
+                        core.EligibilityError, "verified exact merged source PR"
+                    ):
+                        self.service(output)
+                    self.assertFalse(output.exists())
+                self.assertEqual(self.api.posts, [])
 
     def test_all_unknown_failed_malformed_and_changed_bindings_fail_without_checkpoint(
         self,
@@ -456,6 +523,7 @@ class MergedQueueTests(unittest.TestCase):
         for fault in (
             "source-rerun",
             "pr-author",
+            "pr-merge-time",
             "queue",
             "target",
             "rules",
@@ -481,6 +549,11 @@ class MergedQueueTests(unittest.TestCase):
                                 result["run_attempt"] = 2
                             elif fault == "pr-author":
                                 self.api.responses["pulls/209"]["user"]["login"] = "different-actor"
+                            elif fault == "pr-merge-time":
+                                pr = self.api.responses["pulls/209"]
+                                pr["merged_at"] = (
+                                    core.utc(pr["merged_at"]) + timedelta(seconds=1)
+                                ).isoformat()
                             elif fault == "queue":
                                 self.api.nodes = [{"unknown": "new entry"}]
                             elif fault == "target":
@@ -500,6 +573,7 @@ class MergedQueueTests(unittest.TestCase):
                     output = Path(temporary) / core.STATE_FILE
                     with self.assertRaises(core.EligibilityError):
                         self.service(output)
+                    self.assertEqual(count, 2)
                     self.assertFalse(output.exists())
                     self.assertEqual(self.api.posts, [])
 

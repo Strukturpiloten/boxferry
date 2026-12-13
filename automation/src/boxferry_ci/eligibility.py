@@ -1544,7 +1544,11 @@ def merged_queue_completion(
         raise EligibilityError("merged queue lacks a passing exact-source queue receipt")
     number = receipt["pull_request"]
     pr = api.get(f"pulls/{number}")
-    identity = _queue_pr_identity_for_merged(api, pr, number, branch, head, receipt, source, now)
+    # The PR can merge while this callback is reading its evidence.
+    pr_observed_at = datetime.now(UTC)
+    identity = _queue_pr_identity_for_merged(
+        api, pr, number, branch, head, receipt, source, pr_observed_at
+    )
     manifest = file_bytes(api, ".github/automation.json", base)
     if manifest is None or file_bytes(api, ".github/automation.json", head) != manifest:
         raise EligibilityError("merged queue admission authority changed")
@@ -1596,7 +1600,7 @@ def _queue_pr_identity_for_merged(
     head: str,
     receipt: dict[str, Any],
     source: dict[str, Any],
-    now: datetime,
+    pr_observed_at: datetime,
 ) -> str:
     """Require the receipt's same-repository PR to have merged this exact commit."""
     try:
@@ -1610,7 +1614,7 @@ def _queue_pr_identity_for_merged(
             and isinstance(pr.get("title"), str)
             and 1 <= len(pr["title"]) <= 512
             and not any(char in pr["title"] for char in "\r\n\0")
-            and utc(source.get("created_at")) <= utc(pr.get("merged_at")) <= now
+            and utc(source.get("created_at")) <= utc(pr.get("merged_at")) <= pr_observed_at
         ):
             return closed.source_head
     raise EligibilityError("absent queue is not bound to a verified exact merged source PR")
