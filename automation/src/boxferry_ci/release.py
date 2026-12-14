@@ -661,8 +661,14 @@ def main(argv: list[str] | None = None) -> int:
 
             api = GitHub(os.environ.get("GITHUB_REPOSITORY", ""), os.environ["GH_TOKEN"])
 
+            first_proof = True
+
             def resolve() -> QueueBinding:
-                candidate = queue_candidate(api, args.candidate_sha, args.default_branch)
+                nonlocal first_proof
+                wait_for_pending, first_proof = first_proof, False
+                candidate = queue_candidate(
+                    api, args.candidate_sha, args.default_branch, wait_for_pending=wait_for_pending
+                )
                 return QueueBinding(
                     candidate.base,
                     candidate.head,
