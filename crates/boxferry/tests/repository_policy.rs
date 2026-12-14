@@ -6851,6 +6851,8 @@ fn immutable_upstream_whitespace_exceptions_are_narrow() -> Result<(), String> {
             "fixtures/scenarios/real-world-compose-*/UPSTREAM-LICENSE -whitespace",
             "fixtures/scenarios/real-world-compose-*/UPSTREAM-NOTICE -whitespace",
             "fixtures/scenarios/real-world-compose-*/input.compose.yaml -whitespace",
+            "automation/src/boxferry_ci/locked_semver_data/cargo-semver-checks-0.50.0.patch whitespace=-blank-at-eol",
+            "automation/src/boxferry_ci/locked_semver_data/proposed-tool-lock-v2.patch whitespace=-blank-at-eol",
         ],
         "Git whitespace exceptions must remain limited to immutable upstream evidence"
     );

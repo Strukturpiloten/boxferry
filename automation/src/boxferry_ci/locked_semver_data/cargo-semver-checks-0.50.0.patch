@@ -1,0 +1,1347 @@
+--- a/src/data_generation/generate.rs
++++ b/src/data_generation/generate.rs
+@@ -131,7 +131,10 @@
+             .into_terminal_result()?;
+     callbacks.generate_placeholder_project_success();
+ 
+-    if matches!(request.kind, RequestKind::LocalProject(..)) {
++    if let Some(lock) = &request.locked_baseline {
++        lock.seed(&build_dir.join("Cargo.lock"), "placeholder")
++            .into_terminal_result()?;
++    } else if matches!(request.kind, RequestKind::LocalProject(..)) {
+         // We have to run `cargo update` inside the newly-generated project, to ensure
+         // all dependencies of the library we're scanning are up-to-date.
+         //
+@@ -169,9 +172,20 @@
+         }
+     }
+ 
+-    let metadata = cargo_metadata::MetadataCommand::new()
+-        .manifest_path(&placeholder_manifest_path)
+-        .exec()?;
++    let lock_path = build_dir.join("Cargo.lock");
++    let metadata = if let Some(lock) = &request.locked_baseline {
++        lock.check(&placeholder_manifest_path, &lock_path, false, false)
++            .into_terminal_result()?
++    } else {
++        cargo_metadata::MetadataCommand::new()
++            .manifest_path(&placeholder_manifest_path)
++            .exec()?
++    };
++    let manifest_bytes = request
++        .locked_baseline
++        .as_ref()
++        .map(|_| fs_err::read(&placeholder_manifest_path))
++        .transpose()?;
+     let placeholder_target_directory = metadata.target_directory.as_path().as_std_path().to_owned();
+     let target_dir = placeholder_target_directory.as_path();
+ 
+@@ -185,9 +199,18 @@
+         &settings,
+         build_environment,
+         callbacks,
+-    )?;
++    );
++    if let Some(lock) = &request.locked_baseline {
++        if manifest_bytes.as_deref() != Some(fs_err::read(&placeholder_manifest_path)?.as_slice()) {
++            return Err(TerminalError::Other(anyhow::anyhow!(
++                "baseline rustdoc manifest changed"
++            )));
++        }
++        lock.check(&placeholder_manifest_path, &lock_path, false, true)
++            .into_terminal_result()?;
++    }
+ 
+-    Ok((rustdoc_data, metadata))
++    Ok((rustdoc_data?, metadata))
+ }
+ 
+ fn produce_repro_workspace_shell_commands(request: &CrateDataRequest<'_>) -> String {
+@@ -561,6 +584,9 @@
+         cmd.arg("--target").arg(build_target);
+     }
+     cmd.arg("--no-deps");
++    if request.locked_baseline.is_some() {
++        cmd.arg("--locked");
++    }
+ 
+     // Respect our configured color choice
+     cmd.arg(settings.color_flag());
+@@ -825,7 +851,10 @@
+             package.publish = Inheritable::Set(Publish::Flag(false));
+             Some(package)
+         },
+-        workspace: Some(Workspace::<()>::default()),
++        workspace: Some(Workspace::<()> {
++            resolver: request.locked_baseline.as_ref().map(|_| Resolver::V3),
++            ..Workspace::default()
++        }),
+         lib: {
+             let product = Product {
+                 path: Some("lib.rs".to_string()),
+--- /dev/null
++++ b/src/data_generation/locked_baseline.rs
+@@ -0,0 +1,349 @@
++use std::{
++    collections::BTreeMap,
++    io::Read,
++    path::{Path, PathBuf},
++    process::Command,
++};
++
++use anyhow::{Context, Result, ensure};
++use cargo_metadata::{Metadata, PackageId};
++use serde_json::{Value, json};
++use sha2::{Digest, Sha256};
++
++const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
++pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
++const MAX_LOCK_BYTES: u64 = 4 * 1024 * 1024;
++
++#[derive(Debug, Clone)]
++pub(crate) struct LockedBaseline {
++    lock: String,
++    package: String,
++    pub(crate) manifest: PathBuf,
++    id: PackageId,
++    full_graph: BTreeMap<String, Value>,
++    target_graph: BTreeMap<String, Value>,
++    pub(crate) digest: String,
++}
++
++fn read_lock(path: &Path) -> Result<Vec<u8>> {
++    let kind =
++        fs_err::symlink_metadata(path).context("baseline lock input is missing or unreadable")?;
++    ensure!(kind.is_file(), "baseline lock must be a regular file");
++    let mut bytes = Vec::new();
++    fs_err::File::open(path)?
++        .take(MAX_LOCK_BYTES + 1)
++        .read_to_end(&mut bytes)?;
++    ensure!(
++        bytes.len() as u64 <= MAX_LOCK_BYTES,
++        "baseline lock exceeds its byte bound"
++    );
++    Ok(bytes)
++}
++
++fn metadata(
++    manifest: &Path,
++    script_lock: Option<&Path>,
++    all: bool,
++    filtered: bool,
++) -> Result<Metadata> {
++    let mut cmd = Command::new("cargo");
++    if script_lock.is_some() {
++        cmd.arg("-Zscript")
++            .env("RUSTC_BOOTSTRAP", "1")
++            .current_dir(manifest.parent().context("missing witness directory")?);
++    }
++    cmd.arg("metadata")
++        .args(["--locked", "--format-version", "1"])
++        .arg("--manifest-path")
++        .arg(manifest);
++    if let Some(lock) = script_lock {
++        cmd.arg("--config")
++            .arg(crate::witness_gen::lockfile_config_arg(lock));
++    }
++    if all {
++        cmd.arg("--all-features");
++    }
++    if filtered {
++        cmd.args(["--filter-platform", TARGET]);
++    }
++    let output = cmd.output()?;
++    ensure!(
++        output.status.success(),
++        "locked baseline metadata failed for {}: {}",
++        manifest.display(),
++        String::from_utf8_lossy(&output.stderr)
++    );
++    serde_json::from_slice(&output.stdout).context("invalid locked baseline Cargo metadata")
++}
++
++fn graph(meta: &Metadata, synthetic: Option<&PackageId>) -> Result<BTreeMap<String, Value>> {
++    let resolve = meta
++        .resolve
++        .as_ref()
++        .context("missing resolved baseline graph")?;
++    let mut result = BTreeMap::new();
++    for node in resolve
++        .nodes
++        .iter()
++        .filter(|node| Some(&node.id) != synthetic)
++    {
++        let package = meta
++            .packages
++            .iter()
++            .find(|p| p.id == node.id)
++            .context("resolved baseline package absent from full metadata")?;
++        let mut features = node.features.clone();
++        features.sort();
++        let mut edges = node
++            .deps
++            .iter()
++            .map(|edge| {
++                let mut roles = edge
++                    .dep_kinds
++                    .iter()
++                    .map(serde_json::to_string)
++                    .collect::<Result<Vec<_>, _>>()?;
++                roles.sort();
++                serde_json::to_string(&json!([edge.name, edge.pkg, roles]))
++            })
++            .collect::<Result<Vec<_>, _>>()?;
++        edges.sort();
++        ensure!(
++            result
++                .insert(node.id.to_string(), json!([package, features, edges]))
++                .is_none(),
++            "duplicate resolved baseline package"
++        );
++    }
++    ensure!(
++        result.len() + usize::from(synthetic.is_some()) == meta.packages.len(),
++        "baseline packages and resolved graph differ"
++    );
++    Ok(result)
++}
++
++impl LockedBaseline {
++    pub(crate) fn sha256(bytes: &[u8]) -> String {
++        use std::fmt::Write as _;
++
++        let mut digest = String::with_capacity(64);
++        for byte in Sha256::digest(bytes) {
++            write!(digest, "{byte:02x}").expect("writing to a String cannot fail");
++        }
++        digest
++    }
++
++    /// The caller authenticates and holds the exact checkout for the entire comparison.
++    pub(crate) fn read(manifest: &Path, digest: &str) -> Result<Self> {
++        ensure!(
++            fs_err::symlink_metadata(manifest)?.is_file(),
++            "baseline manifest must be regular"
++        );
++        let manifest = manifest.canonicalize()?;
++        let root = manifest.parent().context("baseline manifest has no root")?;
++        let authored: toml::Value = toml::from_str(&fs_err::read_to_string(&manifest)?)?;
++        let edition = authored
++            .get("package")
++            .and_then(|p| p.get("edition"))
++            .and_then(toml::Value::as_str);
++        ensure!(
++            edition == Some("2024")
++                && authored.get("patch").is_none()
++                && authored.get("replace").is_none()
++                && authored
++                    .get("package")
++                    .and_then(|p| p.get("resolver"))
++                    .is_none()
++                && authored.get("cargo-features").is_none(),
++            "unsupported baseline manifest for resolver 3"
++        );
++        if let Some(workspace) = authored.get("workspace") {
++            let fields = workspace.as_table().context("invalid baseline workspace")?;
++            ensure!(
++                fields
++                    .keys()
++                    .all(|key| matches!(key.as_str(), "resolver" | "members"))
++                    && fields.get("resolver").and_then(toml::Value::as_str) == Some("3")
++                    && fields
++                        .get("members")
++                        .and_then(toml::Value::as_array)
++                        .is_some_and(
++                            |members| members.len() == 1 && members[0].as_str() == Some(".")
++                        ),
++                "unsupported baseline workspace"
++            );
++        }
++        let path = root.join("Cargo.lock");
++        let bytes = read_lock(&path)?;
++        ensure!(
++            Self::sha256(&bytes) == digest,
++            "baseline Cargo.lock digest differs from the authenticated Git blob"
++        );
++        let lock = String::from_utf8(bytes)?;
++        let document: toml::Value =
++            toml::from_str(&lock).context("invalid authenticated baseline lock TOML")?;
++        ensure!(
++            document.get("version").and_then(toml::Value::as_integer) == Some(4),
++            "expected a v4 baseline lock"
++        );
++        let entries = document
++            .get("package")
++            .and_then(toml::Value::as_array)
++            .context("missing locked packages")?;
++        let mut locals = entries.iter().filter(|entry| entry.get("source").is_none());
++        let local = locals
++            .next()
++            .context("baseline lock has no local package")?;
++        let package = local
++            .get("name")
++            .and_then(toml::Value::as_str)
++            .context("local package has no name")?
++            .to_owned();
++        ensure!(
++            locals.next().is_none()
++                && !package.is_empty()
++                && package
++                    .bytes()
++                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
++            "unsupported local baseline lock entries"
++        );
++        for entry in entries.iter().filter(|entry| entry.get("source").is_some()) {
++            let checksum = entry
++                .get("checksum")
++                .and_then(toml::Value::as_str)
++                .context("missing registry checksum")?;
++            ensure!(
++                entry.get("source").and_then(toml::Value::as_str) == Some(CRATES_IO)
++                    && entry.get("name").and_then(toml::Value::as_str) != Some(package.as_str())
++                    && checksum.len() == 64
++                    && checksum.bytes().all(|c| c.is_ascii_hexdigit()),
++                "unsupported baseline registry lock entry"
++            );
++        }
++        let full = metadata(&manifest, None, true, false)
++            .context("authenticated baseline Cargo.lock does not resolve with --locked")?;
++        let selected = full
++            .root_package()
++            .context("baseline has no root package")?;
++        ensure!(
++            full.workspace_members.len() == 1
++                && full.workspace_members.first() == Some(&selected.id)
++                && full.workspace_root.as_std_path() == root
++                && selected.name.as_str() == package
++                && selected.manifest_path.as_std_path() == manifest
++                && selected.dependencies.iter().all(|dep| {
++                    dep.kind != cargo_metadata::DependencyKind::Development
++                        && dep
++                            .source
++                            .as_ref()
++                            .is_some_and(|source| source.to_string() == CRATES_IO)
++                }),
++            "locked baseline mode requires one root package with canonical non-dev dependencies"
++        );
++        let filtered = metadata(&manifest, None, true, true)?;
++        ensure!(
++            read_lock(&path)? == lock.as_bytes(),
++            "authenticated baseline lock changed during metadata"
++        );
++        Ok(Self {
++            id: selected.id.clone(),
++            full_graph: graph(&full, None)?,
++            target_graph: graph(&filtered, None)?,
++            manifest,
++            lock,
++            package,
++            digest: digest.to_owned(),
++        })
++    }
++
++    fn projected(&self, synthetic: &str) -> Result<String> {
++        ensure!(
++            matches!(synthetic, "placeholder" | "baseline") && self.package != synthetic,
++            "unsupported synthetic baseline lock root"
++        );
++        Ok(format!(
++            "{}\n[[package]]\nname = \"{}\"\nversion = \"0.0.0\"\ndependencies = [\"{}\"]\n",
++            self.lock, synthetic, self.package
++        ))
++    }
++
++    pub(crate) fn seed(&self, path: &Path, synthetic: &str) -> Result<()> {
++        std::io::Write::write_all(
++            &mut fs_err::OpenOptions::new()
++                .write(true)
++                .create_new(true)
++                .open(path)?,
++            self.projected(synthetic)?.as_bytes(),
++        )?;
++        Ok(())
++    }
++
++    pub(crate) fn check(
++        &self,
++        manifest: &Path,
++        path: &Path,
++        script: bool,
++        readback: bool,
++    ) -> Result<Metadata> {
++        let synthetic = if script { "baseline" } else { "placeholder" };
++        let expected = self.projected(synthetic)?;
++        self.verify_lock(path, expected.as_bytes())?;
++        let full = metadata(manifest, script.then_some(path), false, false)?;
++        let target = metadata(manifest, script.then_some(path), false, true)?;
++        for (meta, expected_graph) in [(&full, &self.full_graph), (&target, &self.target_graph)] {
++            let root = meta
++                .root_package()
++                .context("synthetic metadata has no root")?;
++            ensure!(
++                root.name.as_str() == synthetic
++                    && root.version.to_string() == "0.0.0"
++                    && root.manifest_path.as_std_path() == manifest
++                    && meta.workspace_members.len() == 1
++                    && meta.workspace_members.first() == Some(&root.id),
++                "unexpected synthetic baseline manifest or root"
++            );
++            let resolve = meta
++                .resolve
++                .as_ref()
++                .context("missing synthetic resolution")?;
++            let node = resolve
++                .nodes
++                .iter()
++                .find(|node| node.id == root.id)
++                .context("missing synthetic root node")?;
++            ensure!(
++                node.deps.len() == 1
++                    && node.deps[0].pkg == self.id
++                    && node.deps[0].dep_kinds.len() == 1
++                    && node.deps[0].dep_kinds[0].kind == cargo_metadata::DependencyKind::Normal
++                    && node.deps[0].dep_kinds[0].target.is_none()
++                    && graph(meta, Some(&root.id))? == *expected_graph,
++                "locked baseline graph or features differ from authenticated workspace"
++            );
++        }
++        self.verify_lock(path, expected.as_bytes())?;
++        if readback {
++            let receipt = json!({
++                "target": TARGET, "context": synthetic, "manifest": manifest,
++                "original": self.digest, "derived": Self::sha256(expected.as_bytes()),
++                "graph": Self::sha256(&serde_json::to_vec(&self.full_graph)?),
++                "target_graph": Self::sha256(&serde_json::to_vec(&self.target_graph)?),
++            });
++            fs_err::write(
++                path.with_file_name("locked-baseline-readback.json"),
++                serde_json::to_vec_pretty(&receipt)?,
++            )?;
++            eprintln!("locked-baseline readback {receipt}");
++        }
++        Ok(full)
++    }
++
++    fn verify_lock(&self, path: &Path, expected: &[u8]) -> Result<()> {
++        ensure!(
++            read_lock(path)? == expected
++                && read_lock(&self.manifest.with_file_name("Cargo.lock"))? == self.lock.as_bytes(),
++            "locked baseline source or derived lock changed"
++        );
++        Ok(())
++    }
++}
+--- a/src/data_generation/mod.rs
++++ b/src/data_generation/mod.rs
+@@ -1,5 +1,6 @@
+ mod error;
+ mod generate;
++mod locked_baseline;
+ mod progress;
+ mod request;
+ 
+@@ -10,6 +11,7 @@
+ pub(crate) use error::{IntoTerminalResult, TerminalError};
+ pub(crate) use generate::GenerationSettings;
+ pub(crate) use generate::effective_witness_rustflags;
++pub(crate) use locked_baseline::{LockedBaseline, TARGET as LOCKED_BASELINE_TARGET};
+ pub(crate) use progress::ProgressCallbacks;
+ pub(crate) use request::{CacheSettings, CrateDataRequest};
+ 
+--- a/src/data_generation/request.rs
++++ b/src/data_generation/request.rs
+@@ -214,6 +214,8 @@
+ #[derive(Debug, Clone)]
+ pub(crate) struct CrateDataRequest<'a> {
+     pub(crate) kind: RequestKind<'a>,
++    pub(crate) locked_baseline: Option<super::LockedBaseline>,
++    pub(crate) require_metadata: bool,
+ 
+     // N.B.: `--no-default-features --feature default` is not the same as using default features,
+     //       since it will fail if the crate has no "default" feature definition.
+@@ -236,6 +238,8 @@
+     ) -> Self {
+         Self {
+             kind: RequestKind::Registry(RegistryRequest { index_entry }),
++            locked_baseline: None,
++            require_metadata: false,
+             default_features,
+             extra_features,
+             build_target,
+@@ -252,6 +256,8 @@
+     ) -> Self {
+         Self {
+             kind: RequestKind::LocalProject(ProjectRequest { manifest }),
++            locked_baseline: None,
++            require_metadata: false,
+             default_features,
+             extra_features,
+             build_target,
+@@ -337,6 +343,12 @@
+         let build_environment =
+             RustdocBuildEnvironment::from_env_and_config_for_target(self.build_target())
+                 .into_terminal_result()?;
++        let require_metadata = self.require_metadata;
++        let cache_settings = if require_metadata {
++            CacheSettings::None
++        } else {
++            cache_settings
++        };
+         let cache =
+             CacheUse::new(self, &build_environment, cache_settings).into_terminal_result()?;
+ 
+@@ -353,6 +365,7 @@
+                             match load_rustdoc_with_optional_metadata(
+                                 entry.json,
+                                 metadata,
++                                require_metadata,
+                                 &mut callbacks,
+                             ) {
+                                 Ok(data) => {
+@@ -426,8 +439,13 @@
+ 
+         // This time, failure to read the rustdoc is fatal.
+         callbacks.parse_rustdoc_start(false);
+-        let data = load_rustdoc_with_optional_metadata(&data_path, metadata, &mut callbacks)
+-            .into_terminal_result()?;
++        let data = load_rustdoc_with_optional_metadata(
++            &data_path,
++            metadata,
++            require_metadata,
++            &mut callbacks,
++        )
++        .into_terminal_result()?;
+         callbacks.parse_rustdoc_success(false);
+ 
+         if clean_up_build_dir {
+@@ -488,6 +506,9 @@
+                 RequestKind::LocalProject { .. } => "local",
+             },
+         );
++        if let Some(lock) = &self.locked_baseline {
++            update_artifact_hash(&mut hasher, "locked_baseline", &lock.digest);
++        }
+         update_artifact_hash(&mut hasher, "name", self.kind.name()?);
+         update_artifact_hash(&mut hasher, "version", self.kind.version()?.as_ref());
+         update_artifact_hash(
+@@ -534,11 +555,12 @@
+ fn load_rustdoc_with_optional_metadata(
+     json_path: &Path,
+     metadata: cargo_metadata::Metadata,
++    require_metadata: bool,
+     callbacks: &mut CallbackHandler<'_>,
+ ) -> anyhow::Result<VersionedStorage> {
+     match trustfall_rustdoc::load_rustdoc(json_path, Some(metadata)) {
+         Ok(data) => Ok(data),
+-        Err(e @ LoadingError::MetadataParsing(..)) => {
++        Err(e @ LoadingError::MetadataParsing(..)) if !require_metadata => {
+             // Metadata parsing is brand new and might have unforeseen issues.
+             // Be resilient: report the problem but don't crash --
+             // instead, drop back to not checking manifest data.
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -41,6 +41,8 @@
+     scope: Scope,
+     current: Rustdoc,
+     baseline: Rustdoc,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    baseline_lock_sha256: Option<String>,
+ 
+     /// Whether we should consider stability attributes when determining public API status.
+     /// Stability attributes are not currently stable, and are only used internally
+@@ -305,6 +307,7 @@
+             scope: Scope::default(),
+             current,
+             baseline: Rustdoc::from_registry_latest_crate_version(),
++            baseline_lock_sha256: None,
+             rustdoc_indexing_mode: RustdocIndexingMode::default(),
+             release_type: None,
+             current_feature_config: rustdoc_gen::FeatureConfig::default_for_current(),
+@@ -319,6 +322,12 @@
+         self
+     }
+ 
++    /// Use the committed lock of an externally authenticated baseline source snapshot.
++    #[doc(hidden)]
++    pub fn set_baseline_lock_sha256(&mut self, digest: String) {
++        self.baseline_lock_sha256 = Some(digest);
++    }
++
+     pub fn set_packages(&mut self, packages: Vec<String>) -> &mut Self {
+         self.scope.mode = ScopeMode::AllowList(packages);
+         self
+@@ -439,6 +448,40 @@
+     }
+ 
+     pub fn check_release(&self, config: &mut GlobalConfig) -> anyhow::Result<Report> {
++        let locked_baseline = if let Some(digest) = &self.baseline_lock_sha256 {
++            anyhow::ensure!(
++                matches!(self.current.source, RustdocSource::Root(_))
++                    && self.build_target.as_deref()
++                        == Some(data_generation::LOCKED_BASELINE_TARGET)
++                    && self.release_type == Some(ReleaseType::Minor)
++                    && self.current_feature_config.features_group
++                        == rustdoc_gen::FeaturesGroup::All
++                    && self.baseline_feature_config.features_group
++                        == rustdoc_gen::FeaturesGroup::All
++                    && self.current_feature_config.extra_features.is_empty()
++                    && self.baseline_feature_config.extra_features.is_empty()
++                    && digest.len() == 64
++                    && digest
++                        .bytes()
++                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
++                "locked baseline requires source inputs, minor allowance, all features, explicit Linux target and SHA-256"
++            );
++            let RustdocSource::Root(root) = &self.baseline.source else {
++                anyhow::bail!("locked baseline requires the authenticated source root");
++            };
++            let rust = rustc_version::version_meta()?;
++            anyhow::ensure!(
++                rust.host == data_generation::LOCKED_BASELINE_TARGET
++                    && rust.semver.to_string() == "1.98.1",
++                "locked baseline qualification requires the admitted Linux Rust compiler"
++            );
++            Some(data_generation::LockedBaseline::read(
++                &root.join("Cargo.toml"),
++                digest,
++            )?)
++        } else {
++            None
++        };
+         let generation_settings = data_generation::GenerationSettings {
+             use_color: config.err_color_choice(),
+             pass_through_stderr: config.is_verbose(),
+@@ -600,6 +643,10 @@
+ 
+         // Create a report for each crate.
+         // We want to run all the checks, even if one returns `Err`.
++        anyhow::ensure!(
++            locked_baseline.is_none() || crates_to_check.len() == 1,
++            "locked baseline mode requires exactly one selected package"
++        );
+         let all_outcomes: Vec<anyhow::Result<(String, PendingCrateReport)>> = crates_to_check
+             .into_iter()
+             .map(|selected| {
+@@ -620,10 +667,14 @@
+                 .map_err(|err| log_terminal_error(config, err))?;
+ 
+                 let current_loader = current_loader
+-                    .prepare_generator(config)
++                    .prepare_generator(config, None, self.baseline_lock_sha256.is_some())
+                     .map_err(|err| log_terminal_error(config, err))?;
+                 let baseline_loader = baseline_loader
+-                    .prepare_generator(config)
++                    .prepare_generator(
++                        config,
++                        locked_baseline.as_ref(),
++                        self.baseline_lock_sha256.is_some(),
++                    )
+                     .map_err(|err| log_terminal_error(config, err))?;
+ 
+                 let witness_data = witness_gen::WitnessGenerationData::new(
+@@ -685,11 +736,22 @@
+                     }
+                 }
+                 Err(error) => {
++                    if locked_baseline.is_some() {
++                        return Err(error.context("cannot retain locked baseline witness evidence"));
++                    }
+                     config.shell_warn(format_args!(
+                         "failed to retain witness artifacts: {error:#}"
+                     ))?;
+                 }
+             }
++            if locked_baseline.is_some() {
++                anyhow::ensure!(
++                    !witness_run_reports
++                        .iter()
++                        .any(|report| report.manifest_summary.consistency_check_errors > 0),
++                    "locked baseline consistency witness infrastructure failure"
++                );
++            }
+             reports
+         };
+ 
+@@ -998,6 +1060,14 @@
+         //
+         // Fix for: https://github.com/obi1kenobi/cargo-semver-checks/issues/415
+         if baseline_crate.version() != current_rustdoc_version {
++            if baseline_loader
++                .get_data_request()
++                .is_some_and(|request| request.locked_baseline.is_some())
++            {
++                return Err(TerminalError::Other(anyhow::anyhow!(
++                    "locked baseline and current rustdoc versions differ"
++                )));
++            }
+             let crate_name = baseline_crate_name;
+             config
+                 .shell_status(
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -487,6 +487,15 @@
+     )]
+     baseline_root: Option<PathBuf>,
+ 
++    /// SHA-256 of the Git-authenticated Cargo.lock in the development baseline snapshot.
++    #[arg(
++        long,
++        requires = "baseline_root",
++        conflicts_with = "current_rustdoc",
++        hide = true
++    )]
++    baseline_lock_sha256: Option<String>,
++
+     /// The rustdoc json file to use as a semver baseline.
+     #[arg(
+         long,
+@@ -664,6 +673,10 @@
+             check.set_baseline(baseline);
+         }
+ 
++        if let Some(digest) = value.baseline_lock_sha256 {
++            check.set_baseline_lock_sha256(digest);
++        }
++
+         if let Some(release_type) = value.release_type {
+             check.set_release_type(release_type);
+         }
+--- a/src/rustdoc_gen.rs
++++ b/src/rustdoc_gen.rs
+@@ -442,6 +442,8 @@
+     pub(crate) fn prepare_generator(
+         &self,
+         config: &mut GlobalConfig,
++        locked_baseline: Option<&crate::data_generation::LockedBaseline>,
++        require_metadata: bool,
+     ) -> Result<StatefulRustdocGenerator<'_, ReadyState<'_>>, TerminalError> {
+         let crate_data = self.crate_data;
+ 
+@@ -474,7 +476,20 @@
+             }
+         };
+ 
+-        let data_request = generate_data_request(config, crate_source, crate_data);
++        if let Some(lock) = locked_baseline {
++            match &crate_source {
++                CrateSource::ManifestPath { manifest }
++                    if manifest.path.canonicalize()? == lock.manifest => {}
++                _ => {
++                    return Err(TerminalError::Other(anyhow::anyhow!(
++                        "baseline package is outside the authenticated root manifest"
++                    )));
++                }
++            }
++        }
++        let mut data_request = generate_data_request(config, crate_source, crate_data);
++        data_request.locked_baseline = locked_baseline.cloned();
++        data_request.require_metadata = require_metadata;
+ 
+         Ok(StatefulRustdocGenerator {
+             coupled_state: ReadyState::Generator {
+--- a/src/witness_gen/artifacts.rs
++++ b/src/witness_gen/artifacts.rs
+@@ -109,6 +109,24 @@
+     profile_name: &str,
+     script_name: &str,
+ ) -> Result<ScriptExecution> {
++    execute_script_with_lock(
++        temp_workspace_root,
++        artifact_dir,
++        execution_config,
++        profile_name,
++        script_name,
++        None,
++    )
++}
++
++pub(super) fn execute_script_with_lock(
++    temp_workspace_root: PathBuf,
++    artifact_dir: &Path,
++    execution_config: &WitnessExecutionConfig,
++    profile_name: &str,
++    script_name: &str,
++    lock: Option<&crate::data_generation::LockedBaseline>,
++) -> Result<ScriptExecution> {
+     let target_dir = temp_workspace_root.join("build-cache").join(profile_name);
+     fs::create_dir_all(&target_dir).with_context(|| {
+         format!(
+@@ -124,6 +142,33 @@
+         .arg("check")
+         .arg("--manifest-path")
+         .arg(script_name);
++    let script_path = artifact_dir.join(script_name);
++    let source_before = execution_config
++        .locked_baseline
++        .then(|| fs::read(&script_path))
++        .transpose()?;
++    let projection = if let Some(lock) = lock {
++        anyhow::ensure!(
++            script_name == "baseline.rs",
++            "unexpected locked witness input"
++        );
++        let directory = artifact_dir.join("baseline-lockfile");
++        fs::create_dir(&directory)?;
++        let path = directory.join("Cargo.lock");
++        lock.seed(&path, "baseline")?;
++        lock.check(&script_path, &path, true, false)
++            .context("locked baseline witness preflight")?;
++        cmd.arg("--config")
++            .arg(lockfile_config_arg(&path))
++            .arg("--locked");
++        Some((lock, path))
++    } else {
++        None
++    };
++    let strict_current = execution_config.locked_baseline && lock.is_none();
++    if strict_current {
++        cmd.arg("--message-format=json");
++    }
+     if let Some(build_target) = execution_config.build_target.as_deref() {
+         cmd.arg("--target").arg(build_target);
+     }
+@@ -160,12 +205,111 @@
+         .output()
+         .with_context(|| format!("failed to check witness script `{script_name}`"))?;
+ 
++    if let Some(source) = source_before {
++        anyhow::ensure!(
++            source == fs::read(&script_path)?,
++            "witness source changed during compilation"
++        );
++    }
++    if let Some((lock, path)) = projection {
++        lock.check(&script_path, &path, true, true)
++            .context("locked baseline witness readback")?;
++    }
++    if strict_current {
++        fs::write(artifact_dir.join("current.cargo.jsonl"), &output.stdout)?;
++        fs::write(artifact_dir.join("current.cargo.stderr"), &output.stderr)?;
++    }
++    if strict_current && !output.status.success() {
++        let diagnostic = intended_current_rejection(&output, &script_path)
++            .context("current witness infrastructure failure or unrecognized compiler rejection")?;
++        eprintln!("locked-baseline current witness rejected {diagnostic}");
++    }
+     Ok(ScriptExecution {
+         success: output.status.success(),
+         exit_code: output.status.code(),
+         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+     })
++}
++
++/// The pilot supports unresolved function/method witnesses. Dependency, linker,
++/// parser and other tool failures cannot confirm a break in the subject.
++fn intended_current_rejection(
++    output: &std::process::Output,
++    script: &Path,
++) -> Result<serde_json::Value> {
++    let stdout = std::str::from_utf8(&output.stdout)?;
++    current_rejection(output.status.code(), stdout, script)
++}
++
++fn current_rejection(
++    status: Option<i32>,
++    stdout: &str,
++    script: &Path,
++) -> Result<serde_json::Value> {
++    use serde_json::Value;
++    let messages = stdout
++        .lines()
++        .map(serde_json::from_str::<Value>)
++        .collect::<std::result::Result<Vec<_>, _>>()?;
++    anyhow::ensure!(
++        status == Some(101)
++            && messages
++                .last()
++                .is_some_and(|msg| msg["reason"] == "build-finished" && msg["success"] == false),
++        "Cargo did not report a completed failed compilation"
++    );
++    let source = fs::read_to_string(script)?;
++    let first = source
++        .lines()
++        .position(|line| line == "#![allow(warnings)]")
++        .context("missing generated witness body opening")? as u64
++        + 2;
++    let last = source
++        .lines()
++        .enumerate()
++        .filter_map(|(index, line)| (line == "fn main() {}").then_some(index))
++        .last()
++        .context("missing generated witness body ending")? as u64
++        + 1;
++    let mut rejection = None;
++    for msg in messages
++        .iter()
++        .filter(|msg| msg["reason"] == "compiler-message" && msg["message"]["level"] == "error")
++    {
++        let code = msg["message"]["code"]["code"].as_str();
++        let package = msg["package_id"].as_str().unwrap_or_default();
++        let manifest = msg["manifest_path"].as_str().map(Path::new);
++        let target = msg["target"]["src_path"].as_str().map(Path::new);
++        let focused_span = msg["message"]["spans"].as_array().is_some_and(|spans| {
++            spans.iter().any(|span| {
++                let file = span["file_name"].as_str().map(Path::new);
++                span["is_primary"] == true
++                    && span["line_start"]
++                        .as_u64()
++                        .is_some_and(|line| (first..last).contains(&line))
++                    && span["line_end"]
++                        .as_u64()
++                        .is_some_and(|line| (first..last).contains(&line))
++                    && (file == Some(script)
++                        || file.is_some_and(|file| file == Path::new("current.rs")))
++            })
++        });
++        anyhow::ensure!(
++            manifest == Some(script)
++                && target == Some(script)
++                && package.starts_with("path+file:")
++                && package.ends_with("/current.rs#current@0.0.0")
++                && matches!(code, Some("E0425" | "E0599"))
++                && focused_span,
++            "compiler error did not identify unresolved API use in the current witness"
++        );
++        anyhow::ensure!(
++            rejection.replace(msg.clone()).is_none(),
++            "multiple errors in the current witness"
++        );
++    }
++    rejection.context("current witness emitted no intended compiler rejection")
+ }
+ 
+ pub(super) fn write_execution_logs(
+@@ -486,11 +630,22 @@
+             // directly in the manifest by recording lockfile paths only when the
+             // files actually exist, and by making the reproduction command
+             // prefer the locked variant only in that case.
+-            let baseline_lockfile_path = lockfile_path_if_present(
+-                &final_artifact_dir,
+-                &artifact_dir,
+-                "baseline-lockfile/Cargo.lock",
+-            );
++            let locked = artifact
++                .execution_config
++                .as_ref()
++                .is_some_and(|config| config.locked_baseline);
++            let verified = final_artifact_dir
++                .join("baseline-lockfile/locked-baseline-readback.json")
++                .is_file();
++            let baseline_lockfile_path = if !locked || verified {
++                lockfile_path_if_present(
++                    &final_artifact_dir,
++                    &artifact_dir,
++                    "baseline-lockfile/Cargo.lock",
++                )
++            } else {
++                None
++            };
+             let current_lockfile_path = lockfile_path_if_present(
+                 &final_artifact_dir,
+                 &artifact_dir,
+@@ -532,23 +687,41 @@
+                 effective_rustflags: effective_rustflags.as_ref().map(|x| x.to_string()),
+                 baseline_lockfile_path: baseline_lockfile_path.clone(),
+                 current_lockfile_path: current_lockfile_path.clone(),
+-                baseline_internal_command: has_baseline_script.then(|| {
+-                    render_command(
+-                        INTERNAL_DRIVER,
+-                        &baseline_path,
+-                        build_target,
+-                        effective_rustflags.as_deref(),
+-                    )
+-                }),
++                baseline_internal_command: if locked {
++                    baseline_lockfile_path.as_deref().map(|path| {
++                        render_locked_command(
++                            INTERNAL_DRIVER,
++                            &baseline_path,
++                            path,
++                            build_target,
++                            effective_rustflags.as_deref(),
++                        )
++                    })
++                } else {
++                    has_baseline_script.then(|| {
++                        render_command(
++                            INTERNAL_DRIVER,
++                            &baseline_path,
++                            build_target,
++                            effective_rustflags.as_deref(),
++                        )
++                    })
++                },
+                 current_internal_command: has_current_script.then(|| {
+                     render_command(
+-                        INTERNAL_DRIVER,
++                        if locked {
++                            "RUSTC_BOOTSTRAP=1 cargo -Zscript check --message-format=json"
++                        } else {
++                            INTERNAL_DRIVER
++                        },
+                         &current_path,
+                         build_target,
+                         effective_rustflags.as_deref(),
+                     )
+                 }),
+-                baseline_reproduction_command: has_baseline_script.then(|| {
++                baseline_reproduction_command: (has_baseline_script
++                    && (!locked || baseline_lockfile_path.is_some()))
++                .then(|| {
+                     render_reproduction_command(
+                         &baseline_path,
+                         baseline_lockfile_path.as_deref(),
+@@ -556,7 +729,7 @@
+                         effective_rustflags.as_deref(),
+                     )
+                 }),
+-                current_reproduction_command: has_current_script.then(|| {
++                current_reproduction_command: (has_current_script && !locked).then(|| {
+                     render_reproduction_command(
+                         &current_path,
+                         current_lockfile_path.as_deref(),
+@@ -634,13 +807,27 @@
+     build_target: Option<&str>,
+     rustflags: Option<&str>,
+ ) -> String {
++    render_locked_command(
++        "cargo +nightly -Zscript -Zlockfile-path check",
++        script_path,
++        lockfile_path,
++        build_target,
++        rustflags,
++    )
++}
++
++fn render_locked_command(
++    driver: &str,
++    script_path: &Path,
++    lockfile_path: &str,
++    build_target: Option<&str>,
++    rustflags: Option<&str>,
++) -> String {
+     let mut parts = Vec::new();
+     if let Some(rustflags) = rustflags {
+         parts.push(format!("RUSTFLAGS={}", shell_quote(rustflags)));
+     }
+-    parts.push(String::from(
+-        "cargo +nightly -Zscript -Zlockfile-path check",
+-    ));
++    parts.push(driver.to_owned());
+     parts.push(String::from("--manifest-path"));
+     parts.push(shell_quote(&script_path.to_string_lossy()));
+     parts.push(String::from("--config"));
+@@ -780,7 +967,7 @@
+     );
+ }
+ 
+-fn lockfile_config_arg(lockfile_path: &Path) -> String {
++pub(crate) fn lockfile_config_arg(lockfile_path: &Path) -> String {
+     format!(
+         "resolver.lockfile-path={}",
+         toml::Value::String(lockfile_path.to_string_lossy().into_owned()),
+--- a/src/witness_gen/mod.rs
++++ b/src/witness_gen/mod.rs
+@@ -16,6 +16,7 @@
+ use crate::{GlobalConfig, SemverQuery, WitnessGeneration, WitnessStatistics};
+ 
+ mod artifacts;
++pub(crate) use artifacts::lockfile_config_arg;
+ mod script;
+ #[cfg(test)]
+ mod test_support;
+@@ -85,6 +86,9 @@
+         Ok(WitnessExecutionConfig {
+             build_target,
+             rustflags: effective_witness_rustflags(request_for_flags)?,
++            locked_baseline: self
++                .baseline
++                .is_some_and(|request| request.locked_baseline.is_some()),
+         })
+     }
+ }
+@@ -209,6 +213,7 @@
+ struct WitnessExecutionConfig {
+     build_target: Option<String>,
+     rustflags: Option<String>,
++    locked_baseline: bool,
+ }
+ 
+ struct WitnessEvaluation<'a> {
+@@ -225,6 +230,7 @@
+     run_id: &'a str,
+     execution_config: WitnessExecutionConfig,
+     generated_script: GeneratedWitnessScript,
++    locked_baseline: Option<&'a crate::data_generation::LockedBaseline>,
+ }
+ 
+ /// Runs the witness query of a given [`WitnessQuery`] over a given lint query match, and merges
+@@ -478,7 +484,13 @@
+                     },
+                 )?;
+ 
+-                let _ = maybe_write_script_lockfiles(&final_artifact_dir);
++                if !artifact
++                    .execution_config
++                    .as_ref()
++                    .is_some_and(|config| config.locked_baseline)
++                {
++                    let _ = maybe_write_script_lockfiles(&final_artifact_dir);
++                }
+             }
+         }
+ 
+@@ -588,6 +600,9 @@
+             run_id: &run_id,
+             execution_config,
+             generated_script,
++            locked_baseline: witness_data
++                .baseline
++                .and_then(|request| request.locked_baseline.as_ref()),
+         },
+         evaluation,
+     )
+@@ -618,12 +633,13 @@
+         );
+     }
+ 
+-    let baseline_execution = execute_script(
++    let baseline_execution = artifacts::execute_script_with_lock(
+         temp_run_root(run.witness_target_dir, run.run_id),
+         run.temp_artifact_dir,
+         &run.execution_config,
+         "baseline",
+         "baseline.rs",
++        run.locked_baseline,
+     );
+     let current_execution = execute_script(
+         temp_run_root(run.witness_target_dir, run.run_id),
+--- a/src/witness_gen/tests.rs
++++ b/src/witness_gen/tests.rs
+@@ -201,10 +201,12 @@
+     let outcome = evaluate_generated_witness(
+         &mut config,
+         GeneratedWitnessRun {
++            locked_baseline: None,
+             temp_artifact_dir: &temp_artifact_dir,
+             witness_target_dir: witness_data.target_dir.as_path(),
+             run_id: &run_id,
+             execution_config: WitnessExecutionConfig {
++                locked_baseline: false,
+                 build_target: None,
+                 rustflags: Some("--cfg custom".to_owned()),
+             },
+@@ -361,6 +363,7 @@
+         temp_workspace_root,
+         &artifact_dir,
+         &WitnessExecutionConfig {
++            locked_baseline: false,
+             build_target: None,
+             rustflags: Some("-Dwarnings".to_owned()),
+         },
+@@ -433,6 +436,7 @@
+         temp_workspace_root,
+         &artifact_dir,
+         &WitnessExecutionConfig {
++            locked_baseline: false,
+             build_target: None,
+             rustflags: Some("-Dwarnings".to_owned()),
+         },
+@@ -613,6 +617,7 @@
+             baseline_exit_code: Some(0),
+             current_exit_code: Some(0),
+             execution_config: Some(WitnessExecutionConfig {
++                locked_baseline: false,
+                 build_target: Some("wasm32-unknown-unknown".to_owned()),
+                 rustflags: Some("--cfg custom".to_owned()),
+             }),
+@@ -782,6 +787,7 @@
+             baseline_exit_code: Some(0),
+             current_exit_code: Some(0),
+             execution_config: Some(WitnessExecutionConfig {
++                locked_baseline: false,
+                 build_target: Some("wasm32-unknown-unknown".to_owned()),
+                 rustflags: Some("--cfg custom".to_owned()),
+             }),
+@@ -839,6 +845,7 @@
+             baseline_exit_code: None,
+             current_exit_code: None,
+             execution_config: Some(WitnessExecutionConfig {
++                locked_baseline: false,
+                 build_target: None,
+                 rustflags: None,
+             }),
+@@ -881,3 +888,172 @@
+         );
+     }
+ }
++
++#[test]
++fn required_witness_uses_locked_baseline_and_fresh_current() {
++    for present in [false, true] {
++        let temp_dir = TempDir::new("cargo-semver-checks-locked-witness");
++        let body = "pub fn removed() {}";
++        let baseline = make_local_manifest(
++            &temp_dir,
++            "baseline",
++            "demo-package",
++            Some("renamed_lib"),
++            "",
++            body,
++        );
++        let current = make_local_manifest(
++            &temp_dir,
++            "current",
++            "demo-package",
++            Some("renamed_lib"),
++            "",
++            if present { body } else { "" },
++        );
++        let lock = "version = 4\n\n[[package]]\nname = \"demo-package\"\nversion = \"1.2.3\"\n";
++        let path = baseline.path.with_file_name("Cargo.lock");
++        write_file(&path, lock);
++        let digest = crate::data_generation::LockedBaseline::sha256(lock.as_bytes());
++        let target = Some(crate::data_generation::LOCKED_BASELINE_TARGET);
++        let mut baseline_request = make_request_with_settings(&baseline, true, true, &[], target);
++        baseline_request.locked_baseline =
++            Some(crate::data_generation::LockedBaseline::read(&baseline.path, &digest).unwrap());
++        let current_request = make_request_with_settings(&current, false, true, &[], target);
++        let (report, lints, _) = run_witness_with_requests(
++            WitnessPurpose::RequiredForCorrectness,
++            false,
++            "demo-package",
++            &baseline_request,
++            &current_request,
++            temp_dir.path().join("target"),
++            RustdocIndexingMode::Ordinary,
++        );
++        assert_eq!(report.manifest_summary.required_witness_errors, 0);
++        assert_eq!(lints[0].query_results.len(), usize::from(!present));
++        assert_eq!(
++            report.manifest_summary.confirmed_breaking,
++            usize::from(!present)
++        );
++        assert_eq!(
++            report.manifest_summary.not_confirmed_by_witness,
++            usize::from(present)
++        );
++        assert_eq!(fs::read_to_string(path).unwrap(), lock);
++        if present {
++            let artifact = &report.retained_artifacts[0];
++            let lock_dir = artifact.temp_artifact_dir.join("baseline-lockfile");
++            assert!(
++                fs::read_to_string(lock_dir.join("Cargo.lock"))
++                    .unwrap()
++                    .starts_with(lock)
++            );
++            assert!(lock_dir.join("locked-baseline-readback.json").is_file());
++            assert!(!artifact.temp_artifact_dir.join("current-lockfile").exists());
++        } else {
++            assert!(report.retained_artifacts.is_empty());
++        }
++    }
++}
++
++#[test]
++fn locked_witness_rejects_resolution_failure_and_missing_baseline_lock() {
++    let temp_dir = TempDir::new("locked-witness-failures");
++    let baseline = make_local_manifest(
++        &temp_dir,
++        "baseline",
++        "demo-package",
++        Some("renamed_lib"),
++        "",
++        "",
++    );
++    let baseline_source = baseline.path.with_file_name("Cargo.lock");
++    let lock = "version = 4\n\n[[package]]\nname = \"demo-package\"\nversion = \"1.2.3\"\n";
++    write_file(&baseline_source, lock);
++    let baseline_lock = crate::data_generation::LockedBaseline::read(
++        &baseline.path,
++        &crate::data_generation::LockedBaseline::sha256(lock.as_bytes()),
++    )
++    .unwrap();
++    let artifact = temp_dir.path().join("artifacts");
++    write_file(
++        &artifact.join("current.rs"),
++        "#!/usr/bin/env cargo\n---\npackage.edition = \"2024\"\n[dependencies]\nabsent = { path = \"missing\" }\n---\nfn main() {}\n",
++    );
++    let execution = WitnessExecutionConfig {
++        build_target: Some(crate::data_generation::LOCKED_BASELINE_TARGET.to_owned()),
++        locked_baseline: true,
++        rustflags: None,
++    };
++    let failed = execute_script(
++        temp_dir.path().join("temp"),
++        &artifact,
++        &execution,
++        "current",
++        "current.rs",
++    );
++    assert!(
++        failed
++            .unwrap_err()
++            .to_string()
++            .contains("infrastructure failure")
++    );
++    let request = make_request(&baseline, true);
++    let dep = dependency_profile(&request, "renamed_lib").unwrap();
++    let scripts = render_script_variants("renamed_lib", &dep, &dep, "pub fn witness() {}");
++    write_file(&artifact.join("baseline.rs"), &scripts.baseline_rs);
++    fs::remove_file(baseline_source).unwrap();
++    let failed = artifacts::execute_script_with_lock(
++        temp_dir.path().join("temp"),
++        &artifact,
++        &execution,
++        "baseline",
++        "baseline.rs",
++        Some(&baseline_lock),
++    );
++    assert!(
++        failed
++            .unwrap_err()
++            .to_string()
++            .contains("baseline witness preflight")
++    );
++    assert!(
++        !artifact
++            .join("baseline-lockfile/locked-baseline-readback.json")
++            .exists()
++    );
++}
++
++#[test]
++fn locked_projection_rejects_feature_drift_even_when_cargo_accepts_lock() {
++    let temp_dir = TempDir::new("locked-feature-drift");
++    let baseline = make_local_manifest(
++        &temp_dir,
++        "baseline",
++        "demo-package",
++        None,
++        "[features]\nrequired = []\n",
++        "",
++    );
++    let content = "version = 4\n\n[[package]]\nname = \"demo-package\"\nversion = \"1.2.3\"\n";
++    write_file(&baseline.path.with_file_name("Cargo.lock"), content);
++    let baseline = crate::data_generation::LockedBaseline::read(
++        &baseline.path,
++        &crate::data_generation::LockedBaseline::sha256(content.as_bytes()),
++    )
++    .unwrap();
++    let wrapper = temp_dir.path().join("placeholder");
++    let manifest = wrapper.join("Cargo.toml");
++    write_file(
++        &manifest,
++        "[package]\nname = \"placeholder\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\nresolver = \"3\"\n[dependencies]\ndemo-package = { path = \"../baseline\" }\n",
++    );
++    write_file(&wrapper.join("src/lib.rs"), "");
++    let lock = wrapper.join("Cargo.lock");
++    baseline.seed(&lock, "placeholder").unwrap();
++    let failure = baseline.check(&manifest, &lock, false, false).unwrap_err();
++    assert!(
++        failure
++            .to_string()
++            .contains("locked baseline graph or features differ")
++    );
++}

@@ -264,14 +264,21 @@ def verify(
     return executable
 
 
-def install(selection: Selection, destination: Path, cwd: Path) -> dict[str, str]:
+def install(
+    selection: Selection,
+    destination: Path,
+    cwd: Path,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Use exact canonical registry resolution and its lockfile/checksum verification."""
-    reject_overrides(selection, cwd, os.environ)
+    inherited = os.environ if environment is None else environment
+    reject_overrides(selection, cwd, inherited)
     home = safe_cache_directory(destination / selection.package / selection.version)
     # Never inherit registry replacement, tool aliases, or another worktree's target.
     environment = {
         key: value
-        for key, value in os.environ.items()
+        for key, value in inherited.items()
         if not key.startswith("CARGO_") and key not in {"RUSTFLAGS", "RUSTDOCFLAGS"}
     }
     environment.update(CARGO_HOME=str(home), RUSTUP_TOOLCHAIN=selection.rust_channel)
@@ -313,7 +320,7 @@ def install(selection: Selection, destination: Path, cwd: Path) -> dict[str, str
     binary = home / "bin" / selection.package
     if binary.is_symlink():
         raise ContractError("selected Cargo installation must not be an executable symlink")
-    verification = dict(os.environ, CARGO_HOME=str(home), RUSTUP_TOOLCHAIN=selection.rust_channel)
+    verification = dict(inherited, CARGO_HOME=str(home), RUSTUP_TOOLCHAIN=selection.rust_channel)
     verification["PATH"] = str(binary.parent) + os.pathsep + verification.get("PATH", "")
     verify(selection, cwd, verification, binary)
     return {
