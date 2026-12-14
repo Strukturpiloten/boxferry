@@ -48,7 +48,7 @@ features = ["macros", "rt"]
 optional = true
 
 [dev-dependencies]
-serde_json = "1.0.151"
+serde_json = "=1.0.157"
 toml = "=1.2.3"
 
 [features]
