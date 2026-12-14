@@ -986,18 +986,547 @@ class RecoveryTests(unittest.TestCase):
                 self.api, 17, NOW, source_head=H, since=self.original["created_at"]
             )
 
+    def live_handoff(self) -> dict[str, Any]:
+        pull = {
+            "number": 17,
+            "state": "open",
+            "draft": False,
+            "mergeable": True,
+            "merge_commit_sha": N,
+            "user": {"login": "renovate[bot]", "type": "Bot"},
+            "base": {"ref": "main", "repo": {"full_name": REPOSITORY}, "sha": P},
+            "head": {"ref": "renovate/dependency", "repo": {"full_name": REPOSITORY}, "sha": H},
+        }
+        self.api.responses["pulls/17"] = pull
+        self.api.responses["git/ref/heads/main"] = {
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": B},
+        }
+        for parent in (B, H):
+            self.api.responses[f"compare/{parent}...{N}"] = {
+                "status": "ahead",
+                "merge_base_commit": {"sha": parent},
+            }
+        return pull
+
     def test_handoff_only_applies_one_fixed_label_and_never_claims_ci_success(self) -> None:
+        self.live_handoff()
         with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
             previous = self.prepared()
+            self.assertEqual(self.effects(), [])
+            (reservation,) = self.reservations.values()
+            self.assertEqual(reservation["phase"], "prepared")
+            self.recover(previous)
+            self.assertEqual(reservation["phase"], "attempted")
             self.recover(previous)
         self.assertEqual(self.effects(), [("issues/17/labels", {"labels": ["rebase"]})])
         self.assertNotIn(H, self.reports)
-        self.assertFalse(
-            any(
-                path.startswith("statuses/") and data.get("context") == "Required CI"
-                for path, data in self.api.posts
-            )
+        self.assertFalse(any(data.get("context") == "Required CI" for _, data in self.api.posts))
+
+    def test_nonowners_never_prepare_handoff_or_replace_existing_evidence(self) -> None:
+        for field, value in (
+            ("draft", True),
+            ("user", {"login": "renovate[bot]", "type": "User"}),
+            ("user", {"login": "another[bot]", "type": "Bot"}),
+            ("head", {"sha": H, "ref": "feature", "repo": {"full_name": REPOSITORY}}),
+            ("head", {"sha": H, "ref": "renovate/dependency", "repo": {"full_name": "Fork/lens"}}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                pull = self.live_handoff()
+                with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+                    pull[field] = value
+                    self.recover()
+                    self.assertEqual((self.reservations, self.api.posts), ({}, []))
+                    self.assertEqual(self.reports, {N: passing(CANDIDATE)})
+
+                    pull = self.live_handoff()
+                    previous = self.prepared()
+                    pull[field] = value
+                    evidence = deepcopy((self.reservations, self.reports, self.api.posts))
+                    self.recover(previous)
+                    self.assertEqual((self.reservations, self.reports, self.api.posts), evidence)
+                    self.assertFalse(subject.spent_reservation(self.reservations, 50, CANDIDATE))
+
+    def test_handoff_rereads_ownership_after_label_history_before_effect(self) -> None:
+        for field, value in (
+            ("draft", True),
+            ("user", {"login": "Maintainer", "type": "User"}),
+            ("head", {"sha": H, "ref": "feature", "repo": {"full_name": REPOSITORY}}),
+            ("head", {"sha": H, "ref": "renovate/renamed", "repo": {"full_name": REPOSITORY}}),
+            ("head", {"sha": H, "ref": "renovate/dependency", "repo": {"full_name": "Fork/lens"}}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                self.live_handoff()
+
+                def drift(
+                    method: str,
+                    path: str,
+                    data: dict[str, Any] | None = None,
+                    *,
+                    change: tuple[str, object] = (field, value),
+                ) -> object:
+                    result = API.request(self.api, method, path, data)
+                    key, new_value = change
+                    self.api.responses["pulls/17"][key] = new_value
+                    return result
+
+                with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+                    previous = self.prepared()
+                    evidence = deepcopy((self.reservations, self.reports))
+                    with patch.object(self.api, "request", side_effect=drift) as history:
+                        self.recover(previous)
+                    history.assert_called_once()
+                    self.assertEqual((self.reservations, self.reports), evidence)
+                    self.assertEqual(self.effects(), [])
+                    self.assertEqual(
+                        [path for path, _ in self.api.posts], [f"statuses/{OLD_MERGE}"] * 2
+                    )
+                    self.assertFalse(subject.spent_reservation(self.reservations, 50, CANDIDATE))
+
+    def test_handoff_draft_drift_during_discovery_or_status_refuses_preparation(self) -> None:
+        for during_discovery in (True, False):
+            with self.subTest(during_discovery=during_discovery):
+                self.setUp()
+                self.live_handoff()
+
+                def items(path: str, *, change: bool = during_discovery) -> list[dict[str, Any]]:
+                    if change and path == f"commits/{OLD_MERGE}/statuses?per_page=100":
+                        self.api.responses["pulls/17"]["draft"] = True
+                    return API.items(self.api, path)
+
+                def post(
+                    path: str, data: dict[str, Any], *, change: bool = not during_discovery
+                ) -> None:
+                    API.post(self.api, path, data)
+                    if change and path == f"statuses/{OLD_MERGE}":
+                        self.api.responses["pulls/17"]["draft"] = True
+
+                with (
+                    patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)),
+                    patch.object(self.api, "items", side_effect=items),
+                    patch.object(self.api, "post", side_effect=post),
+                ):
+                    self.recover()
+                self.assertEqual(self.reservations, {})
+                self.assertEqual(self.effects(), [])
+                if during_discovery:
+                    self.assertEqual(self.api.posts, [])
+                    self.assertNotIn(OLD_MERGE, self.reports)
+                else:
+                    self.assertEqual(
+                        [path for path, _ in self.api.posts], [f"statuses/{OLD_MERGE}"]
+                    )
+                    self.assertIn(OLD_MERGE, self.reports)
+
+    def test_handoff_status_failure_suspends_before_label(self) -> None:
+        self.live_handoff()
+        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+            previous = self.prepared()
+            prior_report = deepcopy(self.reports[OLD_MERGE])
+            with (
+                patch.object(self.api, "post", side_effect=core.EligibilityError("status refused")),
+                self.assertRaisesRegex(subject.RecoveryRefused, "status refused"),
+            ):
+                self.recover(previous)
+            self.recover(previous)
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.reports[OLD_MERGE], prior_report)
+        (reservation,) = self.reservations.values()
+        self.assertEqual(reservation["phase"], "suspended")
+
+    def test_handoff_suspends_changed_or_unavailable_graph_even_with_owner_exclusion(self) -> None:
+        for fault in (
+            "target",
+            "merge",
+            "target-and-merge",
+            "source",
+            "transport",
+            "timeout",
+            "missing-draft",
+        ):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.assert_handoff_suspends(fault)
+
+    def assert_handoff_suspends(self, fault: str) -> None:
+        pull = self.live_handoff()
+        next_base, next_merge, next_head = ("7" * 40, "8" * 40, "9" * 40)
+        self.api.responses[f"compare/{next_base}...{N}"] = {
+            "status": "diverged",
+            "merge_base_commit": {"sha": B},
+        }
+        for parent in (B, next_base, H, next_head):
+            self.api.responses[f"compare/{parent}...{next_merge}"] = {
+                "status": "ahead",
+                "merge_base_commit": {"sha": parent},
+            }
+        fail_next_read = False
+
+        def drift(method: str, path: str, data: dict[str, Any] | None = None) -> object:
+            nonlocal fail_next_read
+            result = API.request(self.api, method, path, data)
+            if fault in {"target", "target-and-merge"}:
+                self.api.responses["git/ref/heads/main"]["object"]["sha"] = next_base
+            if fault in {"merge", "target-and-merge", "source"}:
+                pull["merge_commit_sha"] = next_merge
+            if fault == "source":
+                pull["head"]["sha"] = next_head
+            if fault == "missing-draft":
+                del pull["draft"]
+            elif fault != "merge":
+                pull["draft"] = True
+            fail_next_read = True
+            return result
+
+        def get(path: str) -> dict[str, Any]:
+            nonlocal fail_next_read
+            if fail_next_read and path == "pulls/17":
+                fail_next_read = False
+                # A subsequent read could see draft metadata but cannot erase this result.
+                if fault == "transport":
+                    raise core.ServiceUnavailable("fixture PR unavailable")
+                if fault == "timeout":
+                    raise core.ProofDeadline("fixture proof deadline exhausted")
+            return API.get(self.api, path)
+
+        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+            previous = self.prepared()
+            with (
+                patch.object(self.api, "request", side_effect=drift),
+                patch.object(self.api, "get", side_effect=get),
+            ):
+                self.recover(previous)
+            self.recover(previous)
+        self.assertIn(OLD_MERGE, self.reports)
+        self.assertEqual(self.effects(), [])
+        (reservation,) = self.reservations.values()
+        self.assertEqual(reservation["phase"], "suspended")
+        expected_reason = {
+            "target": "not an ancestor",
+            "transport": "fixture PR unavailable",
+            "timeout": "fixture proof deadline exhausted",
+            "missing-draft": "ownership metadata",
+        }.get(fault, "tested graph changed")
+        self.assertIn(expected_reason, reservation["reason"])
+
+    def test_live_rebase_requires_target_after_final_owner_response(self) -> None:
+        for fault in ("stable", "excluded", "moved", "excluded-moved", "unavailable"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.assert_final_rebase_read(fault)
+
+    def assert_final_rebase_read(self, fault: str) -> None:
+        self.live_handoff()
+        target = "git/ref/heads/main"
+        reads = []
+        owner_returned = False
+
+        def get(path: str) -> dict[str, Any]:
+            nonlocal owner_returned
+            reads.append(path)
+            if owner_returned and path == target and fault == "unavailable":
+                raise core.ServiceUnavailable("fixture final protected target unavailable")
+            response = API.get(self.api, path)
+            # The live resolver reads the PR twice, then the owner guard reads it again.
+            if path == "pulls/17" and reads.count(path) == 3:
+                owner_returned = True
+                if fault.endswith("moved"):
+                    self.api.responses[target]["object"]["sha"] = "9" * 40
+                if fault.startswith("excluded"):
+                    response["draft"] = True
+            return response
+
+        with patch.object(self.api, "get", side_effect=get):
+            if fault == "stable":
+                subject.require_live_rebase(self.api, CANDIDATE, "main")
+            elif fault == "excluded":
+                with self.assertRaises(subject.RebaseOwnerRefused):
+                    subject.require_live_rebase(self.api, CANDIDATE, "main")
+            elif fault == "unavailable":
+                with self.assertRaisesRegex(core.ServiceUnavailable, "final protected target"):
+                    subject.require_live_rebase(self.api, CANDIDATE, "main")
+            else:
+                with self.assertRaisesRegex(subject.RecoveryRefused, "protected target changed"):
+                    subject.require_live_rebase(self.api, CANDIDATE, "main")
+        self.assertEqual(reads[-2:], ["pulls/17", target])
+        self.assertEqual(reads.count(target), 3)
+
+    def test_hinted_refuses_target_movement_during_owner_read(self) -> None:
+        for blocked_phase in ("status", "preparation", "label"):
+            with self.subTest(blocked_phase=blocked_phase):
+                self.setUp()
+                self.assert_hinted_blocks_ordered_movement(blocked_phase)
+
+    def assert_hinted_blocks_ordered_movement(self, blocked_phase: str) -> None:
+        self.live_handoff()
+        target = "git/ref/heads/main"
+        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+            previous = self.prepared() if blocked_phase == "label" else None
+            checks = 0
+            move_after = {"status": 1, "preparation": 2, "label": 3}[blocked_phase]
+            owner_read = False
+            reproof = subject.require_live_rebase
+            verify_owner = subject.require_rebase_owner
+
+            def check(
+                api: core.GitHub,
+                candidate: core.Candidate,
+                branch: str,
+                *,
+                source_ref: str | None = None,
+            ) -> None:
+                nonlocal checks
+                checks += 1
+                reproof(api, candidate, branch, source_ref=source_ref)
+
+            def owner(
+                api: core.GitHub,
+                candidate: core.Candidate,
+                branch: str,
+                *,
+                source_ref: str | None = None,
+                observed_author: tuple[str, str] | None = None,
+            ) -> str:
+                nonlocal owner_read
+                owner_read = checks == move_after
+                return verify_owner(
+                    api,
+                    candidate,
+                    branch,
+                    source_ref=source_ref,
+                    observed_author=observed_author,
+                )
+
+            def get(path: str) -> dict[str, Any]:
+                response = API.get(self.api, path)
+                if owner_read and path == "pulls/17":
+                    self.api.responses[target]["object"]["sha"] = "9" * 40
+                return response
+
+            with (
+                patch.object(subject, "require_live_rebase", side_effect=check),
+                patch.object(subject, "require_rebase_owner", side_effect=owner),
+                patch.object(self.api, "get", side_effect=get),
+            ):
+                if blocked_phase == "label":
+                    self.recover(previous)
+                else:
+                    with self.assertRaisesRegex(
+                        subject.RecoveryRefused, "protected target changed"
+                    ):
+                        self.recover(previous)
+            self.assertEqual(checks, move_after)
+        self.assertEqual(self.effects(), [])
+        if blocked_phase == "label":
+            (reservation,) = self.reservations.values()
+            self.assertEqual(reservation["phase"], "suspended")
+            self.assertIn("protected target changed", reservation["reason"])
+        else:
+            self.assertEqual(self.reservations, {})
+        self.assertEqual(OLD_MERGE in self.reports, blocked_phase != "status")
+        self.assertEqual(
+            len(self.api.posts), {"status": 0, "preparation": 1, "label": 2}[blocked_phase]
         )
+
+    def test_handoff_ambiguous_label_and_reconciliation_failure_keep_one_use_state(self) -> None:
+        self.live_handoff()
+        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+            previous = self.prepared()
+            self.api.fail_post = True
+
+            def items(path: str) -> list[dict[str, Any]]:
+                if path == "issues/17/labels?per_page=100" and self.effects():
+                    raise core.EligibilityError("label reconciliation unavailable")
+                return API.items(self.api, path)
+
+            with patch.object(self.api, "items", side_effect=items):
+                self.recover(previous)
+            self.api.fail_post = False
+            self.recover(previous)
+        self.assertEqual(self.effects(), [("issues/17/labels", {"labels": ["rebase"]})])
+        (reservation,) = self.reservations.values()
+        self.assertEqual(reservation["phase"], "uncertain")
+        self.assertNotIn("observed_labels", reservation)
+        self.assertIn(OLD_MERGE, self.reports)
+        self.assertEqual(
+            [path for path, _ in self.api.posts][-2:],
+            [
+                f"statuses/{OLD_MERGE}",
+                "issues/17/labels",
+            ],
+        )
+
+    def handoff_callback(self) -> None:
+        self.api.responses[""] = {"default_branch": "main"}
+        self.api.responses[f"compare/{B}...main"] = {"status": "identical"}
+        self.api.responses[f"actions/workflows/ci.yml/runs?head_sha={H}&per_page=20"] = {
+            "workflow_runs": [self.original],
+        }
+        self.api.responses["actions/runs/100"] = {
+            **self.original,
+            "id": 100,
+            "run_number": 100,
+            "event": "workflow_run",
+            "path": core.WORKFLOW_PATH,
+            "head_branch": "main",
+            "head_sha": B,
+            "status": "in_progress",
+            "conclusion": None,
+            "created_at": NOW.isoformat(),
+            "referenced_workflows": [{"path": f"{core.SHARED_WORKFLOW_PATH}@{C}", "sha": C}],
+        }
+        # A real older-base policy transition under the same reader can publish a
+        # historical status, so this fixture can detect both unwanted writes.
+        manifest = core.file_bytes(self.api, ".github/automation.json", P)
+        assert manifest is not None
+        self.api.files(
+            B,
+            {
+                ".github/workflows/ci.yml": CALLER,
+                ".github/automation.json": manifest,
+                "scripts/validation-policy.json": b'{"schema": 1, "changed": true}',
+            },
+        )
+
+    def test_human_callback_falls_back_to_live_receipt_without_handoff(self) -> None:
+        pull = self.live_handoff()
+        pull["user"] = {"login": "Maintainer", "type": "User"}
+        pull["head"]["ref"] = "update/dependency"
+        self.handoff_callback()
+        self.assertIsNone(subject.probe_retained(self.api, 17, "main", run=self.original))
+        candidate = core.pr_candidate(self.api, 17)
+        self.assertEqual(candidate.actor_type, "User")
+        self.assertEqual(subject.graph_proof(self.api, self.original, candidate, C)[1], "handoff")
+
+        def evaluate(
+            api: core.GitHub, tested: core.Candidate, state: dict[str, Any], now: datetime
+        ) -> dict[str, Any]:
+            return {**passing(tested), "state": state}
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(core, "evaluate", side_effect=evaluate),
+            patch.object(
+                subject,
+                "service_context",
+                return_value=subject.ServiceContext(
+                    None,
+                    {
+                        "protocol": 1,
+                        "authority": True,
+                        "fence": None,
+                        "floor": (NOW - timedelta(days=4)).isoformat(),
+                        "service_created_at": NOW.isoformat(),
+                    },
+                    NOW,
+                    100,
+                    1,
+                    True,
+                    False,
+                ),
+            ),
+        ):
+            payload = core.service(
+                self.api,
+                event_name="workflow_run",
+                event={"workflow_run": {"id": 50}},
+                implementation=C,
+                run_id=100,
+                output=Path(temporary) / "state.json",
+                now=NOW,
+            )
+        self.assertEqual(payload["recoveries"], {})
+        self.assertEqual(payload["infrastructure_errors"], [])
+        self.assertEqual(payload["reports"], {N: passing(candidate)})
+        self.assertEqual([path for path, _ in self.api.posts], [f"statuses/{N}"])
+        self.assertEqual(self.effects(), [])
+        complete_receipt(self.api, payload["reports"])
+        self.assertEqual(
+            core.candidate_receipt(self.api, N, C, "main", NOW, expected_base_sha=B),
+            passing(candidate),
+        )
+        self.assertIsNone(core.candidate_receipt(self.api, N, C, "main", NOW, expected_base_sha=P))
+
+    def test_service_retains_historical_observations_and_unrecorded_refusal(self) -> None:
+        self.live_handoff()
+        self.handoff_callback()
+        original_seen = "1" * 64
+        live_seen = "2" * 64
+        old_seen = "3" * 64
+        prior = install_continuing_checkpoint(self.api)
+        prior["dependency_state"]["first_seen"] = {
+            original_seen: (NOW - timedelta(hours=3)).isoformat(),
+        }
+        published_history = False
+
+        def evaluate(
+            api: core.GitHub, tested: core.Candidate, state: dict[str, Any], now: datetime
+        ) -> dict[str, Any]:
+            new_state = deepcopy(state)
+            new_state["first_seen"][old_seen if tested.head == OLD_MERGE else live_seen] = (
+                now.isoformat()
+            )
+            return {**passing(tested), "state": new_state}
+
+        def post(path: str, data: dict[str, Any]) -> None:
+            nonlocal published_history
+            API.post(self.api, path, data)
+            if path == f"statuses/{OLD_MERGE}":
+                published_history = True
+
+        def get(path: str) -> dict[str, Any]:
+            if published_history and path == "pulls/17":
+                raise core.ServiceUnavailable("final live PR proof unavailable")
+            return API.get(self.api, path)
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(core, "evaluate", side_effect=evaluate),
+            patch.object(core, "previous_state", return_value=prior),
+            patch.object(
+                subject,
+                "service_context",
+                return_value=subject.ServiceContext(
+                    prior, prior["recovery_frontier"], NOW, 100, 1, True, False
+                ),
+            ),
+            patch.object(self.api, "post", side_effect=post),
+            patch.object(self.api, "get", side_effect=get),
+        ):
+            output = Path(temporary) / "state.json"
+            payload = core.service(
+                self.api,
+                event_name="workflow_run",
+                event={"workflow_run": {"id": 50}},
+                implementation=C,
+                run_id=100,
+                output=output,
+                now=NOW,
+            )
+            self.assertEqual(json.loads(output.read_text()), payload)
+        self.assertEqual(set(payload["reports"]), {N, OLD_MERGE})
+        self.assertEqual(
+            set(payload["dependency_state"]["first_seen"]),
+            {
+                original_seen,
+                live_seen,
+                old_seen,
+            },
+        )
+        self.assertEqual(set(prior["dependency_state"]["first_seen"]), {original_seen})
+        self.assertEqual(payload["recoveries"], {})
+        self.assertEqual(
+            payload["infrastructure_errors"],
+            [
+                "PR 17: older-base recovery refused: final live PR proof unavailable",
+            ],
+        )
+        self.assertEqual(
+            [path for path, _ in self.api.posts], [f"statuses/{N}", f"statuses/{OLD_MERGE}"]
+        )
+        self.assertEqual(self.effects(), [])
 
     def test_fixed_reader_closure_includes_recovery_and_refuses_missing_or_changed_code(
         self,
@@ -1384,6 +1913,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.reservations, {})
 
     def test_real_authority_transition_uses_fixed_label_without_old_a_receipt(self) -> None:
+        self.live_handoff()
         old_authority = "7" * 40
         self.original["referenced_workflows"] = [
             {
@@ -1412,6 +1942,7 @@ class RecoveryTests(unittest.TestCase):
         previous = self.prepared()
         self.recover(previous)
         self.assertEqual(self.effects(), [("issues/17/labels", {"labels": ["rebase"]})])
+        self.assertFalse(any(path == f"statuses/{OLD_MERGE}" for path, _ in self.api.posts))
         self.assertTrue(
             all(
                 path != f"statuses/{H}" and data.get("context") != "Required CI"

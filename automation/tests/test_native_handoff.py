@@ -56,6 +56,10 @@ class NativeHandoffTests(unittest.TestCase):
                 "repo": {"full_name": REPOSITORY},
             },
         }
+        self.api.responses["git/ref/heads/main"] = {
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": B},
+        }
         self.native = json.loads(
             (ROOT / "automation/tests/fixtures/native-box-caller.json").read_text()
         )["caller"].encode()
@@ -210,6 +214,24 @@ class NativeHandoffTests(unittest.TestCase):
         self.assertEqual(entry["phase"], "attempted")
         self.invoke(previous)
         self.assertEqual(len(self.api.posts), 1)
+
+    def test_missing_protected_target_ref_refuses_handoff(self) -> None:
+        for has_preparation in (False, True):
+            with self.subTest(has_preparation=has_preparation):
+                self.setUp()
+                previous = self.prepared() if has_preparation else None
+                path = "git/ref/heads/main"
+                del self.api.responses[path]
+                with self.assertRaisesRegex(subject.RecoveryRefused, path) as refused:
+                    self.invoke(previous)
+                self.assertIsInstance(refused.exception.__cause__, core.MissingResource)
+                self.assertEqual(self.api.posts, [])
+                if has_preparation:
+                    (reservation,) = self.reservations.values()
+                    self.assertEqual(reservation["phase"], "suspended")
+                    self.assertEqual(reservation["reason"], path)
+                else:
+                    self.assertEqual(self.reservations, {})
 
     def test_present_legacy_manifest_is_not_interpreted_as_original_authority(self) -> None:
         self.old_manifest = b"opaque native-era manifest evidence\n"
@@ -501,7 +523,8 @@ class NativeHandoffTests(unittest.TestCase):
             "parents": [{"sha": newer_base}, {"sha": H}],
         }
         self.api.responses["pulls/17"]["merge_commit_sha"] = newer_candidate
-        self.api.responses["pulls/17"]["base"]["sha"] = newer_base
+        # The PR's event base stays at B while the protected target advances.
+        self.api.responses["git/ref/heads/main"]["object"]["sha"] = newer_base
         self.invoke(previous)
         self.assertEqual(self.api.posts, [])
         self.assertEqual(set(self.reservations), {original_key})
