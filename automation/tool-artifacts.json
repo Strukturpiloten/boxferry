@@ -20,8 +20,8 @@
       "filenameTemplate": "tombi-cli-{version}-x86_64-unknown-linux-musl.tar.gz",
       "memberTemplate": "tombi-cli-{version}-x86_64-unknown-linux-musl/tombi",
       "archive": "tar.gz",
-      "currentVersion": "v1.4.1",
-      "sha256": "9aa69eb3e75a4a22a961b8a1c8cc44e4f81328ce25ad5b10d151be1a09faa88d"
+      "currentVersion": "v1.12.0",
+      "sha256": "54dc0e8041b5e0cf4e8ad51687789a88c251cc478f299899bf0d2a2a7dc9b474"
     },
     {
       "tool": "tombi",
@@ -30,8 +30,8 @@
       "filenameTemplate": "tombi-cli-{version}-aarch64-unknown-linux-musl.tar.gz",
       "memberTemplate": "tombi-cli-{version}-aarch64-unknown-linux-musl/tombi",
       "archive": "tar.gz",
-      "currentVersion": "v1.4.1",
-      "sha256": "21f51d092597053266e0ed051082743b5956b6de2f0db1cecce78e0eb29165e5"
+      "currentVersion": "v1.12.0",
+      "sha256": "cddbe3a4cf0ca32e1ad92041d5db28f27feb4403c784aca53e25bae5245179b3"
     },
     {
       "tool": "shfmt",
@@ -40,8 +40,8 @@
       "filenameTemplate": "shfmt_v{version}_linux_amd64",
       "memberTemplate": null,
       "archive": "binary",
-      "currentVersion": "v3.13.1",
-      "sha256": "fb096c5d1ac6beabbdbaa2874d025badb03ee07929f0c9ff67563ce8c75398b1"
+      "currentVersion": "v3.15.0",
+      "sha256": "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41"
     },
     {
       "tool": "shfmt",
@@ -50,8 +50,8 @@
       "filenameTemplate": "shfmt_v{version}_linux_arm64",
       "memberTemplate": null,
       "archive": "binary",
-      "currentVersion": "v3.13.1",
-      "sha256": "32d92acaa5cd8abb29fc49dac123dc412442d5713967819d8af2c29f1b3857c7"
+      "currentVersion": "v3.15.0",
+      "sha256": "80d76b688845a088c186a33842ab92678de473535e8c4a52a8777d0c69bd435a"
     },
     {
       "tool": "shellcheck",
@@ -60,8 +60,8 @@
       "filenameTemplate": "shellcheck-v{version}.linux.x86_64.tar.xz",
       "memberTemplate": "shellcheck-v{version}/shellcheck",
       "archive": "tar.xz",
-      "currentVersion": "v0.11.0",
-      "sha256": "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+      "currentVersion": "v0.12.0",
+      "sha256": "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
     },
     {
       "tool": "shellcheck",
@@ -70,8 +70,8 @@
       "filenameTemplate": "shellcheck-v{version}.linux.aarch64.tar.xz",
       "memberTemplate": "shellcheck-v{version}/shellcheck",
       "archive": "tar.xz",
-      "currentVersion": "v0.11.0",
-      "sha256": "12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588"
+      "currentVersion": "v0.12.0",
+      "sha256": "ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491"
     },
     {
       "tool": "hadolint",
@@ -80,8 +80,8 @@
       "filenameTemplate": "hadolint-linux-x86_64",
       "memberTemplate": null,
       "archive": "binary",
-      "currentVersion": "v2.15.1",
-      "sha256": "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507"
+      "currentVersion": "v2.16.1",
+      "sha256": "a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244"
     },
     {
       "tool": "hadolint",
@@ -90,8 +90,8 @@
       "filenameTemplate": "hadolint-linux-arm64",
       "memberTemplate": null,
       "archive": "binary",
-      "currentVersion": "v2.15.1",
-      "sha256": "f6198ef8090f404dbb771abfee086eb8c48ac177f30da7fd3510aca35b344b5d"
+      "currentVersion": "v2.16.1",
+      "sha256": "1456de767eff1cdd566a4a2f73d600f98d9f7af7e010212de98b40a02e02802e"
     },
     {
       "tool": "actionlint",
