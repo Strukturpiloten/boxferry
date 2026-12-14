@@ -2717,6 +2717,7 @@ def service(
         previous = previous_state(api, implementation, default_branch, now, history=history)
     from .recovery import (
         RecoveryRefused,
+        RecoveryRefusedAfterObservation,
         probe_retained,
         recover,
         recover_retained,
@@ -3206,6 +3207,8 @@ def service(
                     context=effect_context,
                 )
             except RecoveryRefused as error:
+                if isinstance(error, RecoveryRefusedAfterObservation):
+                    dependency_state = error.dependency_state
                 errors.append(f"PR {candidate.number}: older-base recovery refused: {error}")
         except (EligibilityError, RecoveryRefused) as error:
             errors.append(f"PR {candidate.number}: {error}")

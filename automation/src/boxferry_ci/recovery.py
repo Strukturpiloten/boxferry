@@ -17,8 +17,9 @@ import tempfile
 import tomllib
 import zipfile
 import zlib
+from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -1814,21 +1815,23 @@ def historical_report(
     implementation: str,
     reader_revision: str,
     branch: str,
+    publish: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     report = core.evaluate(api, historical, state, now)
     state = report.pop("state")
-    publish_historical_report(
-        api,
-        historical,
-        report,
-        service_run,
-        now,
-        implementation,
-        reader_revision,
-        branch,
-        protected_queue_required=False,
-    )
-    reports[historical.head] = report
+    if publish:
+        publish_historical_report(
+            api,
+            historical,
+            report,
+            service_run,
+            now,
+            implementation,
+            reader_revision,
+            branch,
+            protected_queue_required=False,
+        )
+        reports[historical.head] = report
     return report, state
 
 
@@ -1871,7 +1874,7 @@ def historical_pass(
     return None
 
 
-def publish_historical_report(
+def historical_status_run(
     api: core.GitHub,
     candidate: core.Candidate,
     report: dict[str, Any],
@@ -1882,14 +1885,15 @@ def publish_historical_report(
     branch: str,
     *,
     protected_queue_required: bool,
-) -> None:
+) -> int | None:
+    """Select the historical status writer without publishing a status."""
     report["evidence_kind"] = HISTORICAL_REPORT
     if protected_queue_required:
         report["protected_queue_required"] = True
     if reader_revision != implementation:
         # An authority handoff can retain independently evaluated metadata.
         # Publishing it as the original reader's receipt would shadow A.
-        return
+        return None
     scope = core.ordinary_receipt_context(api, candidate.base, reader_revision, candidate.number)
     if scope is not None:
         report["ordinary_receipt_context"] = scope
@@ -1907,8 +1911,126 @@ def publish_historical_report(
             )
         except core.EligibilityError:
             # Keep any usable pass visible while discovery is uncertain.
-            return
-    core.report_status(api, report, receipt.run_id if receipt is not None else service_run)
+            return None
+    return receipt.run_id if receipt is not None else service_run
+
+
+def publish_historical_report(
+    api: core.GitHub,
+    candidate: core.Candidate,
+    report: dict[str, Any],
+    service_run: int,
+    now: datetime,
+    implementation: str,
+    reader_revision: str,
+    branch: str,
+    *,
+    protected_queue_required: bool,
+) -> None:
+    status_run = historical_status_run(
+        api,
+        candidate,
+        report,
+        service_run,
+        now,
+        implementation,
+        reader_revision,
+        branch,
+        protected_queue_required=protected_queue_required,
+    )
+    if status_run is not None:
+        core.report_status(api, report, status_run)
+
+
+class RecoveryRefusedAfterObservation(RecoveryRefused):
+    """Report a refused preparation together with the observations already accepted."""
+
+    def __init__(self, reason: str, dependency_state: dict[str, Any]) -> None:
+        super().__init__(reason)
+        self.dependency_state = dependency_state
+
+
+class RebaseOwnerRefused(RecoveryRefused):
+    """An ownership refusal leaves the existing handoff allowance intact."""
+
+
+def renovate_source_ref(
+    pull: dict[str, Any], repository: str, identity: tuple[str, str, str, str, str]
+) -> str | None:
+    head = pull.get("head")
+    if (
+        identity[3:] != ("renovate[bot]", "Bot")
+        or pull.get("draft") is not False
+        or not isinstance(head, dict)
+        or not isinstance(head.get("repo"), dict)
+        or head["repo"].get("full_name") != repository
+        or not isinstance(head.get("ref"), str)
+        or re.fullmatch(r"renovate/[A-Za-z0-9._/-]+", head["ref"]) is None
+    ):
+        return None
+    return head["ref"]
+
+
+def require_rebase_owner(
+    api: core.GitHub,
+    candidate: core.Candidate,
+    branch: str,
+    *,
+    source_ref: str | None = None,
+    observed_author: tuple[str, str] | None = None,
+) -> str:
+    pull = api.get(f"pulls/{candidate.number}")
+    identity = core.pr_identity(pull, api.repository, candidate.number, expected_target=branch)
+    if candidate.scope != "pull_request" or identity[:3] != (
+        branch,
+        candidate.head,
+        candidate.source_head,
+    ):
+        raise RecoveryRefused("PR source or tested graph changed before rebase handoff")
+    head = pull["head"]
+    repository = head.get("repo")
+    if (
+        type(pull.get("draft")) is not bool
+        or not isinstance(repository, dict)
+        or not isinstance(repository.get("full_name"), str)
+        or re.fullmatch(r"[^/\s]+/[^/\s]+", repository["full_name"]) is None
+        or not isinstance(head.get("ref"), str)
+        or not head["ref"]
+    ):
+        raise RecoveryRefused("PR ownership metadata is unavailable or malformed")
+    # Bind the target after the final PR read on both ownership outcomes.
+    if core.target_revision(api, branch) != candidate.base:
+        raise RecoveryRefused("protected target changed before rebase handoff")
+    live_ref = renovate_source_ref(pull, api.repository, identity)
+    if (
+        live_ref is None
+        or identity[3:] != (candidate.actor_login, candidate.actor_type)
+        or (observed_author is not None and identity[3:] != observed_author)
+        or (source_ref is not None and live_ref != source_ref)
+    ):
+        raise RebaseOwnerRefused(
+            "fixed rebase handoff requires the exact current owned Renovate PR"
+        )
+    return live_ref
+
+
+def require_live_rebase(
+    api: core.GitHub, candidate: core.Candidate, branch: str, *, source_ref: str | None = None
+) -> None:
+    """Rebind the exact protected target and tested graph before classifying ownership."""
+    live = core.pr_candidate(api, candidate.number, expected_target=branch)
+    if (
+        replace(live, actor_login=candidate.actor_login, actor_type=candidate.actor_type)
+        != candidate
+    ):
+        raise RecoveryRefused("protected target or tested graph changed before rebase handoff")
+    require_rebase_owner(
+        api,
+        candidate,
+        branch,
+        source_ref=source_ref,
+        observed_author=(live.actor_login, live.actor_type),
+    )
 
 
 def consume(
@@ -1924,13 +2046,16 @@ def consume(
     *,
     retained: RetainedBinding | None = None,
     historical: core.Candidate | None = None,
+    source_ref: str | None = None,
 ) -> None:
     identifier = run["id"]
     label_handoff = reservation["kind"] in {"handoff", "native-legacy-handoff"}
     if retained is None:
         original_run(api, identifier, candidate, reader_revision)
         protection(api, branch)
-        if not core.still_current(api, candidate, branch):
+        if label_handoff:
+            require_live_rebase(api, candidate, branch, source_ref=source_ref)
+        elif not core.still_current(api, candidate, branch):
             raise RecoveryRefused("PR changed before consuming the prepared recovery")
     else:
         fresh = retained_proof(api, candidate.number, reservation["authority"], branch)
@@ -1975,6 +2100,9 @@ def consume(
     # exact writer and retry budget immediately before recording the effect.
     require_effect(api, context, reservation["authority"], branch)
     api.check_deadline()
+    if label_handoff:
+        require_live_rebase(api, candidate, branch, source_ref=source_ref)
+        api.check_deadline()
     reservation["phase"] = "attempted"
     reservation["effect_service_run"] = service_run
     try:
@@ -1986,10 +2114,12 @@ def consume(
         reservation["phase"] = "uncertain"
         # Reconciliation only: a timeout can never trigger another POST.
         if label_handoff:
-            reservation["observed_labels"] = [
-                label.get("name")
-                for label in api.items(f"issues/{candidate.number}/labels?per_page=100")
-            ][:100]
+            # Even unavailable reconciliation leaves this label attempt terminal.
+            with suppress(ValueError):
+                reservation["observed_labels"] = [
+                    label.get("name")
+                    for label in api.items(f"issues/{candidate.number}/labels?per_page=100")
+                ][:100]
         else:
             observed = api.get(f"actions/runs/{identifier}")
             reservation["observed_attempt"] = observed.get("run_attempt")
@@ -2334,26 +2464,7 @@ def native_proof(
     branch: str,
 ) -> dict[str, str]:
     """Prove a current-only transition; M is never described as old tested P/X/A."""
-    if (
-        candidate.scope != "pull_request"
-        or candidate.actor_login != "renovate[bot]"
-        or candidate.actor_type != "Bot"
-        or core.pr_candidate(api, candidate.number, expected_target=branch) != candidate
-    ):
-        raise RecoveryRefused("native handoff requires the exact current owned ordinary PR")
-    pull = api.get(f"pulls/{candidate.number}")
-    identity = core.pr_identity(pull, api.repository, candidate.number, expected_target=branch)
-    head = pull.get("head")
-    if (
-        identity != (branch, candidate.head, candidate.source_head, "renovate[bot]", "Bot")
-        or pull.get("draft") is not False
-        or not isinstance(head, dict)
-        or not isinstance(head.get("repo"), dict)
-        or head["repo"].get("full_name") != api.repository
-        or not isinstance(head.get("ref"), str)
-        or re.fullmatch(r"renovate/[A-Za-z0-9._/-]+", head["ref"]) is None
-    ):
-        raise RecoveryRefused("native handoff refuses foreign, modified or nonordinary ownership")
+    require_live_rebase(api, candidate, branch)
     if hint_artifact(api, run) is not None:
         raise RecoveryRefused("native handoff requires complete true hint absence")
     comparison = api.get(f"compare/{candidate.base}...{candidate.source_head}")
@@ -2471,6 +2582,7 @@ def native_handoff(
     }
     reservation = reservations.get(key)
     if reservation is None:
+        require_live_rebase(api, candidate, branch)
         reservations[key] = {
             **bindings,
             "phase": "prepared",
@@ -2494,7 +2606,19 @@ def native_handoff(
         return
     if native_proof(api, run, candidate, implementation, branch) != proof:
         raise RecoveryRefused("native transition drifted immediately before handoff")
-    consume(api, run, candidate, reservation, None, service_run, branch, now, context)
+    source_ref = require_rebase_owner(api, candidate, branch)
+    consume(
+        api,
+        run,
+        candidate,
+        reservation,
+        None,
+        service_run,
+        branch,
+        now,
+        context,
+        source_ref=source_ref,
+    )
 
 
 def recover_run(
@@ -2527,6 +2651,10 @@ def recover_run(
     reservation = reservations.get(key)
     if reservation is not None and reservation.get("phase") != "prepared":
         return state
+    label_handoff = False
+    historical_recorded = False
+    source_ref = None
+    status_run = None
     try:
         run = original_run(api, identifier, candidate, None)
         artifact = hint_artifact(api, run)
@@ -2552,10 +2680,13 @@ def recover_run(
         historical, kind, reader_revision = graph_proof(
             api, run, candidate, implementation, hint=hint
         )
-        if kind == "handoff" and spent_reservation(reservations, identifier, candidate, label=True):
-            return state
+        label_handoff = kind == "handoff"
+        if label_handoff:
+            if spent_reservation(reservations, identifier, candidate, label=True):
+                return state
+            source_ref = require_rebase_owner(api, candidate, branch)
         facts = protection(api, branch)
-        old_report, state = historical_report(
+        old_report, evaluated_state = historical_report(
             api,
             historical,
             state,
@@ -2565,8 +2696,10 @@ def recover_run(
             implementation=implementation,
             reader_revision=reader_revision,
             branch=branch,
+            publish=not label_handoff,
         )
-        if not core.still_current(api, candidate, branch):
+
+        if not label_handoff and not core.still_current(api, candidate, branch):
             raise RecoveryRefused("source/current candidate changed during historical evaluation")
         # Queued workflows can be created before a preparation's wall-clock timestamp.
         # Scan from the original CI creation, including failed and cancelled executions.
@@ -2582,7 +2715,35 @@ def recover_run(
             "hinted_base_sha": historical.base,
             "kind": kind,
         }
+        if reservation is not None and any(
+            reservation.get(name) != value for name, value in bindings.items()
+        ):
+            raise RecoveryRefused("prepared recovery binding changed; retry budget is suspended")
+        if label_handoff:
+            status_run = historical_status_run(
+                api,
+                historical,
+                old_report,
+                service_run,
+                now,
+                implementation,
+                reader_revision,
+                branch,
+                protected_queue_required=False,
+            )
+            # Discovery may have outlasted the selected owner or the protected graph.
+            require_live_rebase(api, candidate, branch, source_ref=source_ref)
+            api.check_deadline()
+            if status_run is not None:
+                core.report_status(api, old_report, status_run)
+            reports[historical.head] = old_report
+            state = evaluated_state
+            historical_recorded = True
         if reservation is None:
+            if label_handoff and status_run is not None:
+                # The status write itself may have outlasted the live binding.
+                require_live_rebase(api, candidate, branch, source_ref=source_ref)
+                api.check_deadline()
             reservations[key] = {
                 **bindings,
                 "phase": "prepared",
@@ -2590,9 +2751,7 @@ def recover_run(
                 "prepared_service_run": service_run,
                 "protection": facts,
             }
-            return state
-        if any(reservation.get(name) != value for name, value in bindings.items()):
-            raise RecoveryRefused("prepared recovery binding changed; retry budget is suspended")
+            return evaluated_state
         previous_reports = {} if previous is None else previous["reports"]
         current = (old_report, report)
         prior = (previous_reports.get(historical.head), previous_reports.get(candidate.head))
@@ -2623,13 +2782,23 @@ def recover_run(
                 now,
                 context,
                 historical=historical,
+                source_ref=source_ref,
             )
-        return state
+    except RebaseOwnerRefused:
+        # Keep the ordinary report and any previously recorded handoff evidence.
+        if label_handoff:
+            return state
+        raise
     except ValueError as error:
         if reservation is not None:
             reservation["phase"] = "suspended"
             reservation["reason"] = str(error)
+        if historical_recorded:
+            if reservation is None:
+                raise RecoveryRefusedAfterObservation(str(error), state) from error
+            return state
         raise RecoveryRefused(str(error)) from error
+    return evaluated_state
 
 
 class RetainedBindingChanged(RecoveryRefused):
@@ -2739,21 +2908,12 @@ def retained_pr(api: core.GitHub, number: int, branch: str) -> RetainedBinding:
 
     def identity(pull: dict[str, Any]) -> tuple[tuple[str, str, str, str, str], str]:
         value = core.pr_identity(pull, api.repository, number, expected_target=branch)
-        head, title = pull.get("head"), pull.get("title")
-        if (
-            value[3:] != ("renovate[bot]", "Bot")
-            or pull.get("draft") is not False
-            or not isinstance(title, str)
-            or not 1 <= len(title) <= 512
-            or not isinstance(head, dict)
-            or not isinstance(head.get("repo"), dict)
-            or head["repo"].get("full_name") != api.repository
-            or not isinstance(head.get("ref"), str)
-            or re.fullmatch(r"renovate/[A-Za-z0-9._/-]+", head["ref"]) is None
-        ):
+        source_ref = renovate_source_ref(pull, api.repository, value)
+        title = pull.get("title")
+        if source_ref is None or not isinstance(title, str) or not 1 <= len(title) <= 512:
             raise RecoveryRefused("retained original requires an unchanged owned Renovate PR")
         fingerprint = hashlib.sha256(
-            json.dumps([value, title, head["ref"]], separators=(",", ":")).encode()
+            json.dumps([value, title, source_ref], separators=(",", ":")).encode()
         ).hexdigest()
         return value, fingerprint
 
