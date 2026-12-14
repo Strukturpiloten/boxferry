@@ -87,6 +87,7 @@ LOCK_PATHS = (
     "uv.lock",
     "automation/uv.lock",
 )
+MAX_API_SOCKET_SECONDS = 20
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_STATE_BYTES = 2 * 1024 * 1024
@@ -134,6 +135,7 @@ _RESOLUTION_ENUMS = {
             "queue-current-selection-bound",
             "queue-current-binding",
             "queue-current-cardinality",
+            "queue-readiness-window-expired",
             "queue-fallback-binding",
             "queue-fallback-cardinality",
         }
@@ -333,9 +335,19 @@ class CandidateComputationPending(EligibilityError):
     """A valid open PR has an explicitly null, asynchronously computed mergeability."""
 
     def __init__(
-        self, number: int, identity: tuple[str, str, str, str], merge_head: str | None
+        self,
+        number: int,
+        identity: tuple[str, str, str, str],
+        merge_head: str | None,
+        *,
+        queue_title: str | None = None,
+        readiness_window_expired: bool = False,
     ) -> None:
-        super().__init__("GitHub is computing this open PR's merge candidate")
+        reason = "GitHub is computing this open PR's merge candidate"
+        if readiness_window_expired:
+            reason += "; the optional queue readiness window expired"
+        super().__init__(reason)
+        self.queue_title = queue_title
         self.number = number
         self.identity = identity
         self.source_head = identity[1]
@@ -367,6 +379,10 @@ class ProofDeadline(EligibilityError):
     """Evidence arrived outside the client's proof window."""
 
 
+class ClippedSocketTimeout(EligibilityError):
+    """The socket timed out at an active deadline that clipped its timeout."""
+
+
 class NoRedirect(HTTPRedirectHandler):
     """Keep API credentials away from signed artifact-download redirects."""
 
@@ -393,6 +409,7 @@ class GitHub:
         self.requests = 0
         self.request_limit = 500
         self.deadline = time.monotonic() + 480
+        self._queue_reply_deadline: float | None = None
         self._fresh_closure: str | None = None
         self._writer_contracts: dict[str, str] = {}
         self._writer_catalogs: dict[str, str] = {}
@@ -412,7 +429,7 @@ class GitHub:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise ProofDeadline("GitHub metadata request/time budget exhausted")
-        return min(20, remaining)
+        return min(MAX_API_SOCKET_SECONDS, remaining)
 
     @contextmanager
     def proof_window(self, deadline: float) -> Generator[None]:
@@ -424,6 +441,21 @@ class GitHub:
             self.check_deadline()
         finally:
             self.deadline = previous
+
+    @contextmanager
+    def classify_queue_reply(self, outer_deadline: float) -> Generator[None]:
+        """Permit refusal checks on buffered replies to optional queue reads."""
+        previous = self._queue_reply_deadline
+        self._queue_reply_deadline = outer_deadline
+        try:
+            yield
+        finally:
+            self._queue_reply_deadline = previous
+
+    def _check_reply_deadline(self) -> None:
+        outer = self._queue_reply_deadline
+        if outer is None or self.requests >= self.request_limit or time.monotonic() >= outer:
+            self.check_deadline()
 
     @contextmanager
     def observation_budget(self) -> Generator[None]:
@@ -467,8 +499,11 @@ class GitHub:
                 "Content-Type": "application/json",
             },
         )
+        timeout = MAX_API_SOCKET_SECONDS
         try:
-            with build_opener(NoRedirect).open(request, timeout=self._timeout()) as response:
+            opener = build_opener(NoRedirect)
+            timeout = self._timeout()
+            with opener.open(request, timeout=timeout) as response:
                 raw = response.read(MAX_JSON_BYTES + 1)
         except HTTPError as error:
             if error.code == 404:
@@ -479,10 +514,16 @@ class GitHub:
                 f"GitHub metadata request failed with HTTP {error.code}"
             ) from None
         except (OSError, HTTPException) as error:
-            raise EligibilityError(
-                f"GitHub metadata transport failed: {type(error).__name__}"
-            ) from None
-        self.check_deadline()
+            cause = error.reason if isinstance(error, URLError) else error
+            message = f"GitHub metadata transport failed: {type(error).__name__}"
+            if (
+                isinstance(cause, TimeoutError)
+                and timeout < MAX_API_SOCKET_SECONDS
+                and time.monotonic() >= self.deadline
+            ):
+                raise ClippedSocketTimeout(message) from None
+            raise EligibilityError(message) from None
+        self._check_reply_deadline()
         if len(raw) > MAX_JSON_BYTES:
             raise EligibilityError("GitHub metadata response exceeds its size budget")
         if not raw:
@@ -490,8 +531,10 @@ class GitHub:
         try:
             result = json.loads(raw)
         except (ValueError, RecursionError):
+            if self._queue_reply_deadline is not None:
+                self._check_reply_deadline()
             raise EligibilityError("GitHub metadata response is not valid JSON") from None
-        self.check_deadline()
+        self._check_reply_deadline()
         return result
 
     def get(self, suffix: str) -> dict[str, Any]:
@@ -1314,7 +1357,8 @@ def _queue_pr_identity(
     pr = api.get(f"pulls/{number}")
     base, head, actor, title = pr.get("base"), pr.get("head"), pr.get("user"), pr.get("title")
     if (
-        pr.get("number") != number
+        type(pr.get("number")) is not int
+        or pr["number"] != number
         or not isinstance(pr.get("state"), str)
         or pr["state"] not in {"open", "closed"}
         or not isinstance(base, dict)
@@ -1340,10 +1384,74 @@ def _queue_pr_identity(
     if pr["state"] == "closed":
         raise ClosedPullRequest(number, pending_identity, merge)
     if "mergeable" in pr and pr["mergeable"] is None:
-        raise CandidateComputationPending(number, pending_identity, merge)
+        raise CandidateComputationPending(number, pending_identity, merge, queue_title=title)
     if pr.get("mergeable") is not True and not (allow_conflicted and pr.get("mergeable") is False):
         raise EligibilityError("current queue PR mergeability is conflicted or malformed")
     return source, actor["login"], actor["type"], title
+
+
+def _wait_for_queue_pr(
+    api: GitHub,
+    branch: str,
+    base: str,
+    nodes: list[dict[str, Any]],
+    rules: list[dict[str, Any]],
+    pending: CandidateComputationPending,
+) -> tuple[str, str, str, str]:
+    """Reread only the bound PR's explicit provider-computing state."""
+    expected = (*pending.identity[1:], pending.queue_title)
+    last_pending = pending
+    # Leave the existing metadata reserve for tree proof and its closed reads.
+    outer_deadline = api.deadline
+    readiness_deadline = min(time.monotonic() + 5, outer_deadline - 30)
+    try:
+        with api.proof_window(readiness_deadline), api.classify_queue_reply(outer_deadline):
+            for _ in range(2):
+                api.check_deadline()
+                time.sleep(max(0, min(1, api.deadline - time.monotonic())))
+                api.check_deadline()
+                ready = None
+                try:
+                    ready = _queue_pr_identity(api, pending.number, branch)
+                except CandidateComputationPending as observed:
+                    identity = (*observed.identity[1:], observed.queue_title)
+                    last_pending = observed
+                else:
+                    identity = ready
+                # Validate each buffered reply before the cutoff check. A late
+                # neutral reply can neither advance the proof nor start a read.
+                if identity != expected:
+                    raise EligibilityError("pending queue PR source/author/title changed")
+                api.check_deadline()
+                if target_revision(api, branch) != base:
+                    raise EligibilityError("pending queue target changed")
+                api.check_deadline()
+                if require_single_entry_queue(api, branch) != rules:
+                    raise EligibilityError("pending queue protection changed")
+                api.check_deadline()
+                if _queue_entries(api, branch) != nodes:
+                    raise EligibilityError("pending queue composition changed")
+                api.check_deadline()
+                if ready is not None:
+                    # The synthetic PR SHA is not used by the exact queue proof.
+                    return ready
+    except (ProofDeadline, ClippedSocketTimeout) as error:
+        # The context restored the outer deadline. Only this optional expiry
+        # can preserve the initial, positively bound, explicit null.
+        if (
+            not readiness_deadline <= time.monotonic() < outer_deadline
+            or api.requests >= api.request_limit
+        ):
+            raise
+        _resolution_guard("queue-readiness-window-expired", source_pr_number=pending.number)
+        raise CandidateComputationPending(
+            pending.number,
+            pending.identity,
+            pending.merge_head,
+            queue_title=pending.queue_title,
+            readiness_window_expired=True,
+        ) from error
+    raise last_pending
 
 
 def _current_queue_candidate(
@@ -1354,6 +1462,8 @@ def _current_queue_candidate(
     nodes: list[dict[str, Any]],
     rules: list[dict[str, Any]],
     selected: list[dict[str, Any]],
+    *,
+    wait_for_pending: bool,
 ) -> Candidate:
     from .queue_tree import MAX_SOURCES, QueueTreeError, matching_queue_sources, verify_queue_tree
 
@@ -1387,7 +1497,21 @@ def _current_queue_candidate(
                 raise EligibilityError(
                     "unready queue PR does not match its exact source binding"
                 ) from pending
-            raise
+            if (
+                not isinstance(pending, CandidateComputationPending)
+                or not wait_for_pending
+                or len(selected) != 1
+                or head in {base, pending.source_head}
+                or node["headCommit"]["oid"] != head
+                or sum(
+                    isinstance(entry.get("pullRequest"), dict)
+                    and entry["pullRequest"].get("number") == number
+                    for entry in nodes
+                )
+                != 1
+            ):
+                raise
+            identity = _wait_for_queue_pr(api, default_branch, base, nodes, rules, pending)
         source = identity[0]
         if node["pullRequest"].get("headRefOid") != source or node["headCommit"].get("oid") not in {
             head,
@@ -1621,8 +1745,10 @@ def _queue_pr_identity_for_merged(
     raise EligibilityError("absent queue is not bound to a verified exact merged source PR")
 
 
-def queue_candidate(api: GitHub, head: str, default_branch: str) -> Candidate:
-    """Bind current tested queues separately from historical synthetic PR hints."""
+def queue_candidate(
+    api: GitHub, head: str, default_branch: str, *, wait_for_pending: bool = False
+) -> Candidate:
+    """Bind a tested queue; only an initial live proof may wait on an exact entry."""
     revision(head)
     _resolution_observe("queue-protection", tested_sha=head)
     rules = require_single_entry_queue(api, default_branch)
@@ -1659,7 +1785,16 @@ def queue_candidate(api: GitHub, head: str, default_branch: str) -> Candidate:
     if current:
         if any(not isinstance(node.get("pullRequest"), dict) for node in current):
             raise EligibilityError("queue entry has no authoritative source PR")
-        return _current_queue_candidate(api, head, default_branch, base, nodes, rules, current)
+        return _current_queue_candidate(
+            api,
+            head,
+            default_branch,
+            base,
+            nodes,
+            rules,
+            current,
+            wait_for_pending=wait_for_pending,
+        )
     _resolution_observe("queue-fallback", selected_count=0)
     matching: list[Candidate] = []
     candidate_tree: str | None = None
@@ -2652,7 +2787,14 @@ def service(
             try:
                 if source.get("event") == "merge_group":
                     _resolution_observe("queue-protection", tested_sha=head)
-                    candidates.append(queue_candidate(api, head, default_branch))
+                    candidates.append(
+                        queue_candidate(
+                            api,
+                            head,
+                            default_branch,
+                            wait_for_pending=event.get("action") == "requested",
+                        )
+                    )
                 else:
                     prs = source.get("pull_requests", [])
                     _resolution_observe(
