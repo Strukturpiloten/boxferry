@@ -208,11 +208,12 @@ observability_prepare_image_archive() {
       --format '{{.Digest}} {{.Architecture}} {{.Os}}' "${reference}")" || return $?
     read -r observed_digest observed_architecture observed_os <<< "${observed_identity}" || return $?
     [[ "${observed_digest}" == "${expected_digest}" &&
-      "${observed_architecture}" == amd64 && "${observed_os}" == linux ]] || {
-      printf 'Observability image identity mismatch for %s: %s %s/%s.\n' \
-        "${id}" "${observed_digest}" "${observed_os}" "${observed_architecture}" >&2
-      return 1
-    }
+      "${observed_architecture}" == amd64 && "${observed_os}" == linux ]] ||
+      {
+        printf 'Observability image identity mismatch for %s: %s %s/%s.\n' \
+          "${id}" "${observed_digest}" "${observed_os}" "${observed_architecture}" >&2
+        return 1
+      }
     archive_alias="$(archive_host_alias observability "${id}")" || return $?
     record_run_owned_archive_alias "${reference}" "${archive_alias}" "observability ${id}" || return $?
     verify_run_owned_archive_alias "${archive_alias}" || return $?
@@ -1903,10 +1904,11 @@ observability_verify_target() {
     return 1
   }
   [[ "${architecture}" == amd64 &&
-    "$(< "${artifact_root}/${id}.architecture")" =~ ^(x86_64|amd64)$ ]] || {
-    printf 'Observed architecture does not match observability target %s.\n' "${id}" >&2
-    return 1
-  }
+    "$(< "${artifact_root}/${id}.architecture")" =~ ^(x86_64|amd64)$ ]] ||
+    {
+      printf 'Observed architecture does not match observability target %s.\n' "${id}" >&2
+      return 1
+    }
   append_verified_evidence "${id}" "${image}" "${declared_version}" "${distribution}" \
     "${mode}" "${lane}" "${architecture}" "${artifact_root}/${id}" \
     nested-image observability-application

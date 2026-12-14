@@ -1274,10 +1274,11 @@ paperless_verify_target() {
     return 1
   }
   [[ "${architecture}" == amd64 &&
-    "$(< "${artifact_root}/${id}.architecture")" =~ ^(x86_64|amd64)$ ]] || {
-    printf 'Observed architecture does not match Paperless target %s.\n' "${id}" >&2
-    return 1
-  }
+    "$(< "${artifact_root}/${id}.architecture")" =~ ^(x86_64|amd64)$ ]] ||
+    {
+      printf 'Observed architecture does not match Paperless target %s.\n' "${id}" >&2
+      return 1
+    }
   append_verified_evidence "${id}" "${image}" "${declared_version}" "${distribution}" \
     "${mode}" "${lane}" "${architecture}" "${artifact_root}/${id}" \
     nested-image paperless-application

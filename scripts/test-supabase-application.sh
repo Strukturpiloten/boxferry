@@ -461,10 +461,11 @@ for invalid_origin in \
   'quadlet compose compose'; do
   read -r origin_input origin_acquisition origin_provisioner <<< "${invalid_origin}"
   [[ "$(supabase_contract_expected \
-    "${origin_input}" podman "${origin_acquisition}" "${origin_provisioner}")" == null ]] || {
-    printf 'Supabase contract admitted invalid origin: %s.\n' "${invalid_origin}" >&2
-    exit 1
-  }
+    "${origin_input}" podman "${origin_acquisition}" "${origin_provisioner}")" == null ]] ||
+    {
+      printf 'Supabase contract admitted invalid origin: %s.\n' "${invalid_origin}" >&2
+      exit 1
+    }
 done
 jq '
   (
@@ -1694,10 +1695,11 @@ bash -c '
   "${test_root}/direct-export-forwarding.tsv"
 
 [[ "$(awk -F '\t' '$1 == "true" && $2 == "cli" { cli++ } $1 == "false" && $2 == "compose" { compose++ } END { print cli + 0, compose + 0 }' \
-  "${test_root}/direct-export-forwarding.tsv")" == '12 12' ]] || {
-  printf '%s\n' 'Supabase direct exporter did not forward provisioner-specific dependency ordering.' >&2
-  exit 1
-}
+  "${test_root}/direct-export-forwarding.tsv")" == '12 12' ]] ||
+  {
+    printf '%s\n' 'Supabase direct exporter did not forward provisioner-specific dependency ordering.' >&2
+    exit 1
+  }
 
 alias_output_root="${test_root}/alias-outputs"
 mkdir -p -- "${alias_output_root}/compose" "${alias_output_root}/quadlet" \
@@ -2431,7 +2433,7 @@ mapfile -d '' -t realtime_readiness_arguments < "${realtime_readiness_argv}"
 [[ "${realtime_readiness_arguments[13]}" == node ]]
 [[ "${realtime_readiness_arguments[14]}" == /boxferry-fixture/realtime-readiness.mjs ]]
 if tr '\0' '\n' < "${realtime_readiness_argv}" |
-  grep --extended-regexp --quiet 'BF_(SERVICE_KEY|TEST_EMAIL|TEST_PASSWORD)='; then
+  grep --extended-regexp 'BF_(SERVICE_KEY|TEST_EMAIL|TEST_PASSWORD)=' > /dev/null; then
   printf '%s\n' 'Realtime readiness received unrelated protected application values.' >&2
   exit 1
 fi
@@ -2725,7 +2727,7 @@ if [[ "${service_health_interruption_status}" -ne 124 ]]; then
     "${service_health_interruption_status}" >&2
   exit 1
 fi
-if find "${service_health_interruption_root}" -mindepth 1 -print -quit | grep --quiet .; then
+if find "${service_health_interruption_root}" -mindepth 1 -print -quit | grep . > /dev/null; then
   printf '%s\n' 'Interrupted health reporter retained a raw diagnostic capture.' >&2
   exit 1
 fi

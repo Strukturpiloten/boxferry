@@ -795,10 +795,11 @@ watchdog() {
     [[ ! -e $run_dir/stop-watchdog ]] || return 0
     watchdog_parent_alive || return 0
     sample=$(bounded 50s python3 "$contract" sample-owned-storage --volume "$volume_path" \
-      --run-dir "$run_dir" --graph-root "$graph_root" --baseline-free "$baseline_free") || {
-      watchdog_abort
-      return 1
-    }
+      --run-dir "$run_dir" --graph-root "$graph_root" --baseline-free "$baseline_free") ||
+      {
+        watchdog_abort
+        return 1
+      }
     used=$(jq -er '.used' <<< "$sample") || {
       watchdog_abort
       return 1
@@ -933,10 +934,11 @@ fi
 if [[ $lane == debian11-rootless ]]; then
   # Mountinfo is data from the isolated container; never execute checkout code as root.
   bounded 15s "${outer_exec[@]}" cat /proc/self/mountinfo 2> /dev/null |
-    python3 "$contract" verify-storage-mount --destination "$storage_target" > /dev/null || {
-    printf 'historical rootless data-root flags are not verified\n' >&2
-    exit 1
-  }
+    python3 "$contract" verify-storage-mount --destination "$storage_target" > /dev/null ||
+    {
+      printf 'historical rootless data-root flags are not verified\n' >&2
+      exit 1
+    }
 fi
 read -r ping_readiness_uptime _ < /proc/uptime
 [[ $profile != readiness-comparison ]] || ping_readiness_uptime=$comparison_origin
@@ -983,8 +985,7 @@ while true; do
       if ! read -r ping_handoff_uptime _ < /proc/uptime ||
         [[ ! $ping_handoff_uptime =~ ^[0-9]{1,12}\.[0-9]{2}$ ]]; then
         ping_wrapper_seconds=0
-      elif ((10#${ping_handoff_uptime%.*} * 100 + 10#${ping_handoff_uptime#*.} >= \
-        10#${ping_readiness_deadline%.*} * 100 + 10#${ping_readiness_deadline#*.})); then
+      elif ((10#${ping_handoff_uptime%.*} * 100 + 10#${ping_handoff_uptime#*.} >= 10#${ping_readiness_deadline%.*} * 100 + 10#${ping_readiness_deadline#*.})); then
         application_metadata_status=late ping_wrapper_seconds=0
       elif ((metadata_wrapper_status == 0)) &&
         [[ $application_metadata_record =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(\+dfsg1)?\ 1\.[4-9][0-9]\ (rootful|rootless|unknown)\ /[A-Za-z0-9_./-]{1,128}$ ]]; then
@@ -1062,8 +1063,7 @@ while true; do
   if [[ $profile == readiness-comparison ]]; then
     read -r comparison_now _ < /proc/uptime
     [[ $comparison_now =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || exit 1
-    if ((10#${comparison_now%.*} * 100 + 10#${comparison_now#*.} >= \
-      10#${ping_readiness_deadline%.*} * 100 + 10#${ping_readiness_deadline#*.})); then
+    if ((10#${comparison_now%.*} * 100 + 10#${comparison_now#*.} >= 10#${ping_readiness_deadline%.*} * 100 + 10#${ping_readiness_deadline#*.})); then
       break
     fi
   fi
@@ -1071,8 +1071,7 @@ while true; do
   if [[ $profile == volume-fixtures ]]; then
     read -r metadata_now _ < /proc/uptime
     [[ $metadata_now =~ ^[0-9]{1,12}\.[0-9]{2}$ ]] || exit 1
-    if ((10#${metadata_now%.*} * 100 + 10#${metadata_now#*.} >= \
-      10#${ping_readiness_deadline%.*} * 100 + 10#${ping_readiness_deadline#*.})); then
+    if ((10#${metadata_now%.*} * 100 + 10#${metadata_now#*.} >= 10#${ping_readiness_deadline%.*} * 100 + 10#${ping_readiness_deadline#*.})); then
       application_metadata_status=late readiness_budget_available=false
     fi
   elif ((SECONDS >= deadline)); then
@@ -1219,10 +1218,11 @@ else
     exit 1
   }
   [[ $(bounded 15s "${outer_exec[@]}" docker -H unix:///boxferry-core/docker.sock \
-    image inspect --format '{{.Os}}/{{.Architecture}}' "$fixture_tag") == linux/amd64 ]] || {
-    printf 'inner fixture image platform has no reviewed environment baseline\n' >&2
-    exit 1
-  }
+    image inspect --format '{{.Os}}/{{.Architecture}}' "$fixture_tag") == linux/amd64 ]] ||
+    {
+      printf 'inner fixture image platform has no reviewed environment baseline\n' >&2
+      exit 1
+    }
   bounded 15s "${outer_exec[@]}" docker -H unix:///boxferry-core/docker.sock tag "$fixture_tag" "$core_alias"
   alias_image_id=$(bounded 15s "${outer_exec[@]}" docker -H unix:///boxferry-core/docker.sock \
     image inspect --format '{{.Id}}' "$core_alias")

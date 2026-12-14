@@ -804,10 +804,11 @@ record_run_owned_host_image() {
     }
   fi
   [[ "${expected_id}" =~ ^[0-9a-f]{64}$ &&
-    ("${run_owned_host_image_id[${image}]}" == unknown || "${run_owned_host_image_id[${image}]}" == "${expected_id}") ]] || {
-    native_presence_unverified=true
-    return 2
-  }
+    ("${run_owned_host_image_id[${image}]}" == unknown || "${run_owned_host_image_id[${image}]}" == "${expected_id}") ]] ||
+    {
+      native_presence_unverified=true
+      return 2
+    }
   run_owned_host_image_id[${image}]="${expected_id}"
 }
 
@@ -895,11 +896,12 @@ release_run_owned_host_image() {
     return 1
   fi
   timed_operation 90s "release run-owned host image ${image}" \
-    "${engine}" image rm --ignore --no-prune -- "${image}" > /dev/null || {
-    status=$?
-    native_presence_unverified=true
-    return "${status}"
-  }
+    "${engine}" image rm --ignore --no-prune -- "${image}" > /dev/null ||
+    {
+      status=$?
+      native_presence_unverified=true
+      return "${status}"
+    }
   status=0
   engine_image_available 'verify released host image absence' "${image}" || status=$?
   if ((status != 1)); then
@@ -922,10 +924,11 @@ bind_saved_oci_archive_identity() {
   [[ "${archive_image_id[${alias}]:-unknown}" =~ ^[0-9a-f]{64}$ ]] || return 1
   unset "archive_loaded_image_id[${alias}]"
   serialized_id="$(timed_operation 90s 'verify saved OCI archive identity' \
-    python3 "${script_directory}/lib/oci-archive-identity.py" "${archive}" "${alias}")" || {
-    native_presence_unverified=true
-    return 1
-  }
+    python3 "${script_directory}/lib/oci-archive-identity.py" "${archive}" "${alias}")" ||
+    {
+      native_presence_unverified=true
+      return 1
+    }
   [[ "${serialized_id}" =~ ^[0-9a-f]{64}$ ]] || {
     native_presence_unverified=true
     return 1
@@ -973,36 +976,40 @@ restore_nested_archive_alias() {
     return 1
   }
   observed="$(engine_operation 'verify loaded archive image ID' exec "${target}" podman image inspect \
-    --format '{{.Id}}' "${alias}" 2> /dev/null)" || {
-    native_presence_unverified=true
-    return 1
-  }
+    --format '{{.Id}}' "${alias}" 2> /dev/null)" ||
+    {
+      native_presence_unverified=true
+      return 1
+    }
   [[ "${observed#sha256:}" == "${expected_id}" ]] || {
     printf 'Loaded archive config identity mismatch for %s; preserving evidence.\n' "${alias}" >&2
     native_presence_unverified=true
     return 1
   }
   engine_operation 'restore stable nested image reference' exec "${target}" podman tag \
-    "${expected_id}" "${nested_reference}" || {
-    status=$?
-    native_presence_unverified=true
-    return "${status}"
-  }
+    "${expected_id}" "${nested_reference}" ||
+    {
+      status=$?
+      native_presence_unverified=true
+      return "${status}"
+    }
   observed="$(engine_operation 'verify stable nested image ID' exec "${target}" podman image inspect \
-    --format '{{.Id}}' "${nested_reference}" 2> /dev/null)" || {
-    native_presence_unverified=true
-    return 1
-  }
+    --format '{{.Id}}' "${nested_reference}" 2> /dev/null)" ||
+    {
+      native_presence_unverified=true
+      return 1
+    }
   [[ "${observed#sha256:}" == "${expected_id}" ]] || {
     native_presence_unverified=true
     return 1
   }
   engine_operation 'drop host-only alias from nested image tags' exec "${target}" podman image rm \
-    --no-prune -- "${alias}" > /dev/null || {
-    status=$?
-    native_presence_unverified=true
-    return "${status}"
-  }
+    --no-prune -- "${alias}" > /dev/null ||
+    {
+      status=$?
+      native_presence_unverified=true
+      return "${status}"
+    }
 }
 
 release_remaining_run_owned_host_images() {
@@ -1794,10 +1801,11 @@ start_outer_runtime() {
   awk -F '\t' '$1 == "rootless" { print $2 }' \
     "${socket_directory}/runtime-evidence.tsv" > "${artifact_root}/${id}.rootless"
   [[ -s "${artifact_root}/${id}.podman-version" ]] && [[ -s "${artifact_root}/${id}.package-version" ]] &&
-    [[ -s "${artifact_root}/${id}.api-version" ]] && [[ -s "${artifact_root}/${id}.rootless" ]] || {
-    printf 'Required Podman evidence was empty for %s.\n' "${id}" >&2
-    return 1
-  }
+    [[ -s "${artifact_root}/${id}.api-version" ]] && [[ -s "${artifact_root}/${id}.rootless" ]] ||
+    {
+      printf 'Required Podman evidence was empty for %s.\n' "${id}" >&2
+      return 1
+    }
   if [[ "${cleanup_role}" == replacement ]]; then
     record_revalidation_candidate_runtime_observations "${id}" "${outer}"
   fi
@@ -2436,10 +2444,11 @@ verify_revalidation_candidate_provenance() {
   [[ "${observed_source}" == "${expected_source}" &&
     "${observed_revision}" == "${expected_revision}" &&
     "${observed_license}" == "${expected_license}" &&
-    "${observed_timestamp}" == "${expected_timestamp}" ]] || {
-    printf '%s\n' 'Replacement image provenance does not match the reviewed candidate catalogue.' >&2
-    return 1
-  }
+    "${observed_timestamp}" == "${expected_timestamp}" ]] ||
+    {
+      printf '%s\n' 'Replacement image provenance does not match the reviewed candidate catalogue.' >&2
+      return 1
+    }
   printf '%s\n' "${observed_revision}" > "${artifact_root}/${candidate_cell}.source-revision"
 }
 
@@ -2509,10 +2518,11 @@ assert_revalidation_fresh_store() {
   graph_root_identity="$(engine_operation 'read candidate outer graph root identity' \
     container inspect --format '{{.GraphDriver.Data.MergedDir}}' "${outer}")"
   [[ -n "${runtime_identity}" && -n "${socket_namespace}" &&
-    -n "${graph_root_identity}" && -n "${name_prefix}" ]] || {
-    printf '%s\n' 'Candidate fresh-store proof contained an empty private identity.' >&2
-    return 1
-  }
+    -n "${graph_root_identity}" && -n "${name_prefix}" ]] ||
+    {
+      printf '%s\n' 'Candidate fresh-store proof contained an empty private identity.' >&2
+      return 1
+    }
   [[ "${runtime_identity}" != "${revalidation_baseline_runtime_identity}" ]] || {
     printf '%s\n' 'Candidate reused the historical outer runtime identity.' >&2
     return 1
@@ -2870,10 +2880,11 @@ run_revalidation_baseline_collision() {
   [[ -n "${revalidation_baseline_runtime_identity}" &&
     -n "${revalidation_baseline_socket_namespace}" &&
     -n "${revalidation_baseline_graph_root_identity}" &&
-    -n "${revalidation_baseline_name_prefix}" ]] || {
-    printf '%s\n' 'Historical fresh-store reference contained an empty private identity.' >&2
-    return 1
-  }
+    -n "${revalidation_baseline_name_prefix}" ]] ||
+    {
+      printf '%s\n' 'Historical fresh-store reference contained an empty private identity.' >&2
+      return 1
+    }
   engine_operation 'read historical limitation UID' exec "${outer}" id -u \
     > "${baseline_case}/uid"
   [[ "$(< "${baseline_case}/uid")" == 1000 ]] || {

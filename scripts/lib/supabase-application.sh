@@ -120,10 +120,11 @@ supabase_validate_catalogues() {
     return 1
   }
   [[ "${SUPABASE_MAX_CONCURRENCY}" == 1 && "${SUPABASE_CELL_TIMEOUT}" == 90m &&
-    "${SUPABASE_CELL_KILL_AFTER}" == 10s ]] || {
-    printf 'Supabase profile requires concurrency one and a 90-minute cell bound.\n' >&2
-    return 1
-  }
+    "${SUPABASE_CELL_KILL_AFTER}" == 10s ]] ||
+    {
+      printf 'Supabase profile requires concurrency one and a 90-minute cell bound.\n' >&2
+      return 1
+    }
   awk -F '\t' '
     function is_hex(value, expected) {
       return length(value) == expected && value ~ /^[0-9a-f]+$/
@@ -351,12 +352,13 @@ supabase_validate_image_archive() {
     <<< "${descriptor}"
   [[ "${descriptor_digest}" == "${expected_digest}" &&
     "${descriptor_media_type}" == "${expected_media_type}" &&
-    "${descriptor_reference}" == "${runtime_reference}" ]] || {
-    printf 'Supabase %s OCI descriptor mismatch: expected %s (%s) at %s, observed %s (%s) at %s.\n' \
-      "${id}" "${expected_digest}" "${expected_media_type}" "${runtime_reference}" \
-      "${descriptor_digest}" "${descriptor_media_type}" "${descriptor_reference}" >&2
-    return 1
-  }
+    "${descriptor_reference}" == "${runtime_reference}" ]] ||
+    {
+      printf 'Supabase %s OCI descriptor mismatch: expected %s (%s) at %s, observed %s (%s) at %s.\n' \
+        "${id}" "${expected_digest}" "${expected_media_type}" "${runtime_reference}" \
+        "${descriptor_digest}" "${descriptor_media_type}" "${descriptor_reference}" >&2
+      return 1
+    }
   [[ "${descriptor_size}" =~ ^[0-9]+$ ]] || {
     printf 'Supabase %s OCI descriptor has invalid manifest size %s.\n' \
       "${id}" "${descriptor_size}" >&2
@@ -1059,11 +1061,12 @@ supabase_provision_compose() {
     return 1
   fi
   supabase_peer_compose_project "${socket}" "${prefix}" "${run}" \
-    up --detach --remove-orphans > "${current_case}/supabase-peer-compose.log" 2>&1 || {
-    supabase_report_compose_failure boundary-peer \
-      "${current_case}/supabase-peer-compose.log"
-    return 1
-  }
+    up --detach --remove-orphans > "${current_case}/supabase-peer-compose.log" 2>&1 ||
+    {
+      supabase_report_compose_failure boundary-peer \
+        "${current_case}/supabase-peer-compose.log"
+      return 1
+    }
 }
 
 supabase_run_healthcheck() {
@@ -1987,11 +1990,12 @@ supabase_assert_podman_dependency_order() {
           ([$starts[] | select(.name == $dependency) | .index] | first) as $before |
           ([$starts[] | select(.name == $service) | .index] | first) as $after |
           $before != null and $after != null and $before < $after
-        ' "${directory}/podman.json" > /dev/null || {
-        printf 'Supabase Podman plan does not start %s before dependent %s.\n' \
-          "${dependency}" "${service}" >&2
-        return 1
-      }
+        ' "${directory}/podman.json" > /dev/null ||
+        {
+          printf 'Supabase Podman plan does not start %s before dependent %s.\n' \
+            "${dependency}" "${service}" >&2
+          return 1
+        }
     done
   done < "$(supabase_fixture_root)/graph.tsv"
 }
@@ -2028,11 +2032,12 @@ supabase_assert_output_graph() {
     <(supabase_expected_output_projection \
       "${selection}" "${route_input}" "${output}" "${image_origin}" \
       "${provisioner_mode}" | LC_ALL=C sort) \
-    <("${actual_projection}" "${directory}" "${prefix}" | LC_ALL=C sort) || {
-    printf 'Supabase %s-to-%s %s selection escaped its exact graph projection.\n' \
-      "${route_input}" "${output}" "${selection}" >&2
-    return 1
-  }
+    <("${actual_projection}" "${directory}" "${prefix}" | LC_ALL=C sort) ||
+    {
+      printf 'Supabase %s-to-%s %s selection escaped its exact graph projection.\n' \
+        "${route_input}" "${output}" "${selection}" >&2
+      return 1
+    }
 
   if [[ "${output}" == podman && "${require_dependency_order}" == true ]]; then
     supabase_assert_podman_dependency_order \
@@ -2750,10 +2755,11 @@ supabase_validate_success_contract_examples() {
   )"
   grep --extended-regexp --quiet \
     '^Supabase diagnostic contract delta omitted: byte-limit=32; observed-bytes=[0-9]+; truncated=true\.$' \
-    <<< "${bounded_output}" || {
-    printf '%s\n' 'Supabase diagnostic contract delta byte-limit marker was incomplete.' >&2
-    return 1
-  }
+    <<< "${bounded_output}" ||
+    {
+      printf '%s\n' 'Supabase diagnostic contract delta byte-limit marker was incomplete.' >&2
+      return 1
+    }
   if grep --fixed-strings --quiet -- "${SUPABASE_TEST_PASSWORD}" \
     <<< "${bounded_output}"; then
     printf '%s\n' 'Supabase bounded diagnostic delta leaked a protected subject.' >&2
