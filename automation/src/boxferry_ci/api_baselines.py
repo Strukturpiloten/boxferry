@@ -7,20 +7,24 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
+import stat
 import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from boxferry_ci import cargo_tools
+from boxferry_ci import cargo_tools, locked_semver_inputs
 from boxferry_ci.bootstrap import automation_identity
 from boxferry_ci.contracts import ContractError
 from boxferry_ci.runner import RunCancelled, run
@@ -513,6 +517,27 @@ def release_allowance(purpose: str, release_type: str) -> str:
     return release_type or "minor"
 
 
+def private_selection(
+    context: Context,
+    package: str,
+    kind: str,
+    baseline: str | None,
+) -> bool:
+    return (
+        context.repository == locked_semver_inputs.REPOSITORY
+        and context.purpose == "development"
+        and package == locked_semver_inputs.PACKAGE
+        and kind == "git"
+        and baseline in locked_semver_inputs.BASELINES
+    )
+
+
+def verify_private_policy(root: Path, context: Context) -> None:
+    policy = git(root, "rev-parse", f"{context.policy}:{locked_semver_inputs.POLICY_PATH}")
+    if policy != locked_semver_inputs.POLICY_BLOB:
+        raise ContractError("private API comparison requires the reviewed protected policy blob")
+
+
 def prepare(
     root: Path,
     context: Context,
@@ -540,6 +565,7 @@ def prepare(
         raise ContractError("API checkout differs from tested candidate")
     before = fingerprint(root)
     base, authority = None, {}
+    locked_fingerprint = None
     baseline_packages: dict[str, dict[str, Any]] = {}
     if context.purpose == "development":
         base, authority = fresh_selection or select_git(root, context, event)
@@ -559,6 +585,21 @@ def prepare(
             baseline_packages = (
                 metadata(baseline, tool.rust_channel) if (baseline / "Cargo.toml").exists() else {}
             )
+            selected_root = selected[0] if len(selected) == 1 else ""
+            if private_selection(context, selected_root, "git", base):
+                verify_private_policy(root, context)
+                if allowance != "minor" or tool.rust_channel != locked_semver_inputs.CHANNEL:
+                    raise ContractError(
+                        "reviewed broken API baseline requires minor and Rust 1.98.1"
+                    )
+                if set(candidate_packages) != {selected_root} or set(baseline_packages) != {
+                    selected_root
+                }:
+                    raise ContractError("private API comparator requires one root library")
+                locked_semver_inputs.verified(
+                    baseline / "Cargo.lock", locked_semver_inputs.BASELINE_LOCK_SHA
+                )
+                locked_fingerprint = fingerprint(baseline, baseline_paths)
     elif dirty(root):
         raise ContractError("published API evidence requires a clean exact committed candidate")
     checks = []
@@ -573,16 +614,22 @@ def prepare(
                     "API baseline is genuinely absent; "
                     "explicit positive initial-api-contract (#485) is required"
                 )
-        checks.append(
-            {
-                "package": name,
-                "candidate_version": candidate_packages[name]["version"],
-                "kind": kind,
-                "baseline_rev": base if kind == "git" else "",
-                "baseline_version": baseline_version or "",
-                "release_type": allowance,
-            }
-        )
+        check = {
+            "package": name,
+            "candidate_version": candidate_packages[name]["version"],
+            "kind": kind,
+            "baseline_rev": base if kind == "git" else "",
+            "baseline_version": baseline_version or "",
+            "release_type": allowance,
+        }
+        if locked_fingerprint is not None:
+            if not private_selection(context, name, kind, base):
+                raise ContractError("reviewed baseline cannot use a different API comparison")
+            check.update(
+                comparison_mode=locked_semver_inputs.MODE,
+                baseline_fingerprint=locked_fingerprint,
+            )
+        checks.append(check)
     if before != fingerprint(root):
         raise ContractError("candidate source changed while selecting API baseline")
     return {
@@ -597,6 +644,8 @@ def prepare(
 
 
 def argv_for(root: Path, check: Mapping[str, str]) -> tuple[str, ...]:
+    if check.get("comparison_mode") == locked_semver_inputs.MODE:
+        raise ContractError("private API comparison requires its sealed build path")
     if check["kind"] not in {"git", "published"}:
         raise ContractError(
             "initial API requires the positive contract task, not compatibility omission"
@@ -620,7 +669,7 @@ def argv_for(root: Path, check: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(argv)
 
 
-def finish(root: Path, evidence: dict[str, Any], verification_root: Path) -> dict[str, str]:
+def verify_inputs(root: Path, evidence: dict[str, Any]) -> Context:
     context = Context(**evidence["context"])
     context.validate()
     identity = automation_identity(
@@ -642,6 +691,14 @@ def finish(root: Path, evidence: dict[str, Any], verification_root: Path) -> dic
     tool = cargo_tools.select(root, "cargo-semver-checks")
     if asdict(tool) != evidence["tool"]:
         raise ContractError("API candidate tool/compiler declaration changed")
+    return context
+
+
+def finish(root: Path, evidence: dict[str, Any], verification_root: Path) -> dict[str, str]:
+    if any(check.get("comparison_mode") for check in evidence["checks"]):
+        raise ContractError("private API success requires its own bound execution")
+    context = verify_inputs(root, evidence)
+    tool = cargo_tools.Selection(**evidence["tool"])
     executable = cargo_tools.verify(tool, verification_root, os.environ)
     evidence["tool"]["executable"] = str(executable)
     evidence["status"] = "success"
@@ -649,6 +706,112 @@ def finish(root: Path, evidence: dict[str, Any], verification_root: Path) -> dic
         "candidate_sha": context.candidate,
         "published_api_candidate_sha": context.candidate if context.purpose == "published" else "",
     }
+
+
+def private_manifest(root: Path) -> None:
+    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    package = manifest["package"]
+    if (
+        package.get("name") != locked_semver_inputs.PACKAGE
+        or package.get("edition") != "2024"
+        or manifest.get("workspace") != {"resolver": "3", "members": ["."]}
+        or any(
+            key in manifest for key in ("patch", "replace", "cargo-features", "dev-dependencies")
+        )
+    ):
+        raise ContractError("private API comparison requires the single package resolver-3 scope")
+    targets = [manifest, *manifest.get("target", {}).values()]
+    for target in targets:
+        if target.get("dev-dependencies"):
+            raise ContractError("private API comparison does not support development dependencies")
+        for kind in ("dependencies", "build-dependencies"):
+            for value in target.get(kind, {}).values():
+                if isinstance(value, dict) and value.keys() & {
+                    "path",
+                    "git",
+                    "registry",
+                    "workspace",
+                }:
+                    raise ContractError("private API comparison requires canonical registry inputs")
+    for file in ("config", "config.toml"):
+        config = root / ".cargo" / file
+        if config.is_file() and set(tomllib.loads(config.read_text())) - {"alias"}:
+            raise ContractError("private API comparison refuses non-alias project Cargo config")
+
+
+def execute_private(root: Path, evidence: dict[str, Any]) -> int:
+    from . import locked_semver
+
+    result: dict[str, Any] = {"exit": 101}
+    evidence["private_comparison"] = result
+    context = verify_inputs(root, evidence)
+    (check,) = evidence["checks"]
+    base = check["baseline_rev"]
+    if (
+        check.get("comparison_mode") != locked_semver_inputs.MODE
+        or not private_selection(context, check["package"], check["kind"], base)
+        or check["release_type"] != "minor"
+        or evidence["tool"]["rust_channel"] != locked_semver_inputs.CHANNEL
+    ):
+        raise ContractError("private API comparison selection is outside the approved scope")
+    verify_private_policy(root, context)
+    paths = tracked_paths(root)
+    with (
+        tempfile.TemporaryDirectory(prefix="boxferry-private-api-", dir="/tmp") as directory,
+        snapshot(root, base) as baseline,
+    ):
+        work = Path(directory)
+        candidate = work / "current"
+        candidate.mkdir()
+        for relative in paths:
+            src = root / relative
+            if src.is_file():
+                dest = candidate / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+        baseline_paths = sorted(
+            git(root, "ls-tree", "-r", "--name-only", "-z", base).split("\0")[:-1]
+        )
+        expected = [check["baseline_fingerprint"], evidence["source_fingerprint"]]
+        observed = [fingerprint(baseline, baseline_paths), fingerprint(candidate, paths)]
+        if expected != observed:
+            raise ContractError("private API comparison source staging differs from selection")
+        for source in (baseline, candidate):
+            private_manifest(source)
+        staged_paths = [
+            sorted(
+                path.relative_to(source).as_posix()
+                for path in source.rglob("*")
+                if not path.is_dir() or path.is_symlink()
+            )
+            for source in (baseline, candidate)
+        ]
+        lock_paths = [baseline / "Cargo.lock", candidate / "Cargo.lock"]
+        locked_semver_inputs.verified(lock_paths[0], locked_semver_inputs.BASELINE_LOCK_SHA)
+        locks = [locked_semver_inputs.digest(path) for path in lock_paths]
+        auditor = cargo_tools.select(root, "cargo-deny")
+        installed = locked_semver.build(
+            work, cargo_tools.Selection(**evidence["tool"]), auditor, result
+        )
+        status = locked_semver.compare(installed, baseline, candidate, result)
+        for source, files in zip((baseline, candidate), staged_paths, strict=True):
+            actual = sorted(
+                path.relative_to(source).as_posix()
+                for path in source.rglob("*")
+                if not path.is_dir() or path.is_symlink()
+            )
+            if actual != files:
+                raise ContractError("private API comparison staged source inventory changed")
+        readback = [fingerprint(baseline, baseline_paths), fingerprint(candidate, paths)]
+        if (
+            readback != expected
+            or [locked_semver_inputs.digest(path) for path in lock_paths] != locks
+        ):
+            raise ContractError("private API comparison source or lock changed during execution")
+        result.update(source_readback=readback, lock_readback=locks, exit=status)
+    verify_inputs(root, evidence)
+    evidence["status"] = {0: "success", 100: "api-break", 101: "failure"}[status]
+    return status
 
 
 def write_outputs(path: Path | None, values: Mapping[str, str]) -> None:
@@ -669,9 +832,144 @@ def _cancel(_signum: int, _frame: object) -> None:
     raise RunCancelled("API workflow cancellation")
 
 
+def atomic_private_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ContractError("private API receipt destination is not regular")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def retire_private_report(path: Path) -> None:
+    """Prevent a previous invocation's receipt from surviving a failed new invocation."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise ContractError("private API receipt destination is not regular")
+    path.unlink()
+
+
+def private_failure(path: Path, evidence: dict[str, Any], status: int, stage: str) -> int:
+    evidence["status"] = "cancelled" if status == 130 else "failure"
+    evidence["private_comparison"] = {
+        **evidence.get("private_comparison", {}),
+        "exit": status,
+        "failure_stage": stage,
+    }
+    try:
+        retire_private_report(path)
+        atomic_private_write(path, json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    except (OSError, ValueError, TypeError, KeyboardInterrupt, RunCancelled):
+        print("Private API receipt could not be committed.", file=sys.stderr)
+        return 101
+    return status
+
+
+@dataclass
+class PrivateRun:
+    """Own evidence and output until the CLI commits the returned status."""
+
+    report: Path
+    output: Path | None
+    stage: str = "selection"
+    committed: int | None = None
+    aborting: bool = False
+    backup: Path | None = None
+    publication: str | None = None
+
+    def execute(self, root: Path, evidence: dict[str, Any]) -> int:
+        self.stage = "receipt"
+        retire_private_report(self.report)
+        self.stage = "execution"
+        status = execute_private(root, evidence)
+        if status not in {0, 100, 101}:
+            raise ContractError("private API result has an unexpected exit")
+        evidence["status"] = {0: "success", 100: "api-break", 101: "failure"}[status]
+        evidence.setdefault("private_comparison", {})["exit"] = status
+        self.stage = "receipt"
+        atomic_private_write(self.report, json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        if status == 0 and self.output is not None:
+            self.stage = "output"
+            candidate = evidence["context"]["candidate"]
+            if not SHA.fullmatch(candidate):
+                raise ContractError("invalid private API success identity")
+            self.publish(candidate)
+        return status
+
+    def publish(self, candidate: str) -> None:
+        path = self.output
+        assert path is not None
+        if (
+            path.resolve() == self.report.resolve()
+            or path.is_symlink()
+            or (path.exists() and not path.is_file())
+        ):
+            raise ContractError("private API output destination is not a separate regular file")
+        previous = path.read_bytes() if path.exists() else None
+        if previous is not None:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, prefix=f".{path.name}.rollback.", delete=False
+            ) as backup:
+                self.backup = Path(backup.name)
+                backup.write(previous)
+                backup.flush()
+                os.fsync(backup.fileno())
+        prefix = (previous or b"").decode()
+        if prefix and not prefix.endswith("\n"):
+            prefix += "\n"
+        self.publication = prefix + f"candidate_sha={candidate}\npublished_api_candidate_sha=\n"
+        atomic_private_write(path, self.publication)
+
+    def discard_backup(self) -> None:
+        if self.backup is not None:
+            try:
+                self.backup.unlink(missing_ok=True)
+            except OSError:
+                print("Private API output backup could not be removed.", file=sys.stderr)
+
+    def fail(self, evidence: dict[str, Any], *, cancelled: bool = False) -> int:
+        if self.committed is not None:
+            return self.committed
+        self.aborting = True
+        path = self.output
+        if path is not None and self.publication is not None:
+            try:
+                if (
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.read_bytes() == self.publication.encode()
+                ):
+                    if self.backup is None:
+                        path.unlink()
+                    else:
+                        os.replace(self.backup, path)
+            except OSError:
+                print("Private API output could not be revoked.", file=sys.stderr)
+                return private_failure(self.report, evidence, 101, "output-revocation")
+        status = 130 if cancelled and self.stage in {"selection", "execution"} else 101
+        return private_failure(self.report, evidence, status, self.stage)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "finish", "run"))
+    parser.add_argument("operation", choices=("prepare", "finish", "run-private", "run"))
     parser.add_argument("--repository-root", type=Path, required=True)
     parser.add_argument("--api-purpose", choices=("development", "published"), default="published")
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "local"))
@@ -690,19 +988,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--github-output", type=Path)
     parser.add_argument("--selection-sha256")
     options = parser.parse_args(argv)
-    previous_handler = signal.signal(signal.SIGTERM, _cancel)
     evidence: dict[str, Any] = {}
+    private = (
+        PrivateRun(options.report_json, options.github_output)
+        if options.operation == "run-private"
+        else None
+    )
+
+    def cancel(signum: int, frame: FrameType | None) -> None:
+        if private is None or (private.committed is None and not private.aborting):
+            _cancel(signum, frame)
+
+    previous_interrupt = signal.getsignal(signal.SIGINT)
+    previous_term = signal.signal(signal.SIGTERM, cancel)
+    if private is not None:
+        signal.signal(signal.SIGINT, cancel)
     try:
         root = options.repository_root.resolve(strict=True)
-        if options.operation == "finish":
-            evidence = json.loads(options.report_json.read_text())
+        if options.operation in {"finish", "run-private"}:
+            if private and options.report_json.is_symlink():
+                raise ContractError("private API selection must be a regular file")
+            selection = json.loads(options.report_json.read_text())
+            if private and not isinstance(selection, dict):
+                raise ContractError("private API selection must be a JSON object")
+            if not private:
+                evidence = selection
             if (
                 not options.selection_sha256
-                or selection_digest(evidence) != options.selection_sha256
+                or selection_digest(selection) != options.selection_sha256
             ):
                 raise ContractError(
                     "API selection differs from immutable pre-check workflow-step digest"
                 )
+            evidence = selection
+            if private:
+                status = private.execute(root, evidence)
+                private.committed = status
+                return status
             outputs = finish(root, evidence, Path.cwd())
             write_outputs(options.github_output, outputs)
         else:
@@ -740,12 +1062,20 @@ def main(argv: list[str] | None = None) -> int:
                     options.github_output,
                     {
                         "selection_sha256": selection_digest(evidence),
+                        "comparison_mode": check.get("comparison_mode", ""),
+                        "rust_channel": evidence["tool"]["rust_channel"],
                         **{
                             key: check[key]
                             for key in ("kind", "baseline_rev", "baseline_version", "release_type")
                         },
                     },
                 )
+            elif any(check.get("comparison_mode") for check in evidence["checks"]):
+                private = PrivateRun(options.report_json, options.github_output)
+                signal.signal(signal.SIGINT, cancel)
+                status = private.execute(root, evidence)
+                private.committed = status
+                return status
             else:
                 tool = cargo_tools.select(root, "cargo-semver-checks")
                 execution = dict(os.environ, RUSTUP_TOOLCHAIN=tool.rust_channel)
@@ -785,9 +1115,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(evidence, sort_keys=True))
         return 0
     except (KeyboardInterrupt, RunCancelled):
+        if private:
+            return private.fail(evidence, cancelled=True)
         evidence["status"] = "cancelled"
         return 130
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+        if private:
+            return private.fail(evidence)
         evidence["status"] = "failure"
         evidence["error"] = str(error)
         if isinstance(error, APICommandError):
@@ -797,12 +1131,23 @@ def main(argv: list[str] | None = None) -> int:
                 return 130
         print(f"API baseline validation failed: {error}", file=sys.stderr)
         return 1
+    except (RuntimeError, AttributeError):
+        if private:
+            return private.fail(evidence)
+        raise
     finally:
         try:
-            options.report_json.parent.mkdir(parents=True, exist_ok=True)
-            options.report_json.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+            if private:
+                private.discard_backup()
+            else:
+                options.report_json.parent.mkdir(parents=True, exist_ok=True)
+                options.report_json.write_text(
+                    json.dumps(evidence, indent=2, sort_keys=True) + "\n"
+                )
         finally:
-            signal.signal(signal.SIGTERM, previous_handler)
+            if private is not None:
+                signal.signal(signal.SIGINT, previous_interrupt)
+            signal.signal(signal.SIGTERM, previous_term)
 
 
 if __name__ == "__main__":

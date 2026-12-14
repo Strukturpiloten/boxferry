@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      candidate_sha: ${{ steps.result.outputs.candidate_sha }}
+      candidate_sha: ${{ steps.result.outputs.candidate_sha || steps.private_api.outputs.candidate_sha }}
       published_api_candidate_sha: ${{ steps.result.outputs.published_api_candidate_sha }}
     env:
       CARGO_TERM_COLOR: always
@@ -122,6 +122,60 @@ jobs:
           binding-mode: fresh-pr-base-v1
       - name: Install the locked shared Python project
         uses: ./_automation/.github/actions/shared-python
+      - name: Prepare Rust for the reviewed KubernetesLens development comparison
+        if: >-
+          github.repository == 'Strukturpiloten/kubernetes-lens' &&
+          inputs.package == 'kubernetes-lens' &&
+          inputs.api_purpose == 'development' &&
+          inputs.config_path == 'scripts/validation-policy.json' &&
+          (inputs.release_type == '' || inputs.release_type == 'minor')
+        shell: bash
+        env:
+          RUSTUP_AUTO_INSTALL: "0"
+        run: |
+          set -euo pipefail
+          rust_channel="$(uv run --locked --project _automation/automation python -I - <<'PY'
+          from contextlib import suppress
+          from pathlib import Path
+
+          from boxferry_ci import cargo_tools, locked_semver_inputs
+
+          # Leave invalid declarations to prepare and never install a caller-supplied channel.
+          with suppress(OSError, ValueError):
+              tool = cargo_tools.select(Path('source').resolve(), 'cargo-semver-checks')
+              if tool.rust_channel == locked_semver_inputs.CHANNEL:
+                  print(locked_semver_inputs.CHANNEL)
+          PY
+          )"
+          compiler_ready() {
+            local rustc tool executable version name release
+            if ! rustc="$(rustup which --toolchain "${rust_channel}" rustc 2>/dev/null)" || [[ "${rustc}" != /*/rustc ]]; then
+              printf 'Rust %s readiness: Rustup could not locate rustc.\n' "${rust_channel}" >&2
+              return 1
+            fi
+            for tool in cargo rustc rustdoc; do
+              executable="${rustc%/*}/${tool}"
+              if [[ -L "${executable}" || ! -f "${executable}" || ! -x "${executable}" ]] || ! version="$("${executable}" --version 2>/dev/null)"; then
+                printf 'Rust %s readiness: %s is linked, missing, or unusable.\n' "${rust_channel}" "${tool}" >&2
+                return 1
+              fi
+              read -r name release _ <<< "${version}"
+              if [[ "${name}" != "${tool}" || "${release}" != "${rust_channel}" ]]; then
+                printf 'Rust %s readiness: %s reported a different name or release.\n' "${rust_channel}" "${tool}" >&2
+                return 1
+              fi
+            done
+          }
+          if [[ -n "${rust_channel}" ]] && ! compiler_ready; then
+            if ! rustup toolchain install "${rust_channel}" --profile minimal; then
+              printf 'Failed to install Rust %s before API prepare.\n' "${rust_channel}" >&2
+              exit 1
+            fi
+            if ! compiler_ready; then
+              printf 'Rust %s still fails readiness after installation before API prepare.\n' "${rust_channel}" >&2
+              exit 1
+            fi
+          fi
       - name: Select explicit API purpose and trusted baseline
         id: baseline
         shell: bash
@@ -167,6 +221,7 @@ jobs:
           overwrite: true
           retention-days: 7
       - name: Install and verify the exact candidate Cargo subcommand
+        if: steps.baseline.outputs.comparison_mode != 'private-locked-git'
         id: cargo-tool
         shell: bash
         run: |
@@ -176,7 +231,7 @@ jobs:
             --github-output "${GITHUB_OUTPUT}" --github-path "${GITHUB_PATH}" \
             --github-env "${GITHUB_ENV}"
       - name: Check selected public API compatibility
-        if: steps.baseline.outputs.kind != 'initial-contract'
+        if: steps.baseline.outputs.kind != 'initial-contract' && steps.baseline.outputs.comparison_mode != 'private-locked-git'
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
         with:
           rust-toolchain: ${{ steps.cargo-tool.outputs.rust_channel }}
@@ -186,8 +241,21 @@ jobs:
           release-type: ${{ steps.baseline.outputs.release_type }}
           baseline-rev: ${{ steps.baseline.outputs.baseline_rev }}
           baseline-version: ${{ steps.baseline.outputs.baseline_version }}
+      - name: Check the reviewed locked KubernetesLens Git baseline
+        id: private_api
+        if: steps.baseline.outputs.comparison_mode == 'private-locked-git'
+        shell: bash
+        env:
+          RUSTUP_AUTO_INSTALL: "0"
+          SELECTION_SHA256: ${{ steps.baseline.outputs.selection_sha256 }}
+        run: |
+          set -euo pipefail
+          uv run --locked --project _automation/automation python -m boxferry_ci.api_baselines run-private \
+            --repository-root source --report-json source/target/api-baseline.json \
+            --selection-sha256 "${SELECTION_SHA256}" --github-output "${GITHUB_OUTPUT}"
       - name: Expose purpose-bound successful API evidence
         id: result
+        if: steps.baseline.outputs.comparison_mode != 'private-locked-git'
         shell: bash
         env:
           SELECTION_SHA256: ${{ steps.baseline.outputs.selection_sha256 }}

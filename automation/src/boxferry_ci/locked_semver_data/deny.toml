@@ -1,0 +1,37 @@
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "MPL-2.0", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.8
+
+# Owner-approved BoxFerry #735 license additions for the private reviewed v2 tool only.
+exceptions = [
+  { crate = "git-version@=0.3.9", allow = ["BSD-2-Clause"] },
+  { crate = "git-version-macro@=0.3.9", allow = ["BSD-2-Clause"] },
+  { crate = "ring@=0.17.14", allow = ["ISC"] },
+  { crate = "rustls-webpki@=0.103.16", allow = ["ISC"] },
+  { crate = "subtle@=2.6.1", allow = ["BSD-3-Clause"] },
+  { crate = "untrusted@=0.9.0", allow = ["ISC"] },
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

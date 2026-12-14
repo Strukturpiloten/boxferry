@@ -38,6 +38,9 @@ explicit mounted source/index identity and a verified standalone-clone fallback.
 [ADR 0099](0099-candidate-coverage-tool-authority.md) selects one candidate-owned coverage
 CLI/compiler pair for local, shared CI and image validation while preserving scoped updater holds.
 
+[ADR 0105](0105-private-locked-git-api-baseline.md) scopes the private locked development
+comparator to the reviewed KubernetesLens Git baseline and governs its admission and retirement.
+
 [ADR 0096](0096-development-and-published-api-baselines.md) separates trusted development
 API comparisons from published release compatibility and exact-candidate evidence.
 
