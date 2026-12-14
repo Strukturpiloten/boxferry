@@ -861,7 +861,7 @@
         },
         {
           "path": "scripts/lib/observability-application.sh",
-          "sha256": "a06ec78ecd049abc6c54e2fdb1bbb161ad29dc07bb8164350f47e0bed33c92c1"
+          "sha256": "715cf2593d15a14b70f5fede792fb8f4a502fb984329f8c04aed752708ec5f44"
         },
         {
           "path": "scripts/lib/protected-service-alias-contract.py",
@@ -1211,7 +1211,7 @@
         },
         {
           "path": "scripts/lib/supabase-application.sh",
-          "sha256": "f8b2426e11226fae15ec0eeb9523870288b232dda485341e7e3bc50fb2529b1d"
+          "sha256": "5b6ad2430858bbdf334252b9e374d1b912cdb24cab3a518843c06c4cad2de8d5"
         },
         {
           "path": "scripts/lib/protected-service-alias-contract.py",

@@ -25,10 +25,11 @@ assert_static_diagnostic_tuple() {
       }
     }
     END { exit !(matching == count && mismatched == 0) }
-  ' "${diagnostic_base}" || {
-    printf 'Incorrect authored observability diagnostic for %s.\n' "${subject}" >&2
-    return 1
-  }
+  ' "${diagnostic_base}" ||
+    {
+      printf 'Incorrect authored observability diagnostic for %s.\n' "${subject}" >&2
+      return 1
+    }
 }
 
 for resource in backend alloy-data grafana-data loki-data prometheus-data telemetry-logs; do

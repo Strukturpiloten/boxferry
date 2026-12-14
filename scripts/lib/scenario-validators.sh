@@ -97,31 +97,33 @@ assert_named_absent() {
 
 assert_resource_member() {
   local output=$1 directory=$2 kind=$3 name=$4
-  if case "${output}" in
-    compose)
-      awk -v section="${kind}s" -v key="${name}" '
+  if
+    case "${output}" in
+      compose)
+        awk -v section="${kind}s" -v key="${name}" '
         $0 == section ":" { inside = 1; next }
         inside && /^[^ ]/ { inside = 0 }
         inside && ($0 == "  " key ":" || $0 == "  " key ": {}") { found = 1 }
         END { exit !found }
       ' "${directory}/compose.yaml"
-      ;;
-    quadlet)
-      if [[ "${kind}" == network ]]; then
-        [[ "${name}" != */* && "${name}" != *$'\n'* && "${name}" != *$'\r'* ]] &&
-          { [[ -f "${directory}/${name}.network" ]] ||
-            grep --recursive --fixed-strings --line-regexp --quiet \
-              --regexp "Network=${name}" --regexp "Network=${name}.network" "${directory}"; }
-      else
-        grep --recursive --extended-regexp --quiet "^Volume=${name}(\\.volume)?(:|$)" "${directory}"
-      fi
-      ;;
-    podman)
-      jq --exit-status --arg kind "${kind}" --arg name "${name}" \
-        '[.external_preconditions[]?, .operations[]?.resource] |
+        ;;
+      quadlet)
+        if [[ "${kind}" == network ]]; then
+          [[ "${name}" != */* && "${name}" != *$'\n'* && "${name}" != *$'\r'* ]] &&
+            { [[ -f "${directory}/${name}.network" ]] ||
+              grep --recursive --fixed-strings --line-regexp --quiet \
+                --regexp "Network=${name}" --regexp "Network=${name}.network" "${directory}"; }
+        else
+          grep --recursive --extended-regexp --quiet "^Volume=${name}(\\.volume)?(:|$)" "${directory}"
+        fi
+        ;;
+      podman)
+        jq --exit-status --arg kind "${kind}" --arg name "${name}" \
+          '[.external_preconditions[]?, .operations[]?.resource] |
          any(.kind == $kind and .name == $name)' "${directory}/podman.json" > /dev/null
-      ;;
-  esac then
+        ;;
+    esac
+  then
     return 0
   fi
 
@@ -207,11 +209,12 @@ assert_network_boundary_semantics() {
         }
       fi
       grep --extended-regexp --quiet \
-        "^Volume=${cache}(\\.volume)?:/cache:ro(,.*)?$" "${api_unit}" || {
-        printf 'Quadlet API unit is missing read-only cache volume %s: %s\n' \
-          "${cache}" "${api_unit}" >&2
-        return 1
-      }
+        "^Volume=${cache}(\\.volume)?:/cache:ro(,.*)?$" "${api_unit}" ||
+        {
+          printf 'Quadlet API unit is missing read-only cache volume %s: %s\n' \
+            "${cache}" "${api_unit}" >&2
+          return 1
+        }
       ;;
     podman)
       if [[ "${dual_attachment}" == true ]]; then
@@ -271,10 +274,11 @@ assert_selection_membership() {
   for name in ${expected}; do
     assert_named_member "${output}" "${directory}" "${name}" "${current_prefix:?caller must supply current_prefix}-${name}" ||
       assert_named_member "${output}" "${directory}" "${name}" "${current_prefix:?caller must supply current_prefix}-small-${name}" ||
-      assert_named_member "${output}" "${directory}" "${name}" "${current_prefix:?caller must supply current_prefix}-large-${name}" || {
-      printf 'Selection %s omitted expected member %s from %s.\n' "${selection}" "${name}" "${directory}" >&2
-      return 1
-    }
+      assert_named_member "${output}" "${directory}" "${name}" "${current_prefix:?caller must supply current_prefix}-large-${name}" ||
+      {
+        printf 'Selection %s omitted expected member %s from %s.\n' "${selection}" "${name}" "${directory}" >&2
+        return 1
+      }
   done
   for name in ${excluded}; do
     assert_named_absent "${output}" "${directory}" "${name}" "${current_prefix:?caller must supply current_prefix}-${name}"

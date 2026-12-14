@@ -461,8 +461,7 @@ immich_probe_published_api() {
 immich_valkey_commands() {
   local socket=$1 prefix=$2
   immich_remote "${socket}" exec "${prefix}-immich-redis" \
-    valkey-cli INFO commandstats | awk -F '[:,=]' \
-    '/^cmdstat_/ { for (field = 1; field <= NF; field++) if ($field == "calls") total += $(field + 1) } END { print total + 0 }'
+    valkey-cli INFO commandstats | awk -F '[:,=]' '/^cmdstat_/ { for (field = 1; field <= NF; field++) if ($field == "calls") total += $(field + 1) } END { print total + 0 }'
 }
 
 immich_assert_ml_boundary() {
@@ -524,9 +523,7 @@ immich_assert_application_boundaries() {
   ' "${inspect_file}" > /dev/null
   for container in database redis machine-learning; do
     immich_remote "${socket}" inspect --format '{{json .NetworkSettings.Networks}}' \
-      "${prefix}-immich-${container}" | jq --exit-status \
-      --arg backend "${prefix}-immich-backend" \
-      'has($backend) and (keys | length == 1)' > /dev/null
+      "${prefix}-immich-${container}" | jq --exit-status --arg backend "${prefix}-immich-backend" 'has($backend) and (keys | length == 1)' > /dev/null
   done
   immich_remote "${socket}" network inspect "${prefix}-immich-backend" |
     jq --exit-status '.[0].internal == true or .[0].Internal == true' > /dev/null
@@ -827,10 +824,11 @@ immich_verify_target() {
     return 1
   }
   [[ "${architecture}" == amd64 &&
-    "$(< "${artifact_root}/${id}.architecture")" =~ ^(x86_64|amd64)$ ]] || {
-    printf 'Observed architecture does not match Immich target %s.\n' "${id}" >&2
-    return 1
-  }
+    "$(< "${artifact_root}/${id}.architecture")" =~ ^(x86_64|amd64)$ ]] ||
+    {
+      printf 'Observed architecture does not match Immich target %s.\n' "${id}" >&2
+      return 1
+    }
   append_verified_evidence "${id}" "${image}" "${declared_version}" "${distribution}" \
     "${mode}" "${lane}" "${architecture}" "${artifact_root}/${id}" \
     nested-image immich-application
