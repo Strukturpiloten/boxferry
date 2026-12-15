@@ -1817,7 +1817,7 @@ def historical_report(
     branch: str,
     publish: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    report = core.evaluate(api, historical, state, now)
+    report = core.evaluate(api, historical, state, now, historical=True)
     state = report.pop("state")
     if publish:
         publish_historical_report(
@@ -3143,7 +3143,7 @@ def recover_retained(
             reservation.get(name) != value for name, value in bindings.items()
         ):
             raise RecoveryRefused("prepared retained-original bindings changed; budget suspended")
-        report = core.evaluate(api, historical, state, now)
+        report = core.evaluate(api, historical, state, now, historical=True)
         state = report.pop("state")
         if retained_pr(api, number, branch) != observed:
             raise RecoveryRefused("retained original changed during metadata evaluation")

@@ -477,7 +477,7 @@ class RecoveryTests(unittest.TestCase):
             patch.object(
                 core,
                 "evaluate",
-                side_effect=lambda api, candidate, state, now: {
+                side_effect=lambda api, candidate, state, now, *, historical: {
                     **passing(candidate),
                     "state": state,
                 },
@@ -1462,9 +1462,15 @@ class RecoveryTests(unittest.TestCase):
         published_history = False
 
         def evaluate(
-            api: core.GitHub, tested: core.Candidate, state: dict[str, Any], now: datetime
+            api: core.GitHub,
+            tested: core.Candidate,
+            state: dict[str, Any],
+            now: datetime,
+            *,
+            historical: bool = False,
         ) -> dict[str, Any]:
             new_state = deepcopy(state)
+            self.assertEqual(historical, tested.head == OLD_MERGE)
             new_state["first_seen"][old_seen if tested.head == OLD_MERGE else live_seen] = (
                 now.isoformat()
             )

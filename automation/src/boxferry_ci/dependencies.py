@@ -89,6 +89,8 @@ class DependencyContext:
     base_revision: str
     head_revision: str
     changed_paths: tuple[str, ...]
+    # Set by the trusted snapshot evaluator, never accepted in mapped context.
+    isolated_fedora_pin: bool = False
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> DependencyContext:

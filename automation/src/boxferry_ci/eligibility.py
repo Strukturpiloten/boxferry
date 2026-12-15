@@ -32,7 +32,7 @@ import zlib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.message import Message
 from http.client import HTTPException
@@ -1980,7 +1980,12 @@ def registry_fetch(api: GitHub, url: str, headers: dict[str, str] | None = None)
 
 
 def evaluate(
-    api: GitHub, candidate: Candidate, state: dict[str, Any], now: datetime
+    api: GitHub,
+    candidate: Candidate,
+    state: dict[str, Any],
+    now: datetime,
+    *,
+    historical: bool = False,
 ) -> dict[str, Any]:
     """Materialize inert dependency evidence only, then run the trusted age policy."""
     from .dependencies import DependencyContext, check_dependencies
@@ -2001,8 +2006,19 @@ def evaluate(
         base, head = root / "base", root / "head"
         base.mkdir()
         head.mkdir()
-        from .dependency_snapshots import AcquisitionError, validate_pair
-        from .operational import OperationalError, SnapshotCache
+        from .dependency_snapshots import (
+            AcquisitionError,
+            TreeEntries,
+            fedora_pin_tree,
+            isolated_fedora_pin_change,
+            validate_pair,
+        )
+        from .operational import (
+            PODMAN_LENS_REPOSITORY,
+            PODMAN_NATIVE_PINS,
+            OperationalError,
+            SnapshotCache,
+        )
 
         cache = SnapshotCache()
         try:
@@ -2011,6 +2027,39 @@ def evaluate(
             validate_pair(base, head, paths, repository=api.repository)
         except (AcquisitionError, OperationalError) as error:
             raise EligibilityError(str(error)) from error
+        if (
+            not historical
+            and candidate.scope in ("pull_request", "merge_group")
+            and api.repository == PODMAN_LENS_REPOSITORY
+            and paths == [PODMAN_NATIVE_PINS]
+        ):
+            verified: list[TreeEntries] = []
+            for revision_sha, snapshot_root in ((candidate.base, base), (candidate.head, head)):
+                try:
+                    tree = fedora_pin_tree(revision_sha, api.get)
+                except (AcquisitionError, EligibilityError, OSError):
+                    # Check the other side even if this optional proof is unavailable.
+                    continue
+                entry = tree.get(PODMAN_NATIVE_PINS)
+                path = snapshot_root / PODMAN_NATIVE_PINS
+                try:
+                    data = path.read_bytes() if path.exists() else None
+                except OSError as error:
+                    raise EligibilityError("exact Fedora pin snapshot is unavailable") from error
+                if (entry is None and data is not None) or (
+                    entry is not None
+                    and (
+                        entry[0] not in ("100644", "100755")
+                        or data is None
+                        or cache.get(entry[1]) != data
+                    )
+                ):
+                    raise EligibilityError(
+                        "exact Fedora pin snapshot disagrees with verified Git tree"
+                    )
+                verified.append(tree)
+            if len(verified) == 2 and isolated_fedora_pin_change(*verified):
+                context = replace(context, isolated_fedora_pin=True)
         result = check_dependencies(
             base,
             head,
@@ -2632,6 +2681,27 @@ def report_status(api: GitHub, report: dict[str, Any], run_id: int) -> None:
     )
 
 
+def _fedora_receipt_proof(report: dict[str, Any]) -> tuple[tuple[object, ...], ...]:
+    """Distinguish a verified tag and an actual waiver from ordinary age evidence."""
+    from .operational import PODMAN_NATIVE_PINS
+
+    results = report.get("results")
+    if not isinstance(results, list):
+        return ()
+    return tuple(
+        (
+            row.get("artifact_key"),
+            row.get("integrity"),
+            row.get("tag_evidence"),
+            row.get("age_policy"),
+        )
+        for row in results
+        if isinstance(row, dict)
+        and row.get("path") == PODMAN_NATIVE_PINS
+        and ("tag_evidence" in row or "age_policy" in row)
+    )
+
+
 def ordinary_receipt_context(
     api: GitHub,
     base: str,
@@ -3128,6 +3198,7 @@ def service(
                 and "fresh_binding" not in previous_report
                 and all(previous_report.get(key) == value for key, value in bindings.items())
                 and report["status"] == "pass"
+                and _fedora_receipt_proof(previous_report) == _fedora_receipt_proof(report)
             )
             # A restarted waiter must see a completed artifact BEFORE it starts.
             # Reuse the proven prior run instead of racing this run's upload.
@@ -3172,6 +3243,7 @@ def service(
                     receipt is not None
                     and receipt.report.get("status") == "pass"
                     and all(receipt.report.get(key) == value for key, value in bindings.items())
+                    and _fedora_receipt_proof(receipt.report) == _fedora_receipt_proof(report)
                 )
                 receipt_run_id = receipt.run_id if ready_receipt and receipt is not None else run_id
             reports[candidate.head] = report
@@ -3703,6 +3775,7 @@ def _wait_summary(payload: dict[str, object]) -> str:
             waiting_results = []
             actionable_count = 0
             unavailable = False
+            fedora_age_waived = False
             for result in results:
                 if not isinstance(result, dict) or result.get("status") not in (
                     "pass",
@@ -3712,6 +3785,8 @@ def _wait_summary(payload: dict[str, object]) -> str:
                     unavailable = True
                     continue
                 if result["status"] == "pass":
+                    if result.get("age_policy") == "podman-fedora-45-digest-only":
+                        fedora_age_waived = True
                     continue
                 actionable_count += 1
                 bucket = failed_results if result["status"] == "failure" else waiting_results
@@ -3743,6 +3818,11 @@ def _wait_summary(payload: dict[str, object]) -> str:
                 ):
                     details.append(f"file `{path}`")
                 lines.append("- " + "; ".join(details) + ".")
+            if fedora_age_waived:
+                lines.append(
+                    "The 72-hour observation hold was waived for an isolated PodmanLens "
+                    "Fedora 45 digest update. The canonical tag and exact index were verified."
+                )
             if unavailable:
                 lines.append("Dependency result details unavailable.")
             elif not actionable:
