@@ -28,6 +28,7 @@ from .private_api_delta import LOCK_PATCH_PATH, PRODUCER_REPOSITORY
 
 ReadJSON = Callable[[str], dict[str, Any]]
 ReadRegularFile = Callable[[str, str], bytes | None]
+TreeEntries = dict[str, tuple[str, str]]
 _COMPARE_FILE_CAP = 300
 _TREE_TYPES = {
     "040000": "tree",
@@ -78,7 +79,9 @@ def _commit_tree(commit: object, revision: str) -> str:
     return sha
 
 
-def _verified_tree(tree_sha: str, read_json: ReadJSON) -> dict[str, tuple[str, str]]:
+def _verified_tree(
+    tree_sha: str, read_json: ReadJSON, *, include_trees: bool = False
+) -> TreeEntries:
     """Rebuild each Git tree object from its immediate entries before using any leaves."""
     document = read_json(f"git/trees/{tree_sha}?recursive=1")
     if not isinstance(document, dict):
@@ -129,7 +132,29 @@ def _verified_tree(tree_sha: str, read_json: ReadJSON) -> dict[str, tuple[str, s
         header = f"tree {len(body)}\0".encode("ascii")
         if hashlib.sha1(header + body, usedforsecurity=False).hexdigest() != expected:
             raise AcquisitionError("candidate Git tree does not reconstruct its immutable object")
+    if include_trees:
+        leaves.update({path: ("040000", sha) for path, sha in objects.items() if path})
     return leaves
+
+
+def fedora_pin_tree(revision: str, read_json: ReadJSON) -> TreeEntries:
+    """Prove one side independently, including whether the canonical pin is absent."""
+    _revision(revision)
+    return _verified_tree(
+        _commit_tree(read_json(f"git/commits/{revision}"), revision), read_json, include_trees=True
+    )
+
+
+def isolated_fedora_pin_change(before: TreeEntries, after: TreeEntries) -> bool:
+    """Use two verified trees to prove that only the canonical pin file changed."""
+    old, new = before.get(PODMAN_NATIVE_PINS), after.get(PODMAN_NATIVE_PINS)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    return (
+        old is not None
+        and new is not None
+        and old[0] == new[0] == "100644"
+        and changed == {PODMAN_NATIVE_PINS, PODMAN_NATIVE_PINS.rpartition("/")[0]}
+    )
 
 
 def _saturated_paths(

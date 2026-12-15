@@ -29,6 +29,9 @@ and successful native/App qualification precede activation.
 
 ## Active decisions
 
+[ADR 0103](0103-fedora45-same-tag-admission.md) waives age for an isolated
+PodmanLens Fedora 45 base-image digest replacement after exact index and tag verification.
+
 [ADR 0101](0101-retire-zero-age-delta-bootstrap.md) retires the two-repair proof from new shared
 waiter revisions and retains exact-base service admission and historical evidence.
 

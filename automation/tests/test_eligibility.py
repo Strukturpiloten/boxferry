@@ -3565,6 +3565,159 @@ jobs_extra:
             rerun.assert_called_once()
         self.assertTrue(self.api.posted[-1][1]["target_url"].endswith("/10"))
 
+    def test_completed_receipt_reuse_requires_the_current_fedora_proof(self) -> None:
+        from boxferry_ci import recovery
+
+        digest = "sha256:" + "d" * 64
+        ordinary_row = {
+            "path": "scripts/native-runtime-pins.sh",
+            "status": "pass",
+            "artifact_key": "e" * 64,
+            "integrity": [digest],
+        }
+        verified = {
+            **ordinary_row,
+            "tag_evidence": {"reference": "registry.fedoraproject.org/fedora:45", "digest": digest},
+        }
+        waived = {**verified, "age_policy": "podman-fedora-45-digest-only"}
+        cases = (
+            ("waiver to ordinary", waived, ordinary_row, False),
+            ("ordinary to waiver", ordinary_row, waived, False),
+            ("waiver to verified mature", waived, verified, False),
+            ("verified mature to waiver", verified, waived, False),
+            (
+                "changed digest",
+                waived,
+                {
+                    **waived,
+                    "tag_evidence": {**verified["tag_evidence"], "digest": "sha256:" + "a" * 64},
+                },
+                False,
+            ),
+            (
+                "changed reference",
+                waived,
+                {**waived, "tag_evidence": {**verified["tag_evidence"], "reference": "other"}},
+                False,
+            ),
+            ("equivalent waiver", waived, {**waived, "evidence_at": NOW.isoformat()}, True),
+            ("ordinary repeat", ordinary_row, ordinary_row, True),
+        )
+        responses = deepcopy(self.api.responses)
+        statuses = f"commits/{HEAD}/statuses?per_page=100"
+        for label, old_row, new_row, reuse in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temporary:
+                self.api = API()
+                self.api.responses = deepcopy(responses)
+                previous = state_payload()
+                report = {
+                    "status": "pass",
+                    "candidate_sha": HEAD,
+                    "base_sha": BASE,
+                    "source_head_sha": SOURCE,
+                    "scope": "pull_request",
+                    "pull_request": 17,
+                    "results": [new_row],
+                }
+                previous["reports"][HEAD] = {**report, "results": [old_row]}
+                self.install_artifact(previous)
+                self.api.responses["actions/runs/11"] = {
+                    **run_metadata(11),
+                    "status": "in_progress",
+                    "conclusion": None,
+                }
+                self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
+                    {"number": 17}
+                ]
+                self.api.responses[
+                    "actions/workflows/ci.yml/runs?event=merge_group&per_page=20"
+                ] = {"workflow_runs": []}
+                self.api.responses[statuses] = [
+                    {
+                        "context": subject.STATUS_CONTEXT,
+                        "state": "success",
+                        "target_url": f"https://github.com/{REPOSITORY}/actions/runs/10",
+                        "creator": {"login": "github-actions[bot]"},
+                    }
+                ]
+                output = Path(temporary) / subject.STATE_FILE
+                with (
+                    patch.object(subject, "previous_state", return_value=previous),
+                    patch.object(
+                        subject,
+                        "evaluate",
+                        return_value={**report, "state": previous["dependency_state"]},
+                    ),
+                    patch.object(subject, "ordinary_receipt_context", return_value=None),
+                    patch.object(recovery, "probe_retained", return_value=None),
+                    patch.object(recovery, "recover", side_effect=lambda *args, **_kwargs: args[3]),
+                    patch.object(subject, "rerun_ready") as rerun,
+                ):
+                    result = subject.service(
+                        self.api,
+                        event_name="schedule",
+                        event={},
+                        implementation=IMPLEMENTATION,
+                        run_id=11,
+                        output=output,
+                        now=NOW,
+                    )
+                if not reuse:
+                    rerun.assert_not_called()
+                self.assertEqual(result["reports"][HEAD], report)
+                self.assertEqual(result["dependency_state"], previous["dependency_state"])
+                path, status = self.api.posted[-1]
+                self.assertEqual(path, f"statuses/{HEAD}")
+                expected_run = 10 if reuse else 11
+                self.assertEqual(
+                    status["target_url"],
+                    f"https://github.com/{REPOSITORY}/actions/runs/{expected_run}",
+                )
+                self.api.responses[statuses].insert(
+                    0, {**status, "creator": {"login": "github-actions[bot]"}}
+                )
+                if not reuse:
+                    self.assertIsNone(
+                        subject.verified_candidate_receipt(
+                            self.api,
+                            HEAD,
+                            IMPLEMENTATION,
+                            "main",
+                            NOW,
+                            expected_base_sha=BASE,
+                        )
+                    )
+                    self.api.responses["actions/runs/11"].update(
+                        status="completed", conclusion="success"
+                    )
+                    self.api.archives[111] = zip_state(result)
+                    self.api.responses["actions/runs/11/artifacts?per_page=100"] = {
+                        "total_count": 1,
+                        "artifacts": [
+                            {
+                                "id": 111,
+                                "name": subject.ARTIFACT_NAME,
+                                "size_in_bytes": len(self.api.archives[111]),
+                                "expired": False,
+                            }
+                        ],
+                    }
+                receipt = subject.verified_candidate_receipt(
+                    self.api,
+                    HEAD,
+                    IMPLEMENTATION,
+                    "main",
+                    NOW,
+                    expected_base_sha=BASE,
+                )
+                assert receipt is not None
+                self.assertEqual(receipt.run_id, expected_run)
+                self.assertEqual(receipt.report["results"], [old_row if reuse else new_row])
+                self.assertEqual(
+                    "hold was waived" in subject.summary(receipt.report),
+                    new_row.get("age_policy") == "podman-fedora-45-digest-only",
+                )
+
     def test_ordinary_cargo_retry_survives_other_pr_and_queue_only_scans(self) -> None:
         from test_dependencies import OLD, YOUNG, cargo_metadata, cargo_record
 

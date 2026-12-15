@@ -18,6 +18,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from http.client import IncompleteRead
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +43,7 @@ PODMAN_LENS_REPOSITORY = "Strukturpiloten/podman-lens"
 PODMAN_NATIVE_PINS = "scripts/native-runtime-pins.sh"
 FEDORA_IMAGE = "registry.fedoraproject.org/fedora"
 FEDORA_BASE = FEDORA_IMAGE + ":45"
+FEDORA_TAG_MANIFEST = "https://registry.fedoraproject.org/v2/fedora/manifests/45"
 NATIVE_PIN_ASSIGNMENT = re.compile(
     r"readonly PODMAN_NATIVE_[A-Z0-9_]+=(?:[A-Za-z0-9_.:/@+-]+"
     r'|"v?\$\{PODMAN_NATIVE_[A-Z0-9_]+(?:%%-\*|#\*-)?\}")'
@@ -67,14 +69,17 @@ FEATURE_REF = re.compile(
     r"(?P<registry>[a-z0-9.-]+)/(?P<name>[a-z0-9_./-]+):"
     r"(?P<version>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})\Z"
 )
-MEDIA_TYPES = frozenset(
+INDEX_MEDIA_TYPES = frozenset(
     {
-        "application/vnd.oci.image.manifest.v1+json",
         "application/vnd.oci.image.index.v1+json",
-        "application/vnd.docker.distribution.manifest.v2+json",
         "application/vnd.docker.distribution.manifest.list.v2+json",
     }
 )
+MEDIA_TYPES = INDEX_MEDIA_TYPES | {
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+}
+MANIFEST_ACCEPT = ", ".join(sorted(MEDIA_TYPES))
 
 
 class OperationalError(ValueError):
@@ -296,11 +301,6 @@ def _probe(text: str, path: str) -> list[Pin]:
     return found
 
 
-def _fedora_base(root: Path) -> Pin | None:
-    text = _read(root, PODMAN_NATIVE_PINS)
-    return None if text is None else parse_fedora_base(text)
-
-
 def parse_fedora_base(text: str) -> Pin:
     """Read the owned Fedora slot as data for both eligibility and qualification."""
     lines = text.split("\n")
@@ -323,6 +323,13 @@ def parse_fedora_base(text: str) -> Pin:
             "PodmanLens native base image must retain the reviewed Fedora 45 source"
         )
     return _ref(literal, PODMAN_NATIVE_PINS, index + 1)
+
+
+def _only_fedora_digest_changed(before: str, after: str, old: Pin, new: Pin) -> bool:
+    expected = before.split("\n")
+    declaration = f"readonly PODMAN_NATIVE_BASE_IMAGE={FEDORA_BASE}@"
+    expected[old.line - 1] = declaration + new.digest
+    return "\n".join(expected) == after
 
 
 def _image_json(text: str, path: str) -> list[Pin]:
@@ -796,13 +803,13 @@ def _format(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def verify_manifest(pin: Pin, request: Request) -> None:
+def verify_manifest(pin: Pin, request: Request) -> dict[str, Any]:
     """Read only an exact reviewed-origin manifest, with anonymous pull authentication."""
     if pin.kind != "oci" or not pin.covered:
         raise OperationalError("manifest identity is outside reviewed origin/repository policy")
     _ref(f"{pin.source}/{pin.name}@{pin.digest}", pin.path, pin.line)
     url = f"https://{pin.source}/v2/{pin.name}/manifests/{pin.digest}"
-    headers = {"Accept": ", ".join(sorted(MEDIA_TYPES))}
+    headers = {"Accept": MANIFEST_ACCEPT}
     try:
         data = request(url, headers)
     except urllib.error.HTTPError as error:
@@ -841,10 +848,7 @@ def verify_manifest(pin: Pin, request: Request) -> None:
         or manifest.get("mediaType") not in MEDIA_TYPES
     ):
         raise OperationalError("registry manifest has an unsupported schema or media type")
-    index = manifest["mediaType"] in {
-        "application/vnd.oci.image.index.v1+json",
-        "application/vnd.docker.distribution.manifest.list.v2+json",
-    }
+    index = manifest["mediaType"] in INDEX_MEDIA_TYPES
     descriptors = manifest.get("manifests") if index else manifest.get("layers")
     if not isinstance(descriptors, list) or (index and not descriptors):
         raise OperationalError("registry manifest descriptors are malformed")
@@ -861,6 +865,28 @@ def verify_manifest(pin: Pin, request: Request) -> None:
             or (index and descriptor["mediaType"] not in MEDIA_TYPES)
         ):
             raise OperationalError("registry manifest descriptor identity is malformed")
+    return manifest
+
+
+def _verify_fedora_tag(digest: str, manifest: dict[str, Any], request: Request) -> None:
+    """Bind the canonical tag to the same validated index on this evaluation."""
+    if manifest["mediaType"] not in INDEX_MEDIA_TYPES:
+        raise OperationalError("Fedora 45 base must be an image index")
+    platforms = [descriptor.get("platform") for descriptor in manifest["manifests"]]
+    if (
+        sum(
+            isinstance(platform, dict)
+            and platform.get("os") == "linux"
+            and platform.get("architecture") == "amd64"
+            for platform in platforms
+        )
+        != 1
+    ):
+        raise OperationalError("Fedora 45 base index must select one linux/amd64 manifest")
+    # Check the mutable tag after the digest read. A tag header alone proves no bytes.
+    data = request(FEDORA_TAG_MANIFEST, {"Accept": MANIFEST_ACCEPT})
+    if "sha256:" + hashlib.sha256(data).hexdigest() != digest:
+        raise OperationalError("canonical Fedora 45 tag bytes differ from the pinned SHA-256")
 
 
 def check_operational(
@@ -876,6 +902,7 @@ def check_operational(
 ) -> dict[str, Any]:
     """Return outcomes using the caller's one ledger and metadata/request budgets."""
     report: dict[str, Any] = {"results": [], "coverage_gaps": []}
+    fedora_replacement: Pin | None = None
     try:
         from .dependencies import REPOSITORIES
 
@@ -906,15 +933,24 @@ def check_operational(
             after[pin.key] = pin
         introduced = [after[key] for key in sorted(after.keys() - before.keys())]
         if context is not None and context.repository == PODMAN_LENS_REPOSITORY:
-            old_fedora, new_fedora = _fedora_base(base), _fedora_base(head)
-            if new_fedora is None:
+            old_text, new_text = _read(base, PODMAN_NATIVE_PINS), _read(head, PODMAN_NATIVE_PINS)
+            old_fedora = parse_fedora_base(old_text) if old_text is not None else None
+            if new_text is None:
                 raise OperationalError(
                     "owned PodmanLens Fedora image pin is missing from the candidate"
                 )
+            new_fedora = parse_fedora_base(new_text)
             # Compare the owned slot directly so a duplicate elsewhere in the base
             # cannot make a change to this pin disappear from the introduced set.
             if old_fedora is None or old_fedora.key != new_fedora.key:
                 introduced.append(new_fedora)
+                if (
+                    context.isolated_fedora_pin
+                    and old_text is not None
+                    and old_fedora is not None
+                    and _only_fedora_digest_changed(old_text, new_text, old_fedora, new_fedora)
+                ):
+                    fedora_replacement = new_fedora
         if sum(pin.covered or pin.kind == "unsupported-runner" for pin in introduced) > remaining:
             raise OperationalError("combined introduced identities exceed their request bound")
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError) as error:
@@ -942,8 +978,7 @@ def check_operational(
             }
         )
         return report
-    # Author identity controls only the registry first-party exemption. Every
-    # introduced covered operational identity receives the same observation hold.
+    # Author identity controls only the registry first-party exemption.
     for pin in introduced:
         if pin.native_dated:
             continue
@@ -973,35 +1008,51 @@ def check_operational(
         }
         if pin.path == PODMAN_NATIVE_PINS:
             result["integrity"] = [pin.digest]
+        metadata_source = "registry manifest"
         try:
             if not pin.covered:
                 report["coverage_gaps"].append({"source": pin.source, "path": pin.path})
                 raise OperationalError(
                     "operational source or runner grammar lacks reviewed fallback"
                 )
-            if pin.key not in ledger:
-                if len(ledger) >= state_limit:
-                    raise OperationalError("shared first-seen state capacity exhausted")
-                if pin.kind == "oci":
-                    verify_manifest(pin, request)
+            waive_age = pin == fedora_replacement
+            known = pin.key in ledger
+            if not known and len(ledger) >= state_limit:
+                raise OperationalError("shared first-seen state capacity exhausted")
+            observed = _instant(ledger[pin.key], now) if known else now
+            if pin.kind == "oci" and (waive_age or not known):
+                manifest = verify_manifest(pin, request)
+                if waive_age:
+                    metadata_source = "canonical Fedora 45 tag manifest"
+                    _verify_fedora_tag(pin.digest, manifest, request)
+                    result["tag_evidence"] = {"reference": FEDORA_BASE, "digest": pin.digest}
+            if not known:
                 ledger[pin.key] = _format(now)
-            observed = _instant(ledger[pin.key], now)
             result["evidence_at"] = _format(observed)
             if now < observed + HOLD:
-                result.update(
-                    status="waiting",
-                    retry_at=_format(observed + HOLD),
-                    retry_eligible=True,
-                    reason="72-hour operational observation hold",
-                )
+                if waive_age:
+                    result.update(
+                        age_policy="podman-fedora-45-digest-only",
+                        reason="72-hour hold waived for isolated Fedora 45 digest update",
+                    )
+                else:
+                    result.update(
+                        status="waiting",
+                        retry_at=_format(observed + HOLD),
+                        retry_eligible=True,
+                        reason="72-hour operational observation hold",
+                    )
         except urllib.error.HTTPError as error:
-            result.update(status="failure", reason=f"registry manifest HTTP status {error.code}")
+            result.update(status="failure", reason=f"{metadata_source} HTTP status {error.code}")
             if error.code == 429 or error.code >= 500:
                 result.update(retry_at=_format(now + timedelta(hours=1)), retry_eligible=True)
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
             result.update(
                 status="failure",
-                reason=f"manifest acquisition: {type(error).__name__}",
+                reason=(
+                    f"{metadata_source.removeprefix('registry ')} acquisition: "
+                    f"{type(error).__name__}"
+                ),
                 retry_at=_format(now + timedelta(hours=1)),
                 retry_eligible=True,
             )

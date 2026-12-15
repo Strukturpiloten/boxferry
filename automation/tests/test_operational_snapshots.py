@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import io
 import json
+import socket
 import tarfile
 import tempfile
 import unittest
@@ -14,8 +15,9 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from http.client import HTTPResponse
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -414,6 +416,94 @@ class InventoryAPI(SnapshotAPI):
         return super().get(suffix)
 
 
+class FedoraTreeAPI(InventoryAPI):
+    """Supply independently composed immutable tree objects, including leaf modes."""
+
+    def __init__(self, files: dict[str, dict[str, bytes]], repository: str) -> None:
+        super().__init__(files)
+        self.repository = repository
+        self.modes: dict[tuple[str, str], str] = {}
+        self.hidden_path: str | None = None
+        self.proof_blobs: dict[tuple[str, str], bytes] = {}
+        self.absent_proof_blobs: set[tuple[str, str]] = set()
+        self.unavailable_proofs: set[str] = set()
+        self.reported_path: str | None = None
+        self.corrupt_tree = False
+        self.trees: dict[str, list[dict[str, str]]] = {}
+
+    def tree(self, revision: str) -> str:
+        directories: dict[str, list[dict[str, str]]] = {"": []}
+        for path, data in self.files[revision].items():
+            if (revision, path) in self.absent_proof_blobs:
+                continue
+            directory, _, name = path.rpartition("/")
+            parent = directory
+            while parent not in directories:
+                directories[parent] = []
+                parent = parent.rpartition("/")[0]
+            directories[directory].append(
+                {
+                    "path": name,
+                    "mode": self.modes.get((revision, path), "100644"),
+                    "type": "blob",
+                    "sha": blob_sha(self.proof_blobs.get((revision, path), data)),
+                }
+            )
+        recursive = []
+        for directory in sorted(directories, key=len, reverse=True):
+            entries = sorted(
+                directories[directory],
+                key=lambda row: row["path"] + ("/" if row["type"] == "tree" else ""),
+            )
+            body = b"".join(
+                f"{row['mode'].lstrip('0')} {row['path']}\0".encode() + bytes.fromhex(row["sha"])
+                for row in entries
+            )
+            sha = hashlib.sha1(f"tree {len(body)}\0".encode() + body, usedforsecurity=False)
+            recursive.extend(
+                {**row, "path": f"{directory}/{row['path']}" if directory else row["path"]}
+                for row in entries
+            )
+            if not directory:
+                root = sha.hexdigest()
+                self.trees[root] = recursive
+                return root
+            parent, _, name = directory.rpartition("/")
+            directories[parent].append(
+                {"path": name, "mode": "040000", "type": "tree", "sha": sha.hexdigest()}
+            )
+        raise AssertionError("fixture requires a root tree")
+
+    def get(self, suffix: str) -> dict[str, Any]:
+        if suffix.startswith("git/commits/"):
+            self._charge_request()
+            self.seen.append(suffix)
+            revision = suffix.removeprefix("git/commits/")
+            if revision in self.unavailable_proofs:
+                raise eligibility.ServiceUnavailable("fixture tree proof unavailable")
+            return {"sha": revision, "tree": {"sha": self.tree(revision)}}
+        if suffix.startswith("git/trees/"):
+            oid = suffix.removeprefix("git/trees/").split("?", 1)[0]
+            if oid in self.trees:
+                self._charge_request()
+                self.seen.append(suffix)
+                tree = self.trees[oid]
+                return {
+                    "sha": oid,
+                    "tree": tree[:-1] if self.corrupt_tree else tree,
+                    "truncated": False,
+                }
+        response = super().get(suffix)
+        if suffix.startswith("compare/"):
+            if self.reported_path is not None:
+                response["files"] = [{"filename": self.reported_path}]
+            else:
+                response["files"] = [
+                    row for row in response["files"] if row["filename"] != self.hidden_path
+                ]
+        return response
+
+
 class FedoraAgeSnapshots(unittest.TestCase):
     """Exercise trusted candidate snapshots and the PR/queue age policy together."""
 
@@ -447,6 +537,7 @@ class FedoraAgeSnapshots(unittest.TestCase):
             "readonly PODMAN_NATIVE_RPM_BUILD=6.1.9-1.fc45\n"
             'readonly PODMAN_NATIVE_VERSION="v${PODMAN_NATIVE_RPM_BUILD%%-*}"\n'
             'readonly PODMAN_NATIVE_RPM_RELEASE="${PODMAN_NATIVE_RPM_BUILD#*-}"\n'
+            f"readonly PODMAN_NATIVE_RPM_SHA256={'8' * 64}\n"
             f"# renovate: datasource=docker depName={self.image}\n"
             f"readonly PODMAN_NATIVE_BASE_IMAGE={self.image}:45@{digest}\n"
         ).encode()
@@ -458,12 +549,332 @@ class FedoraAgeSnapshots(unittest.TestCase):
         scope: str = "pull_request",
         tested: str = HEAD,
         api: SnapshotAPI | None = None,
+        historical: bool = False,
     ) -> dict[str, Any]:
         if api is None:
             api = InventoryAPI(self.files)
             api.repository = self.repository
         candidate = eligibility.Candidate(BASE, tested, 184, HEAD, "renovate[bot]", "Bot", scope)
-        return eligibility.evaluate(api, candidate, self.state, now)
+        return eligibility.evaluate(api, candidate, self.state, now, historical=historical)
+
+    def test_exact_pr_and_queue_waive_only_age_and_verify_each_manifest(self) -> None:
+        api = FedoraTreeAPI(self.files, self.repository)
+        queued = self.manifest.replace(b'"size":572', b'"size":574')
+        queued_digest = "sha256:" + hashlib.sha256(queued).hexdigest()
+        self.files[self.queue][self.path] = self.pins(queued_digest)
+        for scope, tested, digest, manifest in (
+            ("pull_request", HEAD, self.digest, self.manifest),
+            ("merge_group", self.queue, queued_digest, queued),
+        ):
+            with (
+                self.subTest(scope=scope),
+                patch.object(eligibility, "registry_fetch", return_value=manifest) as fetch,
+            ):
+                first = self.evaluate(api=api, scope=scope, tested=tested)
+                self.assertEqual(first["status"], "pass")
+                self.assertEqual(first["base_sha"], BASE)
+                self.assertEqual(first["candidate_sha"], tested)
+                self.assertEqual(first["source_head_sha"], HEAD)
+                self.assertEqual(first["scope"], scope)
+                self.assertFalse(first["first_party_exempt"])
+                self.assertFalse(first["retry_eligible"])
+                self.assertIsNone(first["retry_at"])
+                (row,) = first["results"]
+                self.assertEqual(row["path"], self.path)
+                self.assertEqual(row["integrity"], [digest])
+                self.assertEqual(row["age_evidence"], "manifest-first-seen")
+                self.assertEqual(row["age_policy"], "podman-fedora-45-digest-only")
+                self.assertEqual(
+                    row["tag_evidence"], {"reference": self.image + ":45", "digest": digest}
+                )
+                self.assertIn(
+                    "The canonical tag and exact index were verified.", eligibility.summary(first)
+                )
+                self.assertEqual(row["evidence_at"], "2026-11-03T12:00:00Z")
+                self.assertEqual(
+                    first["state"]["first_seen"][row["artifact_key"]], row["evidence_at"]
+                )
+                self.assertEqual(
+                    [call.args[1] for call in fetch.call_args_list],
+                    [self.manifest_url + digest, self.manifest_url + "45"],
+                )
+                self.assertEqual(fetch.call_args_list[0].args[2], fetch.call_args_list[1].args[2])
+                self.state = first["state"]
+                fetch.reset_mock()
+                # The digest remains available even when the canonical tag has moved.
+                moved = manifest.replace(b'"schemaVersion":2,', b'"schemaVersion":2, ')
+                fetch.side_effect = [manifest, moved]
+                second = self.evaluate(api=api, scope=scope, tested=tested)
+                self.assertEqual(second["status"], "failure")
+                (refusal,) = second["results"]
+                self.assertNotIn("age_policy", refusal)
+                self.assertNotIn("tag_evidence", refusal)
+                self.assertEqual(
+                    refusal["reason"],
+                    "canonical Fedora 45 tag bytes differ from the pinned SHA-256",
+                )
+                self.assertEqual(second["state"], self.state)
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_unavailable_tag_does_not_seed_state_or_reuse_a_digest_only_observation(self) -> None:
+        for scope, tested in (("pull_request", HEAD), ("merge_group", self.queue)):
+            with self.subTest(scope=scope):
+                self.state = {"schema_version": 1, "first_seen": {}}
+                api = FedoraTreeAPI(self.files, self.repository)
+                unavailable = HTTPError(self.manifest_url + "45", 503, "fixture", Message(), None)
+                with patch.object(
+                    eligibility, "registry_fetch", side_effect=[self.manifest, unavailable]
+                ):
+                    missing = self.evaluate(api=api, scope=scope, tested=tested)
+                self.assertEqual(missing["status"], "failure")
+                self.assertEqual(missing["state"]["first_seen"], {})
+                self.assertEqual(
+                    missing["results"][0]["reason"],
+                    "canonical Fedora 45 tag manifest HTTP status 503",
+                )
+                self.assertTrue(missing["retry_eligible"])  # Original transient failure policy.
+                with patch.object(
+                    eligibility, "registry_fetch", return_value=self.manifest
+                ) as fetch:
+                    old = self.evaluate(scope=scope, tested=tested)
+                    fetch.assert_called_once()
+                self.assertEqual(old["status"], "waiting")
+                self.state = old["state"]
+                with patch.object(
+                    eligibility, "registry_fetch", side_effect=[self.manifest, unavailable]
+                ) as fetch:
+                    refusal = self.evaluate(api=api, scope=scope, tested=tested)
+                self.assertEqual(refusal["status"], "failure")
+                self.assertEqual(refusal["state"], self.state)
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_matching_bytes_without_one_linux_amd64_manifest_do_not_qualify(self) -> None:
+        original = json.loads(self.manifest)
+        media_type = "application/vnd.oci.image.manifest.v1+json"
+        non_index = {
+            "schemaVersion": 2,
+            "mediaType": media_type,
+            "config": {"mediaType": media_type, "size": 1, "digest": "sha256:" + "a" * 64},
+            "layers": [],
+        }
+        for manifest in (
+            non_index,
+            json.loads(self.manifest.replace(b"amd64", b"arm64")),
+            {**original, "manifests": original["manifests"] * 2},
+        ):
+            payload = json.dumps(manifest).encode()
+            self.files[HEAD][self.path] = self.pins("sha256:" + hashlib.sha256(payload).hexdigest())
+            with (
+                self.subTest(manifest=manifest),
+                patch.object(eligibility, "registry_fetch", return_value=payload) as fetch,
+            ):
+                report = self.evaluate(api=FedoraTreeAPI(self.files, self.repository))
+                self.assertEqual(report["status"], "failure")
+                self.assertEqual(report["state"]["first_seen"], {})
+                self.assertNotIn("age_policy", report["results"][0])
+                # The tag cannot supply missing index or architecture proof.
+                fetch.assert_called_once()
+
+    def test_nonisolated_content_and_unproved_scope_retain_the_delay(self) -> None:
+        for control in (
+            "companion",
+            "hidden companion",
+            "RPM change",
+            "RPM checksum change",
+            "extra comment",
+            "file mode",
+            "already executable",
+            "bad tree hash",
+            "historical",
+        ):
+            for scope, tested in (("pull_request", HEAD), ("merge_group", self.queue)):
+                with (
+                    self.subTest(control=control, scope=scope),
+                    patch.object(
+                        eligibility, "registry_fetch", return_value=self.manifest
+                    ) as fetch,
+                ):
+                    files = deepcopy(self.files)
+                    api = FedoraTreeAPI(files, self.repository)
+                    if control in ("companion", "hidden companion"):
+                        files[tested]["Cargo.lock"] = b"# fixture companion\n"
+                        if control == "hidden companion":
+                            api.hidden_path = "Cargo.lock"
+                    if control == "RPM change":
+                        files[tested][self.path] = self.new_pins.replace(b"6.1.9-1", b"6.1.9-2")
+                    if control == "RPM checksum change":
+                        files[tested][self.path] = self.new_pins.replace(b"8" * 64, b"9" * 64)
+                    if control == "extra comment":
+                        files[tested][self.path] += b"# fixture companion\n"
+                    if control in ("file mode", "already executable"):
+                        api.modes[tested, self.path] = "100755"
+                        if control == "already executable":
+                            api.modes[BASE, self.path] = "100755"
+                    if control == "bad tree hash":
+                        api.corrupt_tree = True
+                    report = self.evaluate(
+                        api=api, scope=scope, tested=tested, historical=control == "historical"
+                    )
+                    self.assertEqual(report["status"], "waiting")
+                    self.assertEqual(
+                        report["results"][0]["reason"], "72-hour operational observation hold"
+                    )
+                    self.assertNotIn("age_policy", report["results"][0])
+                    fetch.assert_called_once()
+                    self.assertEqual(fetch.call_args.args[1], self.manifest_url + self.digest)
+                    self.assertEqual(
+                        any(call.startswith("git/commits/") for call in api.seen),
+                        control not in ("companion", "historical"),
+                    )
+
+    def test_verified_pin_contradiction_cannot_use_an_old_ordinary_age(self) -> None:
+        with patch.object(eligibility, "registry_fetch", return_value=self.manifest):
+            self.state = self.evaluate()["state"]
+        now = NOW + timedelta(hours=73)
+        for scope, tested in (("pull_request", HEAD), ("merge_group", self.queue)):
+            with self.subTest(scope=scope), patch.object(eligibility, "registry_fetch") as fetch:
+                # Without an optional proof the coherent, mature snapshot can pass normally.
+                unavailable = self.evaluate(scope=scope, tested=tested, now=now)
+                self.assertEqual(unavailable["status"], "pass")
+                self.assertNotIn("tag_evidence", unavailable["results"][0])
+                for revision in (BASE, tested):
+                    for hidden in (False, True):
+                        with self.subTest(revision=revision, hidden=hidden):
+                            files = deepcopy(self.files)
+                            api = FedoraTreeAPI(files, self.repository)
+                            api.proof_blobs[revision, self.path] = self.pins("sha256:" + "f" * 64)
+                            if hidden:
+                                files[tested]["README.md"] = b"# fixture companion\n"
+                                api.hidden_path = "README.md"
+                            with self.assertRaisesRegex(
+                                eligibility.EligibilityError,
+                                "exact Fedora pin snapshot disagrees with verified Git tree",
+                            ):
+                                self.evaluate(api=api, scope=scope, tested=tested, now=now)
+                fetch.assert_not_called()
+
+    def test_one_unavailable_tree_does_not_discard_a_verified_pin_contradiction(self) -> None:
+        for scope, tested in (("pull_request", HEAD), ("merge_group", self.queue)):
+            for contradicted, unavailable in ((BASE, tested), (tested, BASE)):
+                for fault in ("wrong bytes", "absent", "nonregular"):
+                    with (
+                        self.subTest(scope=scope, contradicted=contradicted, fault=fault),
+                        patch.object(eligibility, "registry_fetch") as fetch,
+                    ):
+                        files = deepcopy(self.files)
+                        # The acquired snapshots falsely agree, which would produce an empty pass.
+                        verified_pin = files[contradicted][self.path]
+                        files[contradicted][self.path] = files[unavailable][self.path]
+                        api = FedoraTreeAPI(files, self.repository)
+                        api.reported_path = self.path
+                        api.unavailable_proofs.add(unavailable)
+                        if fault == "wrong bytes":
+                            api.proof_blobs[contradicted, self.path] = verified_pin
+                        if fault == "absent":
+                            api.absent_proof_blobs.add((contradicted, self.path))
+                        if fault == "nonregular":
+                            api.modes[contradicted, self.path] = "120000"
+                        with self.assertRaisesRegex(
+                            eligibility.EligibilityError,
+                            "exact Fedora pin snapshot disagrees with verified Git tree",
+                        ):
+                            self.evaluate(api=api, scope=scope, tested=tested)
+                        self.assertEqual(
+                            [call for call in api.seen if call.startswith("git/commits/")],
+                            [f"git/commits/{BASE}"]
+                            + ([f"git/commits/{tested}"] if contradicted == tested else []),
+                        )
+                        fetch.assert_not_called()
+
+            for unavailable in (BASE, tested):
+                with (
+                    self.subTest(scope=scope, coherent_unavailable=unavailable),
+                    patch.object(
+                        eligibility, "registry_fetch", return_value=self.manifest
+                    ) as fetch,
+                ):
+                    api = FedoraTreeAPI(self.files, self.repository)
+                    api.unavailable_proofs.add(unavailable)
+                    report = self.evaluate(api=api, scope=scope, tested=tested)
+                    self.assertEqual(report["status"], "waiting")
+                    self.assertNotIn("tag_evidence", report["results"][0])
+                    self.assertEqual(fetch.call_args.args[1], self.manifest_url + self.digest)
+                    self.assertEqual(
+                        [call for call in api.seen if call.startswith("git/commits/")],
+                        [f"git/commits/{BASE}", f"git/commits/{tested}"],
+                    )
+
+    def test_truncated_chunked_tag_body_returns_a_scoped_retryable_failure(self) -> None:
+        class FakeSocket:
+            def makefile(self, _mode: str) -> io.BytesIO:
+                return io.BytesIO(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n6\r\nhi"
+                )
+
+        self.state["first_seen"]["a" * 64] = "2026-11-03T11:00:00Z"
+        for scope, tested in (("pull_request", HEAD), ("merge_group", self.queue)):
+            api = FedoraTreeAPI(self.files, self.repository)
+            response = HTTPResponse(cast(socket.socket, FakeSocket()))
+            response.begin()
+            with (
+                self.subTest(scope=scope),
+                patch.object(dependencies.urllib.request, "build_opener") as opener,
+            ):
+                open_call = opener.return_value.open
+                open_call.side_effect = [io.BytesIO(self.manifest), response]
+                report = self.evaluate(api=api, scope=scope, tested=tested)
+                self.assertEqual(report["status"], "failure")
+                self.assertEqual(report["scope"], scope)
+                self.assertEqual(report["candidate_sha"], tested)
+                self.assertTrue(report["retry_eligible"])
+                self.assertEqual(report["retry_at"], "2026-11-03T13:00:00Z")
+                self.assertEqual(report["state"], self.state)
+                (row,) = report["results"]
+                self.assertEqual(
+                    row["reason"], "canonical Fedora 45 tag manifest acquisition: IncompleteRead"
+                )
+                self.assertNotIn("tag_evidence", row)
+                self.assertEqual(
+                    [call.args[0].full_url for call in open_call.call_args_list],
+                    [self.manifest_url + self.digest, self.manifest_url + "45"],
+                )
+                self.assertTrue(
+                    all(call.kwargs["timeout"] == 20 for call in open_call.call_args_list)
+                )
+                self.assertEqual(api.requests, len(api.seen) + 2)
+
+    def test_mixed_oci_update_retains_both_holds(self) -> None:
+        self.files[HEAD][IMAGE] = json.dumps(
+            {"image": f"ghcr.io/example/tool:1.0.0@{DIGEST}"}
+        ).encode()
+        api = FedoraTreeAPI(self.files, self.repository)
+        with patch.object(
+            eligibility,
+            "registry_fetch",
+            side_effect=lambda _api, url, _headers: (
+                self.manifest if url.startswith(self.manifest_url) else MANIFEST
+            ),
+        ):
+            report = self.evaluate(api=api)
+        self.assertEqual(report["status"], "waiting")
+        self.assertEqual(
+            {row["path"]: row["status"] for row in report["results"]},
+            {self.path: "waiting", IMAGE: "waiting"},
+        )
+
+    def test_initial_declaration_retains_age_and_unchanged_pin_gets_no_exception(self) -> None:
+        self.files[HEAD][self.path] = self.old_pins
+        api = FedoraTreeAPI(self.files, self.repository)
+        with patch.object(eligibility, "registry_fetch") as fetch:
+            self.assertEqual(self.evaluate(api=api)["results"], [])
+            fetch.assert_not_called()
+        del self.files[BASE][self.path]
+        with patch.object(eligibility, "registry_fetch", return_value=self.manifest):
+            self.files[HEAD][self.path] = self.new_pins
+            initial = self.evaluate(api=api)
+        self.assertEqual(initial["status"], "waiting")
+        self.assertNotIn("age_policy", initial["results"][0])
 
     def test_exact_pr_and_queue_hold_matures_at_72_hours(self) -> None:
         api = InventoryAPI(self.files)
@@ -543,6 +954,7 @@ class FedoraAgeSnapshots(unittest.TestCase):
         self.assertEqual(report["retry_at"], "2026-11-09T20:00:00Z")
 
     def test_missing_wrong_or_malformed_manifest_cannot_seed_state(self) -> None:
+        api = FedoraTreeAPI(self.files, self.repository)
         missing = HTTPError("https://registry.fedoraproject.org", 404, "missing", Message(), None)
         for label, response, error in (("missing", b"", missing), ("wrong digest", b"{}", None)):
             with (
@@ -551,19 +963,20 @@ class FedoraAgeSnapshots(unittest.TestCase):
                     eligibility, "registry_fetch", return_value=response, side_effect=error
                 ),
             ):
-                report = self.evaluate()
+                report = self.evaluate(api=api)
                 self.assertEqual(report["status"], "failure")
                 self.assertEqual(report["state"]["first_seen"], {})
         malformed = self.manifest.replace(b'"schemaVersion":2', b'"schemaVersion":1')
         self.files[HEAD][self.path] = self.pins("sha256:" + hashlib.sha256(malformed).hexdigest())
         with patch.object(eligibility, "registry_fetch", return_value=malformed):
-            report = self.evaluate()
+            report = self.evaluate(api=api)
         self.assertEqual(report["status"], "failure")
         self.assertEqual(report["state"]["first_seen"], {})
 
     def test_malformed_or_future_observation_is_refused(self) -> None:
+        api = FedoraTreeAPI(self.files, self.repository)
         with patch.object(eligibility, "registry_fetch", return_value=self.manifest):
-            result = self.evaluate()
+            result = self.evaluate(api=api)
         key = result["results"][0]["artifact_key"]
         for observed in ("invalid", "2026-11-04T12:00:00Z"):
             with (
@@ -571,8 +984,20 @@ class FedoraAgeSnapshots(unittest.TestCase):
                 patch.object(eligibility, "registry_fetch") as fetch,
             ):
                 self.state["first_seen"][key] = observed
-                report = self.evaluate()
+                report = self.evaluate(api=api)
                 self.assertEqual(report["status"], "failure")
+                fetch.assert_not_called()
+
+    def test_invalid_prior_declaration_cannot_authorize_an_exception(self) -> None:
+        for old in (
+            self.old_pins.replace(b"fedora:45@", b"fedora:44@"),
+            self.pins("sha256:malformed"),
+        ):
+            self.files[BASE][self.path] = old
+            with self.subTest(old=old), patch.object(eligibility, "registry_fetch") as fetch:
+                report = self.evaluate(api=FedoraTreeAPI(self.files, self.repository))
+                self.assertEqual(report["status"], "failure")
+                self.assertEqual(report["state"]["first_seen"], {})
                 fetch.assert_not_called()
 
     def test_candidate_configuration_or_comparison_cannot_remove_coverage(self) -> None:
@@ -592,6 +1017,9 @@ class FedoraAgeSnapshots(unittest.TestCase):
         for changed in (
             without_pin,
             self.new_pins.replace(b"fedora:45@", b"fedora:46@"),
+            self.new_pins.replace(b"registry.fedoraproject.org", b"registry.example.org"),
+            self.new_pins.replace(b"/fedora", b"/other"),
+            self.new_pins.replace(self.digest.encode(), b"sha256:malformed"),
             self.new_pins.replace(b"datasource=docker", b"datasource=disabled"),
             self.new_pins + self.new_pins,
             b": <<'FAKE'\n" + self.new_pins + b"FAKE\n",

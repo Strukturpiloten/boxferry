@@ -112,7 +112,7 @@ class RetainedOriginalTests(unittest.TestCase):
             patch.object(
                 core,
                 "evaluate",
-                side_effect=lambda _api, candidate, state, _now: {
+                side_effect=lambda _api, candidate, state, _now, *, historical=False: {
                     **passing(candidate),
                     "status": status,
                     "state": deepcopy(state),
@@ -636,7 +636,7 @@ class RetainedOriginalTests(unittest.TestCase):
                     patch.object(
                         core,
                         "evaluate",
-                        side_effect=lambda _api, candidate, state, _now: {
+                        side_effect=lambda _api, candidate, state, _now, *, historical=False: {
                             **passing(candidate),
                             "state": state,
                         },
@@ -795,7 +795,7 @@ class RetainedOriginalTests(unittest.TestCase):
                     patch.object(
                         core,
                         "evaluate",
-                        side_effect=lambda _api, candidate, state, _now: {
+                        side_effect=lambda _api, candidate, state, _now, *, historical=False: {
                             **passing(candidate),
                             "state": state,
                         },
