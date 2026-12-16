@@ -16,6 +16,24 @@ Use separate logs for DockerLens's later native shell and KubernetesLens's indep
 | The listener reports suspended or refused recovery                      | Preserve the fence. Read the refusal and investigate only the missing proof. Ruleset bypass actors omitted from the listener's read remain unknown.                    |
 | The aggregate shows a separate audit, integrity, API or native failure  | Resolve that failure. A passing age check cannot answer it.                                                                                                            |
 
+The protected base's `.github/automation.json` selects the immutable admission
+reader. That reader revision determines the default queue timeout and the receipt
+scope checks. Updating only the proposed workflow pin leaves the base-selected
+reader in use.
+
+The updated reader gives the hosted `merge_group` receipt step up to 120 seconds
+inside the shared workflow's five-minute job. This includes polling, artifact
+download and verification. Compare the receipt-step deadline with the publisher's
+completed-success time and artifact availability. A pass published after the
+deadline cannot repair that attempt. Ordinary PR and fresh binding waiters keep
+their own defaults.
+
+The updated reader requires a completed, unmarked `merge_group` receipt for a
+hosted queue wait. A shared status that points to an ordinary or historical
+report cannot satisfy the queue even when the reported commit and base match.
+The waiter can accept a genuine queue receipt when it becomes visible on a
+later poll.
+
 ## If ordinary reconciliation stalls
 
 Before a separately authorized manual recovery, record the same-repository

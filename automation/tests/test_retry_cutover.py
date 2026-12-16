@@ -103,8 +103,8 @@ class CutoverAPI(CheckpointAPI):
                 if method == "POST":
                     if not isinstance(payload, dict):
                         raise AssertionError("fixture POST requires a JSON object")
-                    self.post(suffix, payload)
-                    return io.BytesIO(b"")
+                    created = self.post(suffix, payload)
+                    return io.BytesIO(json.dumps(created).encode() if created is not None else b"")
                 if suffix.startswith("actions/artifacts/") and suffix.endswith("/zip"):
                     identifier = int(suffix.split("/")[2])
                     if identifier not in self.archives:
@@ -242,6 +242,7 @@ class CutoverTests(unittest.TestCase):
         client = core.GitHub(self.api.repository, "fixture-token")
         client.request_limit = request_limit
         started = time.monotonic()
+        self.api.status_clock = NOW + timedelta(hours=75 if mature else 2, seconds=seq)
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(core, "build_opener", return_value=self.api),
@@ -253,7 +254,7 @@ class CutoverTests(unittest.TestCase):
                 implementation=source,
                 run_id=run["id"],
                 output=Path(directory) / core.STATE_FILE,
-                now=NOW + timedelta(hours=75 if mature else 2),
+                now=self.api.status_clock,
             )
         self.costs.append((client.requests, time.monotonic() - started))
         self.assertLess(client.requests, client.request_limit)

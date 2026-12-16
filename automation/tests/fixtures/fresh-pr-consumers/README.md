@@ -34,3 +34,13 @@ cleanup and failure propagation. This is a contract test of the existing PodmanL
 implementation, not a BoxFerry fork of that implementation or a native qualification
 claim. The immutable source revision above is its oracle version; the focused
 unittest command and evidence limitations are documented with the adoption contract.
+
+`podman-lens/retry-caller.yml.txt` is the frozen local PodmanLens #745 pilot with the reviewed gate-evidence opt-in
+added to its Required CI step. The pilot workflow was derived from protected #184
+`b119b2a31c8ffab7e25efa8e64ca57bec70036d6` and pinned to BoxFerry #771.
+Its SHA-256 is `83327b12b3419289570cb7ac87b1a9e27b35068b9160e2f8f769ba19a60f3604`.
+The fresh retry tests model that exact caller and adapt its automation revision
+to the existing inert producer stand-in. The producer's reviewed fingerprint
+normalizes only automation SHA literals and requires a new review if the
+caller's job topology or continuation wiring changes. The first-party fixture
+retains PodmanLens's MPL-2.0 provenance; it carries no claim of hosted adoption.

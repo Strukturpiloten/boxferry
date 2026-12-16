@@ -13,11 +13,16 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from itertools import count
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
+
+from test_eligibility import install_ordinary_provider
 
 from boxferry_ci import bootstrap
 from boxferry_ci import eligibility as core
@@ -201,12 +206,19 @@ def original_waiter(api: API, *, expected: int = 0) -> str:
         return stdout.getvalue()
 
 
-def complete_receipt(api: API, reports: dict[str, Any], run_id: int = 100) -> None:
+def complete_receipt(
+    api: API,
+    reports: dict[str, Any],
+    run_id: int = 100,
+    *,
+    recoveries: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     api.responses[f"compare/{B}...main"] = {"status": "ahead"}
     api.responses[f"actions/runs/{run_id}"] = {
         "id": run_id,
         "run_attempt": 1,
-        "created_at": NOW.isoformat(),
+        "created_at": (NOW - timedelta(seconds=30)).isoformat(),
+        "updated_at": NOW.isoformat(),
         "event": "workflow_run",
         "path": core.WORKFLOW_PATH,
         "head_branch": "main",
@@ -216,21 +228,21 @@ def complete_receipt(api: API, reports: dict[str, Any], run_id: int = 100) -> No
         "repository": {"full_name": api.repository},
         "referenced_workflows": [{"path": f"{core.SHARED_WORKFLOW_PATH}@{C}", "sha": C}],
     }
-    raw = archive(
-        {
-            "schema": 1,
-            "repository": api.repository,
-            "workflow_path": core.WORKFLOW_PATH,
-            "implementation_revision": C,
-            "run_id": run_id,
-            "run_attempt": 1,
-            "observed_at": NOW.isoformat(),
-            "reports": deepcopy(reports),
-            "reruns": {},
-            "dependency_state": {"schema_version": 1, "first_seen": {}},
-        },
-        core.STATE_FILE,
-    )
+    payload = {
+        "schema": 1,
+        "repository": api.repository,
+        "workflow_path": core.WORKFLOW_PATH,
+        "implementation_revision": C,
+        "run_id": run_id,
+        "run_attempt": 1,
+        "observed_at": NOW.isoformat(),
+        "reports": deepcopy(reports),
+        "reruns": {},
+        "dependency_state": {"schema_version": 1, "first_seen": {}},
+    }
+    if recoveries is not None:
+        payload["recoveries"] = deepcopy(recoveries)
+    raw = archive(payload, core.STATE_FILE)
     api.archives[run_id] = raw
     api.responses[f"actions/runs/{run_id}/artifacts?per_page=100"] = {
         "total_count": 1,
@@ -244,6 +256,7 @@ def complete_receipt(api: API, reports: dict[str, Any], run_id: int = 100) -> No
             }
         ],
     }
+    return payload
 
 
 class API(core.GitHub):
@@ -253,6 +266,8 @@ class API(core.GitHub):
         self.archives: dict[int, bytes] = {}
         self.posts: list[tuple[str, dict[str, Any]]] = []
         self.fail_post = False
+        self.status_ids = count(1)
+        self.status_clock = NOW
         self.history: dict[str, Any] = {"workflow_runs": [], "total_count": 0}
         self.timeline: dict[str, Any] = {
             "data": {
@@ -290,6 +305,12 @@ class API(core.GitHub):
         value = self.responses.get(suffix, default)
         if not isinstance(value, list):
             raise core.MissingResource(suffix)
+        if suffix.startswith("commits/") and "/statuses?" in suffix:
+            for row in value:
+                if isinstance(row, dict) and "id" not in row:
+                    row["id"] = next(self.status_ids)
+                if isinstance(row, dict):
+                    row.setdefault("created_at", self.status_clock.isoformat())
         return deepcopy(value)
 
     def artifact(self, artifact_id: int) -> bytes:
@@ -315,15 +336,21 @@ class API(core.GitHub):
             raise AssertionError("label history must exclude unrelated timeline events")
         return deepcopy(self.timeline)
 
-    def post(self, suffix: str, data: dict[str, Any]) -> None:
+    def post(self, suffix: str, data: dict[str, Any]) -> object:
         self.posts.append((suffix, data))
         if suffix.startswith("statuses/"):
             path = f"commits/{suffix.removeprefix('statuses/')}/statuses?per_page=100"
-            self.responses.setdefault(path, []).insert(
-                0, {**data, "creator": {"login": "github-actions[bot]"}}
-            )
+            status = {
+                **data,
+                "creator": {"login": "github-actions[bot]"},
+                "id": next(self.status_ids),
+                "created_at": self.status_clock.isoformat(),
+            }
+            self.responses.setdefault(path, []).insert(0, status)
+            return deepcopy(status)
         if self.fail_post and not suffix.startswith("statuses/"):
             raise core.EligibilityError("transport timeout after request acceptance")
+        return None
 
     def files(self, sha: str, files: dict[str, bytes]) -> None:
         self.responses[f"git/trees/{sha}?recursive=1"] = {
@@ -355,6 +382,8 @@ class RecoveryTests(unittest.TestCase):
             "id": 50,
             "run_attempt": 1,
             "name": "CI",
+            "check_suite_id": 750,
+            "workflow_id": 751,
             "path": ".github/workflows/ci.yml",
             "repository": {"full_name": REPOSITORY},
             "head_repository": {"full_name": REPOSITORY},
@@ -389,15 +418,8 @@ class RecoveryTests(unittest.TestCase):
             "jobs": self.jobs,
             "total_count": 3,
         }
-        self.check: dict[str, Any] = {
-            "id": 800,
-            "name": "Required CI",
-            "head_sha": H,
-            "app": {"id": 15368, "slug": "github-actions"},
-            "status": "completed",
-            "conclusion": "failure",
-        }
-        self.api.responses["check-runs/800"] = self.check
+        install_ordinary_provider(self.api, self.original, HISTORICAL)
+        self.check = self.api.responses["check-runs/800"]
         self.hint = {
             "schema": 1,
             "repository": REPOSITORY,
@@ -474,17 +496,46 @@ class RecoveryTests(unittest.TestCase):
         self.reservations: dict[str, Any] = {}
         self.reports = {N: passing(CANDIDATE)}
 
-    def recover(self, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    def recover(
+        self,
+        previous: dict[str, Any] | None = None,
+        *,
+        effect_guard: Callable[..., None] | None = None,
+        evaluated_state: dict[str, Any] | None = None,
+        historical_status: str = "pass",
+    ) -> dict[str, Any]:
+        service_run = 100 if previous is None else previous["run_id"] + 1
+        self.api.responses.setdefault(
+            "git/ref/heads/main", {"ref": "refs/heads/main", "object": {"type": "commit", "sha": B}}
+        )
+        current_receipt = None
+        with contextlib.suppress(core.EligibilityError):
+            before = core.observe_receipt_status_page(self.api, N)
+            if isinstance(before, core.PROOF_TIMEOUTS):
+                raise before
+            current_receipt = core.verified_candidate_receipt(
+                self.api,
+                N,
+                C,
+                "main",
+                NOW,
+                expected_base_sha=B,
+                require_explicit_live_artifact=True,
+                require_exact_attempt=True,
+                strict_discovery=True,
+                expected_status_page=before,
+            )
         with (
             patch.object(subject, "reader_closure"),
-            patch.object(subject, "require_effect"),
+            patch.object(subject, "require_effect", side_effect=effect_guard),
             patch.object(core, "still_current", return_value=True),
             patch.object(
                 core,
                 "evaluate",
                 side_effect=lambda api, candidate, state, now, *, historical: {
                     **passing(candidate),
-                    "state": state,
+                    "status": historical_status,
+                    "state": state if evaluated_state is None else evaluated_state,
                 },
             ),
         ):
@@ -498,18 +549,19 @@ class RecoveryTests(unittest.TestCase):
                 self.reservations,
                 self.reports,
                 implementation=C,
-                service_run=101 if previous else 100,
+                service_run=service_run,
                 branch="main",
                 now=NOW,
                 context=subject.ServiceContext(
                     previous,
                     {"fence": None},
                     NOW,
-                    101 if previous else 100,
+                    service_run,
                     1,
                     True,
                     previous is not None,
                 ),
+                current_receipt=current_receipt,
             )
 
     def effects(self) -> list[tuple[str, dict[str, Any]]]:
@@ -517,8 +569,15 @@ class RecoveryTests(unittest.TestCase):
 
     def prepared(self) -> dict[str, Any]:
         self.recover()
-        complete_receipt(self.api, self.reports)
-        return {"run_id": 100, "reports": deepcopy(self.reports)}
+        self.api.responses[f"commits/{N}/statuses?per_page=100"] = [
+            {
+                "context": core.STATUS_CONTEXT,
+                "state": "success",
+                "target_url": f"https://github.com/{self.api.repository}/actions/runs/100",
+                "creator": {"login": "github-actions[bot]"},
+            }
+        ]
+        return complete_receipt(self.api, self.reports, recoveries=self.reservations)
 
     def test_hint_is_bounded_and_run_attempt_scoped_without_claiming_actual_x(self) -> None:
         self.assertEqual(
@@ -833,8 +892,12 @@ class RecoveryTests(unittest.TestCase):
 
     def test_workflow_added_changed_reader_or_truncated_inventory_refuse(self) -> None:
         with patch.object(subject, "reader_closure"):
-            historical, kind, reader = subject.graph_proof(self.api, self.original, CANDIDATE, C)
-        self.assertEqual((historical, kind, reader), (HISTORICAL, "retained-graph", C))
+            historical, kind, reader, excluded = subject.graph_proof(
+                self.api, self.original, CANDIDATE, C
+            )
+        self.assertEqual(
+            (historical, kind, reader, excluded), (HISTORICAL, "retained-graph", C, frozenset())
+        )
         tree = self.api.responses[f"git/trees/{H}?recursive=1"]
         tree["tree"].append(
             {
@@ -886,6 +949,373 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
         self.assertIn("Dependency eligibility: pass", original_waiter(self.api))
         self.assertNotIn("actions/runs/50/attempts/2", self.api.responses)
+
+    def test_retained_graph_uses_completed_links_after_unrelated_pr_and_queue_scans(self) -> None:
+        admit_original_reader(self.api)
+        prepared = self.prepared()
+        previous = prepared
+        for run_id, scope, head in (
+            (101, "pull_request", "7" * 40),
+            (102, "merge_group", "8" * 40),
+        ):
+            other = core.Candidate(B, head, 18, "9" * 40, "human", "User", scope)
+            unrelated = passing(other)
+            core.report_status(self.api, unrelated, run_id)
+            previous = complete_receipt(
+                self.api, {head: unrelated}, run_id, recoveries=prepared["recoveries"]
+            )
+        self.assertNotIn(OLD_MERGE, previous["reports"])
+        self.assertNotIn(N, previous["reports"])
+        self.assertIn("Dependency eligibility: pass", original_waiter(self.api))
+        with patch.object(self.api, "artifact", wraps=self.api.artifact) as download:
+            self.recover(previous)
+        # Both routes authenticate their own status and inventory. Their shared
+        # publisher's identical archive needs only one download.
+        self.assertEqual(download.call_args_list.count(call(100)), 1)
+        self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+        self.recover(previous)
+        self.assertEqual(len(self.effects()), 1)
+
+    def test_retained_graph_rechecks_both_distinct_publishers_before_dispatch(self) -> None:
+        for publisher in (100, 101):
+            for fault in ("failure", "disappears", "attempt", "archive", "status"):
+                with self.subTest(publisher=publisher, fault=fault):
+                    self.setUp()
+                    scope = admit_original_reader(self.api)
+                    prepared = self.prepared()
+                    old, current = (prepared["reports"][head] for head in (OLD_MERGE, N))
+                    complete_receipt(self.api, {OLD_MERGE: old}, 100)
+                    complete_receipt(self.api, {N: current}, 101)
+                    core.report_status(self.api, current, 101)
+                    previous = complete_receipt(self.api, {}, 102, recoveries=self.reservations)
+                    initial = deepcopy(self.reservations)
+                    head, context = (
+                        (OLD_MERGE, scope) if publisher == 100 else (N, core.STATUS_CONTEXT)
+                    )
+
+                    def lose_proof(
+                        *_: object,
+                        run: int = publisher,
+                        issue: str = fault,
+                        sha: str = head,
+                        name: str = context,
+                    ) -> None:
+                        route = f"actions/runs/{run}"
+                        if issue == "failure":
+                            self.api.responses[route]["conclusion"] = "failure"
+                        elif issue == "disappears":
+                            del self.api.responses[route]
+                        elif issue == "attempt":
+                            self.api.responses[route]["run_attempt"] += 1
+                        elif issue == "archive":
+                            self.api.responses[f"{route}/artifacts?per_page=100"]["artifacts"][0][
+                                "expired"
+                            ] = True
+                        else:
+                            self.api.post(
+                                f"statuses/{sha}",
+                                {
+                                    "state": "failure",
+                                    "context": name.upper(),
+                                    "target_url": f"https://github.com/{REPOSITORY}/actions/runs/104",
+                                },
+                            )
+
+                    self.recover(previous, effect_guard=lose_proof)
+                    self.assertEqual(self.effects(), [])
+                    self.assertEqual(self.reservations, initial)
+
+    def test_retained_graph_and_waiter_use_archive_time_for_a_competing_status(self) -> None:
+        for competing, seconds in ((99, 10), (99, 20), (104, 40)):
+            with self.subTest(publisher=competing, negative_seconds_before_visit=seconds):
+                self.setUp()
+                scope = admit_original_reader(self.api)
+                prepared = self.prepared()
+                old = prepared["reports"][OLD_MERGE]
+                payload = complete_receipt(self.api, prepared["reports"], 100)
+                payload["observed_at"] = (NOW - timedelta(seconds=20)).isoformat()
+                raw = self.api.archives[100] = archive(payload, core.STATE_FILE)
+                run = self.api.responses["actions/runs/100"]
+                entry = self.api.responses["actions/runs/100/artifacts?per_page=100"]["artifacts"][
+                    0
+                ]
+                entry.update(
+                    size_in_bytes=len(raw), digest="sha256:" + hashlib.sha256(raw).hexdigest()
+                )
+                previous = complete_receipt(self.api, {}, 102, recoveries=prepared["recoveries"])
+                negative_at = NOW - timedelta(seconds=seconds)
+                negative = {**old, "status": "failure"}
+                checkpoint = complete_receipt(self.api, {OLD_MERGE: negative}, competing)
+                checkpoint["observed_at"] = (negative_at - timedelta(seconds=5)).isoformat()
+                blocked = self.api.responses[f"actions/runs/{competing}"]
+                blocked.update(
+                    created_at=(negative_at - timedelta(seconds=20)).isoformat(),
+                    updated_at=(negative_at + timedelta(seconds=2)).isoformat(),
+                )
+                raw = self.api.archives[competing] = archive(checkpoint, core.STATE_FILE)
+                listing = self.api.responses[f"actions/runs/{competing}/artifacts?per_page=100"]
+                listing["artifacts"][0].update(
+                    size_in_bytes=len(raw),
+                    digest="sha256:" + hashlib.sha256(raw).hexdigest(),
+                )
+                self.assertLess(core.utc(run["created_at"]), NOW)
+                self.api.responses[f"commits/{OLD_MERGE}/statuses?per_page=100"].append(
+                    {
+                        "id": next(self.api.status_ids),
+                        "context": scope.upper(),
+                        "state": "failure",
+                        "creator": {"login": "github-actions[bot]"},
+                        "created_at": negative_at.isoformat(),
+                        "target_url": f"https://github.com/{REPOSITORY}/actions/runs/{competing}",
+                    }
+                )
+                older = seconds > 20
+                self.assertIn(
+                    "Dependency eligibility: pass" if older else "Dependency eligibility: waiting",
+                    original_waiter(self.api, expected=0 if older else 1),
+                )
+                self.recover(previous)
+                self.assertEqual(
+                    self.effects(), [("actions/runs/50/rerun-failed-jobs", {})] if older else []
+                )
+
+    def test_retained_waiter_checks_newer_positive_publisher_chronology(self) -> None:
+        def instant(seconds: int) -> str:
+            return (NOW + timedelta(seconds=seconds)).isoformat()
+
+        cases = (
+            (-15, -3, "in_progress", None, (-10,), None),
+            (
+                -5,
+                -3,
+                "in_progress",
+                None,
+                (-10,),
+                "candidate status predates its claimed publisher",
+            ),
+            (
+                -15,
+                -16,
+                "completed",
+                "cancelled",
+                (-10,),
+                "candidate publisher completion predates its creation",
+            ),
+            (-10, -3, "in_progress", None, (-8, -9), None),
+            (
+                -10,
+                -3,
+                "in_progress",
+                None,
+                (-8, -11),
+                "candidate status predates its claimed publisher",
+            ),
+        )
+        for opened, updated, state, conclusion, pointers, refusal in cases:
+            with self.subTest(publisher_state=state, publisher_opened=opened, pointers=pointers):
+                self.setUp()
+                scope = admit_original_reader(self.api)
+                report = self.prepared()["reports"][OLD_MERGE]
+                payload = complete_receipt(self.api, {OLD_MERGE: report}, 100)
+                payload["observed_at"] = instant(-25)
+                old_run = self.api.responses["actions/runs/100"]
+                old_run.update(created_at=instant(-30), updated_at=instant(-20))
+                raw = self.api.archives[100] = archive(payload, core.STATE_FILE)
+                listing = self.api.responses["actions/runs/100/artifacts?per_page=100"]
+                listing["artifacts"][0].update(
+                    size_in_bytes=len(raw), digest="sha256:" + hashlib.sha256(raw).hexdigest()
+                )
+                self.api.responses["actions/runs/101"] = {
+                    **old_run,
+                    "id": 101,
+                    "status": state,
+                    "conclusion": conclusion,
+                    "created_at": instant(opened),
+                    "updated_at": instant(updated),
+                }
+                path = f"commits/{OLD_MERGE}/statuses?per_page=100"
+                links = [(101, posted) for posted in pointers] + [(100, -23)]
+                statuses = self.api.responses[path] = [
+                    {
+                        "id": next(self.api.status_ids),
+                        "context": scope,
+                        "state": "success",
+                        "target_url": f"https://github.com/{REPOSITORY}/actions/runs/{publisher}",
+                        "creator": {"login": "github-actions[bot]"},
+                        "created_at": instant(posted),
+                    }
+                    for publisher, posted in links
+                ]
+
+                discover = partial(
+                    core.verified_candidate_receipt,
+                    self.api,
+                    OLD_MERGE,
+                    C,
+                    "main",
+                    NOW,
+                    expected_base_sha=P,
+                    ordinary_context=scope,
+                    require_exact_attempt=True,
+                    require_explicit_live_artifact=True,
+                    allow_incomplete_pass_fallback=True,
+                    strict_discovery=True,
+                    publication_run_id=103,
+                    expected_status_page=core.receipt_status_page(statuses),
+                )
+                if refusal is None:
+                    receipt = discover()
+                    assert receipt is not None
+                    self.assertEqual(receipt.run_id, 100)
+                else:
+                    with self.assertRaisesRegex(core.EligibilityError, refusal):
+                        discover()
+                with (
+                    patch.object(self.api, "items", wraps=self.api.items) as items,
+                    patch.object(self.api, "get", wraps=self.api.get) as get,
+                ):
+                    output = original_waiter(self.api, expected=0 if refusal is None else 1)
+                if refusal is None:
+                    self.assertIn("Dependency eligibility: pass", output)
+                else:
+                    self.assertIn("Dependency eligibility: waiting", output)
+                    self.assertNotIn("Dependency eligibility: pass", output)
+                self.assertEqual(items.call_args_list.count(call(path)), 1)
+                self.assertEqual(get.call_args_list.count(call("actions/runs/101")), 1)
+                self.assertEqual(self.effects(), [])
+
+    def check_retained_waiter_page_arrival(self, *, corrected: bool) -> None:
+        for selected_at, prefix in ((-2, ()), (1, ()), (3600, ()), (-2, (3602, 3601))):
+            with self.subTest(selected_at=selected_at, prefix=prefix):
+                self._check_retained_waiter_page(selected_at, prefix, corrected=corrected)
+
+    def _check_retained_waiter_page(
+        self, selected_at: int, prefix: tuple[int, ...], *, corrected: bool
+    ) -> None:
+        self.setUp()
+        scope = admit_original_reader(self.api)
+        report = self.prepared()["reports"][OLD_MERGE]
+        complete_receipt(self.api, {OLD_MERGE: report}, 100)
+        old_run = self.api.responses["actions/runs/100"]
+        # Historical evaluation and completion precede both poll times.
+        payload = core.decode_artifact(self.api.archives[100])
+        payload["observed_at"] = (NOW - timedelta(seconds=25)).isoformat()
+        old_run["updated_at"] = (NOW - timedelta(seconds=20)).isoformat()
+        raw = self.api.archives[100] = archive(payload, core.STATE_FILE)
+        self.api.responses["actions/runs/100/artifacts?per_page=100"]["artifacts"][0].update(
+            size_in_bytes=len(raw), digest="sha256:" + hashlib.sha256(raw).hexdigest()
+        )
+        self.api.responses["actions/runs/101"] = {
+            **old_run,
+            "id": 101,
+            "status": "in_progress",
+            "conclusion": None,
+        }
+        path = f"commits/{OLD_MERGE}/statuses?per_page=100"
+        statuses = self.api.responses[path] = [
+            {
+                "id": next(self.api.status_ids),
+                "context": scope,
+                "state": "success",
+                "target_url": f"https://github.com/{REPOSITORY}/actions/runs/{publisher}",
+                "creator": {"login": "github-actions[bot]"},
+                "created_at": (NOW + timedelta(seconds=at)).isoformat(),
+            }
+            for publisher, at in [*((101, at) for at in prefix), (100, selected_at)]
+        ]
+        if selected_at > 0 or prefix:
+            with self.assertRaisesRegex(core.EligibilityError, "lacks older scoped chronology"):
+                core.verified_candidate_receipt(
+                    self.api,
+                    OLD_MERGE,
+                    C,
+                    "main",
+                    NOW,
+                    expected_base_sha=P,
+                    ordinary_context=scope,
+                    strict_discovery=True,
+                    publication_run_id=103,
+                    expected_status_page=core.receipt_status_page(statuses),
+                    allow_incomplete_pass_fallback=True,
+                )
+
+        items = self.api.items
+        wall_clock = NOW
+        monotonic = 1000.0
+
+        def read(suffix: str) -> list[dict[str, Any]]:
+            nonlocal wall_clock
+            result = items(suffix)
+            if suffix == path:
+                wall_clock = NOW + timedelta(seconds=2)
+            return result
+
+        def sleep(seconds: float) -> None:
+            nonlocal monotonic
+            monotonic += seconds
+
+        future = max((selected_at, *prefix)) > 2
+        with (
+            patch.object(core, "datetime", wraps=datetime) as clock,
+            patch.object(core.time, "monotonic", side_effect=lambda: monotonic),
+            patch.object(core.time, "sleep", side_effect=sleep),
+            patch.object(self.api, "items", side_effect=read) as page,
+            patch.object(self.api, "get", wraps=self.api.get) as get,
+        ):
+            self.api.deadline = 1480.0
+            clock.now.side_effect = lambda _zone: wall_clock
+            output = original_waiter(self.api, expected=int(corrected and future))
+        self.assertIn(
+            "Dependency eligibility: waiting"
+            if corrected and future
+            else "Dependency eligibility: pass",
+            output,
+        )
+        self.assertEqual(page.call_args_list.count(call(path)), 1)
+        self.assertEqual(get.call_args_list.count(call("actions/runs/100")), 1)
+        self.assertEqual(get.call_args_list.count(call("actions/runs/101")), int(bool(prefix)))
+        self.assertEqual(self.effects(), [])
+
+    def test_retained_waiter_bounds_visited_statuses_at_page_arrival(self) -> None:
+        self.check_retained_waiter_page_arrival(corrected=True)
+
+    def test_retained_graph_reads_both_statuses_after_both_publisher_inventories(self) -> None:
+        for publisher in (100, 101):
+            with self.subTest(contrary_publisher=publisher):
+                self.setUp()
+                admit_original_reader(self.api)
+                prepared = self.prepared()
+                old, current = (prepared["reports"][head] for head in (OLD_MERGE, N))
+                complete_receipt(self.api, {OLD_MERGE: old}, 100)
+                complete_receipt(self.api, {N: current}, 101)
+                core.report_status(self.api, current, 101)
+                previous = complete_receipt(self.api, {}, 102, recoveries=self.reservations)
+                blocked = old if publisher == 100 else current
+                other = 101 if publisher == 100 else 100
+                armed = [False]
+                get = self.api.get
+
+                def guard(*_: object, marker: list[bool] = armed) -> None:
+                    marker[0] = True
+
+                def metadata(
+                    path: str,
+                    *,
+                    read: Callable[[str], dict[str, Any]] = get,
+                    other_run: int = other,
+                    report: dict[str, Any] = blocked,
+                    marker: list[bool] = armed,
+                ) -> dict[str, Any]:
+                    result = read(path)
+                    if marker[0] and path == f"actions/runs/{other_run}/artifacts?per_page=100":
+                        core.report_status(self.api, {**report, "status": "failure"}, 104)
+                    return result
+
+                with patch.object(self.api, "get", side_effect=metadata):
+                    self.recover(previous, effect_guard=guard)
+                self.assertTrue(armed[0])
+                self.assertEqual(self.effects(), [])
+                self.assertEqual(next(iter(self.reservations.values()))["phase"], "prepared")
 
     def test_historical_graph_requires_visible_exact_completed_receipt(self) -> None:
         for fault in (
@@ -943,13 +1373,15 @@ class RecoveryTests(unittest.TestCase):
                 if fault == "newer-hold":
                     self.assertIn("wait timed out", original_waiter(self.api, expected=1))
                     complete_receipt(self.api, self.reports, 101)
-                    self.assertIn("Dependency eligibility: pass", original_waiter(self.api))
+                    self.assertIn("wait timed out", original_waiter(self.api, expected=1))
 
     def test_current_base_churn_requires_a_new_completed_report_without_resetting_budget(
         self,
     ) -> None:
         previous = self.prepared()
-        previous["reports"][N]["base_sha"] = "1" * 40
+        wrong_base = deepcopy(previous["reports"])
+        wrong_base[N]["base_sha"] = "1" * 40
+        complete_receipt(self.api, wrong_base, recoveries=self.reservations)
         self.recover(previous)
         self.assertEqual(self.effects(), [])
         self.assertEqual(len(self.reservations), 1)
@@ -1016,17 +1448,129 @@ class RecoveryTests(unittest.TestCase):
 
     def test_handoff_only_applies_one_fixed_label_and_never_claims_ci_success(self) -> None:
         self.live_handoff()
-        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+        with patch.object(
+            subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+        ):
             previous = self.prepared()
             self.assertEqual(self.effects(), [])
             (reservation,) = self.reservations.values()
             self.assertEqual(reservation["phase"], "prepared")
+            reservation["prepared_service_run"] = 101
+            self.recover(previous)
+            self.assertEqual(self.effects(), [])
+            self.assertEqual(reservation["phase"], "prepared")
+            reservation["prepared_service_run"] = 100
             self.recover(previous)
             self.assertEqual(reservation["phase"], "attempted")
             self.recover(previous)
         self.assertEqual(self.effects(), [("issues/17/labels", {"labels": ["rebase"]})])
         self.assertNotIn(H, self.reports)
         self.assertFalse(any(data.get("context") == "Required CI" for _, data in self.api.posts))
+
+    def test_historical_first_snapshot_deferral_preserves_existing_preparation(self) -> None:
+        state = {"schema_version": 1, "first_seen": {"a" * 64: NOW.isoformat()}}
+        status_page = f"commits/{OLD_MERGE}/statuses?per_page=100"
+        for kind in ("retained-graph", "handoff"):
+            for prepared in (False, True):
+                for response in ("clipped", "buffered", "waiting", "failure"):
+                    with self.subTest(kind=kind, prepared=prepared, response=response):
+                        self.setUp()
+                        if kind == "handoff":
+                            self.live_handoff()
+                        with patch.object(
+                            subject, "graph_proof", return_value=(HISTORICAL, kind, C, frozenset())
+                        ):
+                            previous = self.prepared() if prepared else None
+                            saved = deepcopy(self.reservations)
+                            self.reports.pop(OLD_MERGE, None)
+                            self.api.posts.clear()
+                            items = self.api.items
+                            expected = (
+                                core.ProofDeadline("late buffered snapshot")
+                                if response == "buffered"
+                                else core.ClippedSocketTimeout("clipped snapshot")
+                            )
+
+                            def read(
+                                path: str,
+                                fault: core.EligibilityError = expected,
+                                original: Callable[[str], list[dict[str, Any]]] = items,
+                            ) -> list[dict[str, Any]]:
+                                if path == status_page:
+                                    raise fault
+                                return original(path)
+
+                            if response in {"clipped", "buffered"}:
+                                with (
+                                    patch.object(self.api, "items", side_effect=read) as pages,
+                                    self.assertRaisesRegex(
+                                        subject.RecoveryProofDeferred, str(expected)
+                                    ) as error,
+                                ):
+                                    self.recover(previous, evaluated_state=state)
+                                self.assertEqual(error.exception.dependency_state, state)
+                                self.assertEqual(self.reservations, saved)
+                                self.assertNotIn(OLD_MERGE, self.reports)
+                                self.assertEqual(self.api.posts, [])
+                            else:
+                                # Isolate negative publication from effect invocation.
+                                with (
+                                    patch.object(self.api, "items", side_effect=read) as pages,
+                                    patch.object(subject, "consume") as consume,
+                                ):
+                                    self.assertEqual(
+                                        self.recover(
+                                            previous,
+                                            evaluated_state=state,
+                                            historical_status=response,
+                                        ),
+                                        state,
+                                    )
+                                self.assertEqual(self.reports[OLD_MERGE]["status"], response)
+                                self.assertIn(
+                                    (
+                                        f"statuses/{OLD_MERGE}",
+                                        "pending" if response == "waiting" else "failure",
+                                    ),
+                                    [(path, data.get("state")) for path, data in self.api.posts],
+                                )
+                                # The hinted label has a separate readiness predicate. The recorded
+                                # current pass and real prior proof may reach that predicate.
+                                if kind == "retained-graph":
+                                    consume.assert_not_called()
+                            self.assertEqual(pages.call_args_list.count(call(status_page)), 1)
+                            self.assertEqual(self.effects(), [])
+
+    def test_hinted_handoff_refuses_binding_and_transport_before_invocation(self) -> None:
+        for fault in ("binding", "transport"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.live_handoff()
+                with patch.object(
+                    subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+                ):
+                    previous = self.prepared()
+                    (entry,) = self.reservations.values()
+                    if fault == "binding":
+                        entry["hinted_candidate_sha"] = "7" * 40
+                    refusal = (
+                        "early proof transport error"
+                        if fault == "transport"
+                        else "prepared recovery binding changed"
+                    )
+                    transport = (
+                        patch.object(
+                            core,
+                            "ordinary_receipt_context",
+                            side_effect=core.EligibilityError(refusal),
+                        )
+                        if fault == "transport"
+                        else contextlib.nullcontext()
+                    )
+                    with transport, self.assertRaisesRegex(subject.RecoveryRefused, refusal):
+                        self.recover(previous)
+                self.assertEqual(entry["phase"], "suspended")
+                self.assertEqual(self.effects(), [])
 
     def test_nonowners_never_prepare_handoff_or_replace_existing_evidence(self) -> None:
         for field, value in (
@@ -1039,7 +1583,9 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 self.setUp()
                 pull = self.live_handoff()
-                with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+                with patch.object(
+                    subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+                ):
                     pull[field] = value
                     self.recover()
                     self.assertEqual((self.reservations, self.api.posts), ({}, []))
@@ -1077,7 +1623,9 @@ class RecoveryTests(unittest.TestCase):
                     self.api.responses["pulls/17"][key] = new_value
                     return result
 
-                with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+                with patch.object(
+                    subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+                ):
                     previous = self.prepared()
                     evidence = deepcopy((self.reservations, self.reports))
                     with patch.object(self.api, "request", side_effect=drift) as history:
@@ -1086,7 +1634,7 @@ class RecoveryTests(unittest.TestCase):
                     self.assertEqual((self.reservations, self.reports), evidence)
                     self.assertEqual(self.effects(), [])
                     self.assertEqual(
-                        [path for path, _ in self.api.posts], [f"statuses/{OLD_MERGE}"] * 2
+                        [path for path, _ in self.api.posts], [f"statuses/{OLD_MERGE}"]
                     )
                     self.assertFalse(subject.spent_reservation(self.reservations, 50, CANDIDATE))
 
@@ -1103,13 +1651,16 @@ class RecoveryTests(unittest.TestCase):
 
                 def post(
                     path: str, data: dict[str, Any], *, change: bool = not during_discovery
-                ) -> None:
-                    API.post(self.api, path, data)
+                ) -> object:
+                    created = API.post(self.api, path, data)
                     if change and path == f"statuses/{OLD_MERGE}":
                         self.api.responses["pulls/17"]["draft"] = True
+                    return created
 
                 with (
-                    patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)),
+                    patch.object(
+                        subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+                    ),
                     patch.object(self.api, "items", side_effect=items),
                     patch.object(self.api, "post", side_effect=post),
                 ):
@@ -1127,9 +1678,12 @@ class RecoveryTests(unittest.TestCase):
 
     def test_handoff_status_failure_suspends_before_label(self) -> None:
         self.live_handoff()
-        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+        with patch.object(
+            subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+        ):
             previous = self.prepared()
             prior_report = deepcopy(self.reports[OLD_MERGE])
+            self.api.responses[f"commits/{OLD_MERGE}/statuses?per_page=100"] = []
             with (
                 patch.object(self.api, "post", side_effect=core.EligibilityError("status refused")),
                 self.assertRaisesRegex(subject.RecoveryRefused, "status refused"),
@@ -1142,6 +1696,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(reservation["phase"], "suspended")
 
     def test_handoff_suspends_changed_or_unavailable_graph_even_with_owner_exclusion(self) -> None:
+        """Only a typed pre-dispatch deadline leaves the preparation available."""
         for fault in (
             "target",
             "merge",
@@ -1153,9 +1708,9 @@ class RecoveryTests(unittest.TestCase):
         ):
             with self.subTest(fault=fault):
                 self.setUp()
-                self.assert_handoff_suspends(fault)
+                self.check_handoff_graph_fault(fault)
 
-    def assert_handoff_suspends(self, fault: str) -> None:
+    def check_handoff_graph_fault(self, fault: str) -> None:
         pull = self.live_handoff()
         next_base, next_merge, next_head = ("7" * 40, "8" * 40, "9" * 40)
         self.api.responses[f"compare/{next_base}...{N}"] = {
@@ -1196,22 +1751,35 @@ class RecoveryTests(unittest.TestCase):
                     raise core.ProofDeadline("fixture proof deadline exhausted")
             return API.get(self.api, path)
 
-        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+        with patch.object(
+            subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+        ):
             previous = self.prepared()
+            prepared = deepcopy(self.reservations)
             with (
                 patch.object(self.api, "request", side_effect=drift),
                 patch.object(self.api, "get", side_effect=get),
             ):
-                self.recover(previous)
+                if fault == "timeout":
+                    with self.assertRaisesRegex(
+                        subject.RecoveryProofDeferred, "fixture proof deadline exhausted"
+                    ):
+                        self.recover(previous)
+                    self.assertEqual(self.reservations, prepared)
+                else:
+                    self.recover(previous)
             self.recover(previous)
         self.assertIn(OLD_MERGE, self.reports)
         self.assertEqual(self.effects(), [])
+        if fault == "timeout":
+            # The next visit still has to reprove ownership and sees the draft.
+            self.assertEqual(self.reservations, prepared)
+            return
         (reservation,) = self.reservations.values()
         self.assertEqual(reservation["phase"], "suspended")
         expected_reason = {
             "target": "not an ancestor",
             "transport": "fixture PR unavailable",
-            "timeout": "fixture proof deadline exhausted",
             "missing-draft": "ownership metadata",
         }.get(fault, "tested graph changed")
         self.assertIn(expected_reason, reservation["reason"])
@@ -1267,7 +1835,9 @@ class RecoveryTests(unittest.TestCase):
     def assert_hinted_blocks_ordered_movement(self, blocked_phase: str) -> None:
         self.live_handoff()
         target = "git/ref/heads/main"
-        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
+        with patch.object(
+            subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+        ):
             previous = self.prepared() if blocked_phase == "label" else None
             checks = 0
             move_after = {"status": 1, "preparation": 2, "label": 3}[blocked_phase]
@@ -1332,36 +1902,53 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.reservations, {})
         self.assertEqual(OLD_MERGE in self.reports, blocked_phase != "status")
         self.assertEqual(
-            len(self.api.posts), {"status": 0, "preparation": 1, "label": 2}[blocked_phase]
+            len(self.api.posts), {"status": 0, "preparation": 1, "label": 1}[blocked_phase]
         )
 
     def test_handoff_ambiguous_label_and_reconciliation_failure_keep_one_use_state(self) -> None:
-        self.live_handoff()
-        with patch.object(subject, "graph_proof", return_value=(HISTORICAL, "handoff", C)):
-            previous = self.prepared()
-            self.api.fail_post = True
+        for error in (
+            core.EligibilityError("transport timeout after request acceptance"),
+            core.ClippedSocketTimeout("clipped socket after label invocation"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.setUp()
+                self.live_handoff()
+                with patch.object(
+                    subject, "graph_proof", return_value=(HISTORICAL, "handoff", C, frozenset())
+                ):
+                    previous = self.prepared()
 
-            def items(path: str) -> list[dict[str, Any]]:
-                if path == "issues/17/labels?per_page=100" and self.effects():
-                    raise core.EligibilityError("label reconciliation unavailable")
-                return API.items(self.api, path)
+                    def post(
+                        path: str, data: dict[str, Any], failure: core.EligibilityError = error
+                    ) -> object:
+                        result = API.post(self.api, path, data)
+                        if path == "issues/17/labels":
+                            raise failure
+                        return result
 
-            with patch.object(self.api, "items", side_effect=items):
-                self.recover(previous)
-            self.api.fail_post = False
-            self.recover(previous)
-        self.assertEqual(self.effects(), [("issues/17/labels", {"labels": ["rebase"]})])
-        (reservation,) = self.reservations.values()
-        self.assertEqual(reservation["phase"], "uncertain")
-        self.assertNotIn("observed_labels", reservation)
-        self.assertIn(OLD_MERGE, self.reports)
-        self.assertEqual(
-            [path for path, _ in self.api.posts][-2:],
-            [
-                f"statuses/{OLD_MERGE}",
-                "issues/17/labels",
-            ],
-        )
+                    def items(path: str) -> list[dict[str, Any]]:
+                        if path == "issues/17/labels?per_page=100" and self.effects():
+                            raise core.EligibilityError("label reconciliation unavailable")
+                        return API.items(self.api, path)
+
+                    with (
+                        patch.object(self.api, "post", side_effect=post),
+                        patch.object(self.api, "items", side_effect=items),
+                    ):
+                        self.recover(previous)
+                    self.recover(previous)
+                self.assertEqual(self.effects(), [("issues/17/labels", {"labels": ["rebase"]})])
+                (reservation,) = self.reservations.values()
+                self.assertEqual(reservation["phase"], "uncertain")
+                self.assertNotIn("observed_labels", reservation)
+                self.assertIn(OLD_MERGE, self.reports)
+                self.assertEqual(
+                    [path for path, _ in self.api.posts][-2:],
+                    [
+                        f"statuses/{OLD_MERGE}",
+                        "issues/17/labels",
+                    ],
+                )
 
     def handoff_callback(self) -> None:
         self.api.responses[""] = {"default_branch": "main"}
@@ -1481,11 +2068,12 @@ class RecoveryTests(unittest.TestCase):
             )
             return {**passing(tested), "state": new_state}
 
-        def post(path: str, data: dict[str, Any]) -> None:
+        def post(path: str, data: dict[str, Any]) -> object:
             nonlocal published_history
-            API.post(self.api, path, data)
+            created = API.post(self.api, path, data)
             if path == f"statuses/{OLD_MERGE}":
                 published_history = True
+            return created
 
         def get(path: str) -> dict[str, Any]:
             if published_history and path == "pulls/17":
@@ -1583,7 +2171,7 @@ class RecoveryTests(unittest.TestCase):
     def test_pure_module_reader_closure_refuses_untrusted_source(self) -> None:
         root = Path(subject.__file__).resolve().parents[3]
         files = {path: (root / path).read_bytes() for path in subject.READER_CLOSURE}
-        for module in ("git_source", "eligibility_state", "private_api_delta"):
+        for module in ("caller_transition", "git_source", "eligibility_state", "private_api_delta"):
             owned = f"automation/src/boxferry_ci/{module}.py"
             self.assertIn(owned, files)
             canonical = API()
@@ -1612,6 +2200,8 @@ class RecoveryTests(unittest.TestCase):
                         subject.reader_closure(self.api, C)
 
     def test_reader_closure_authenticates_lazy_and_transitive_local_imports(self) -> None:
+        from boxferry_ci.fresh_binding import EXTRA_CLOSURE
+
         root = Path(subject.__file__).resolve().parents[3]
         closure = set(subject.READER_CLOSURE)
         self.assertTrue(
@@ -1625,16 +2215,46 @@ class RecoveryTests(unittest.TestCase):
             <= closure
         )
         prefix = "automation/src/boxferry_ci/"
+        fresh_binding = prefix + "fresh_binding.py"
+        fresh_retry = prefix + "fresh_retry.py"
+        self.assertIn(fresh_binding, closure)
+        self.assertIn(fresh_retry, EXTRA_CLOSURE)
+        self.assertNotIn(fresh_retry, closure)
+        wait_test = ast.parse('options.command == "wait"', mode="eval").body
+        hold_import = ast.parse("from .fresh_retry import hold_marker").body[0]
         # Walk imports inside function bodies too: dependency and Cargo-tool
         # parsing is lazy, but its imported reader bytes still require custody.
         for path in sorted(closure):
             if not path.endswith(".py"):
                 continue
             tree = ast.parse((root / path).read_text())
+            separate_import = None
+            if path == fresh_binding:
+                # The fresh wait entry point alone uses this separately authenticated helper.
+                mains = [
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main"
+                ]
+                self.assertEqual(len(mains), 1)
+                waits = [
+                    stmt
+                    for node in mains[0].body
+                    if isinstance(node, ast.Try)
+                    for stmt in node.body
+                    if isinstance(stmt, ast.If) and ast.dump(stmt.test) == ast.dump(wait_test)
+                ]
+                self.assertEqual(len(waits), 1)
+                separate_import = waits[0].body[0]
+                self.assertEqual(ast.dump(separate_import), ast.dump(hold_import))
             for node in ast.walk(tree):
+                if node is separate_import:
+                    continue
                 names: list[str] = []
                 if isinstance(node, ast.ImportFrom):
-                    if node.level == 1:
+                    if node.module == "boxferry_ci":
+                        names = [a.name for a in node.names]
+                    elif node.level == 1:
                         names = [node.module] if node.module else [a.name for a in node.names]
                     elif node.module and node.module.startswith("boxferry_ci."):
                         names = [node.module.removeprefix("boxferry_ci.")]
@@ -1835,7 +2455,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(self.effects(), [])
                 # The executing actor becomes a completed checkpoint only after return.
                 self.api.responses[f"actions/runs/{identifier}"].update(
-                    status="completed", conclusion="success"
+                    status="completed", conclusion="success", updated_at=NOW.isoformat()
                 )
                 artifact_id = identifier + 1000
                 self.api.archives[artifact_id] = archive(payload, core.STATE_FILE)
@@ -1948,8 +2568,13 @@ class RecoveryTests(unittest.TestCase):
         }
         for sha in (P, H, OLD_MERGE):
             self.api.files(sha, old_files)
-        historical, kind, reader = subject.graph_proof(self.api, self.original, CANDIDATE, C)
-        self.assertEqual((historical, kind, reader), (HISTORICAL, "handoff", old_authority))
+        historical, kind, reader, excluded = subject.graph_proof(
+            self.api, self.original, CANDIDATE, C
+        )
+        self.assertEqual(
+            (historical, kind, reader, excluded),
+            (HISTORICAL, "handoff", old_authority, frozenset()),
+        )
         previous = self.prepared()
         self.recover(previous)
         self.assertEqual(self.effects(), [("issues/17/labels", {"labels": ["rebase"]})])
@@ -2006,6 +2631,7 @@ class CheckpointAPI(API):
         self.runs[identifier] = run
         self.responses[f"actions/runs/{identifier}"] = run
         if state is not None:
+            run.setdefault("updated_at", state["observed_at"])
             artifact_id = identifier + 10000
             self.archives[artifact_id] = archive(state, core.STATE_FILE)
             self.responses[f"actions/runs/{identifier}/artifacts?per_page=100"] = {

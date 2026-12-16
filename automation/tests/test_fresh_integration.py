@@ -368,6 +368,7 @@ class FreshIntegration(unittest.TestCase):
         now: datetime = NOW,
         context: SimpleNamespace | None = None,
     ) -> dict:
+        self.api.status_clock = now
         self.api.responses[f"actions/runs/{number}"] = {
             "id": number,
             "run_attempt": 1,
@@ -377,6 +378,8 @@ class FreshIntegration(unittest.TestCase):
             "head_sha": B,
             "repository": {"full_name": REPO},
             "referenced_workflows": [{"path": f"{core.SHARED_WORKFLOW_PATH}@{C}", "sha": C}],
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
         }
         self.api.responses[f"compare/{B}...main"] = {"status": "identical"}
         with (
@@ -478,6 +481,7 @@ class FreshIntegration(unittest.TestCase):
             "state": "pending",
             "creator": {"login": "github-actions[bot]"},
             "target_url": f"https://github.com/{REPO}/actions/runs/99",
+            "created_at": (NOW + timedelta(hours=74, seconds=-1)).isoformat(),
         }
 
         def evaluation(
@@ -532,10 +536,6 @@ class FreshIntegration(unittest.TestCase):
                         }
                     ],
                 }
-                if index < 2:
-                    self.api.responses[f"commits/{N}/statuses?per_page=100"] = [
-                        {**self.api.posts[-1][1], "creator": {"login": "github-actions[bot]"}}
-                    ]
         assert previous is not None
         self.assertEqual(previous["reruns"], {N: 50})
         scoped_context = core.ordinary_receipt_context(self.api, B, C, 17)

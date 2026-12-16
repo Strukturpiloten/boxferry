@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from collections.abc import Callable
 from copy import deepcopy
+from datetime import timedelta
+from email.message import Message
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError, URLError
+from urllib.request import Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import test_recovery as authored_cases
+from test_eligibility import install_ordinary_provider
 from test_recovery import (
     NOW,
     OLD_MERGE,
@@ -106,6 +112,7 @@ class RetainedOriginalTests(unittest.TestCase):
     def call(
         self, previous: dict[str, Any] | None = None, *, status: str = "pass"
     ) -> dict[str, Any]:
+        service_run = 100 if previous is None else previous["run_id"] + 1
         with (
             patch.object(subject, "reader_closure"),
             patch.object(subject, "require_effect"),
@@ -127,14 +134,14 @@ class RetainedOriginalTests(unittest.TestCase):
                 self.reservations,
                 self.reports,
                 implementation=C,
-                service_run=101 if previous else 100,
+                service_run=service_run,
                 branch="main",
                 now=NOW,
                 context=subject.ServiceContext(
                     previous,
                     {"fence": None},
                     NOW,
-                    101 if previous else 100,
+                    service_run,
                     1,
                     True,
                     previous is not None,
@@ -143,8 +150,426 @@ class RetainedOriginalTests(unittest.TestCase):
 
     def prepared(self) -> dict[str, Any]:
         self.state = self.call()
-        authored_cases.complete_receipt(self.api, self.reports)
-        return {"run_id": 100, "reports": deepcopy(self.reports), "reruns": {}}
+        return authored_cases.complete_receipt(self.api, self.reports, recoveries=self.reservations)
+
+    def install_age_evidence(self) -> None:
+        rules_path = "rules/branches/main?per_page=100&page=1"
+        rules = self.api.responses[rules_path]
+        install_ordinary_provider(self.api, self.original, authored_cases.HISTORICAL)
+        self.api.responses[rules_path] = rules
+
+    def test_exact_original_waiter_and_independent_aggregate_must_fail_for_age(self) -> None:
+        for fault in ("checkout", "absent age record", "independent aggregate"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                previous = self.prepared()
+                if fault == "checkout":
+                    self.jobs[0]["steps"] = [
+                        {
+                            "name": "Check out immutable shared implementation only",
+                            "number": 1,
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                        {
+                            "name": "Wait for eligibility",
+                            "number": 2,
+                            "status": "completed",
+                            "conclusion": "skipped",
+                        },
+                    ]
+                elif fault == "absent age record":
+                    self.api.responses["actions/jobs/799/steps/12/logs"] = (
+                        b"no accepted age evidence"
+                    )
+                else:
+                    self.api.responses["actions/jobs/800/steps/12/logs"] = (
+                        b'2026-12-07T16:34:35.0Z {"schema":1,"stage":"gate","status":"failed",'
+                        b'"cause":"selected audit concluded failure"}\n'
+                    )
+                with self.assertRaises(subject.RecoveryRefused):
+                    self.call(previous)
+                self.assertEqual(self.effects(), [])
+                self.assertEqual(next(iter(self.reservations.values()))["phase"], "suspended")
+
+    def test_proved_pre_dispatch_deadline_preserves_preparation_across_later_visits(self) -> None:
+        authored_cases.admit_original_reader(self.api)
+        previous = self.prepared()
+        checkpoint = deepcopy(self.reservations)
+        target = self.api.get
+        lookups = 0
+
+        def late_read(path: str) -> dict[str, Any]:
+            nonlocal lookups
+            if path == "actions/runs/50":
+                lookups += 1
+                if lookups == 4:
+                    raise core.ProofDeadline("late exact original attempt read")
+            return target(path)
+
+        with (
+            patch.object(self.api, "get", side_effect=late_read),
+            self.assertRaisesRegex(subject.RecoveryProofDeferred, "late exact original"),
+        ):
+            self.call(previous)
+        self.assertEqual(self.effects(), [])
+        self.assertEqual(self.reservations, checkpoint)
+        for run, scope, head in (
+            (102, "pull_request", "7" * 40),
+            (103, "merge_group", "8" * 40),
+        ):
+            other = core.Candidate(B, head, 18, "9" * 40, "human", "User", scope)
+            previous = authored_cases.complete_receipt(
+                self.api, {head: passing(other)}, run, recoveries=self.reservations
+            )
+        self.call(previous)
+        self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+        self.assertEqual(next(iter(self.reservations.values()))["prepared_service_run"], 100)
+
+    def test_deadline_after_modeled_dispatch_is_uncertain_and_cannot_replay(self) -> None:
+        previous = self.prepared()
+        post = self.api.post
+
+        def accepted_then_late(path: str, data: dict[str, Any]) -> None:
+            post(path, data)
+            if path == "actions/runs/50/rerun-failed-jobs":
+                raise core.ClippedSocketTimeout("reply timed out after invoking transport")
+
+        with patch.object(self.api, "post", side_effect=accepted_then_late):
+            self.call(previous)
+        self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+        entry = next(iter(self.reservations.values()))
+        self.assertEqual((entry["phase"], entry["prepared_service_run"]), ("uncertain", 100))
+        checkpoint = authored_cases.complete_receipt(
+            self.api, {}, 102, recoveries=self.reservations
+        )
+        self.call(checkpoint)
+        self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+
+    def test_retained_archive_timeout_preserves_preparation_only_at_clipped_deadline(
+        self,
+    ) -> None:
+        for redirect, elapsed in ((False, 10.001), (True, 10.001), (True, 1.0)):
+            with self.subTest(signed_redirect=redirect, elapsed=elapsed):
+                self.setUp()
+                previous = self.prepared()
+                saved = deepcopy(self.reservations)
+                clock = [1000.0]
+                hosts: list[str] = []
+                original_archive = self.api.artifact
+                waiting_artifact_id = self.api.responses[
+                    "actions/runs/1000050/artifacts?per_page=100"
+                ]["artifacts"][0]["id"]
+                self.api.deadline = 1480.0
+                requests = self.api.requests
+
+                def read(
+                    request: Request,
+                    timeout: float,
+                    *,
+                    signed: bool = redirect,
+                    duration: float = elapsed,
+                    ticks: list[float] = clock,
+                    seen_hosts: list[str] = hosts,
+                ) -> io.BytesIO:
+                    self.assertEqual(timeout, 9.5 if seen_hosts else 10.0)
+                    seen_hosts.append(request.host)
+                    if signed and request.host == "api.github.com":
+                        ticks[0] += 0.5
+                        headers = Message()
+                        headers["Location"] = "https://example.invalid/inert"
+                        raise HTTPError(request.full_url, 302, "fixture redirect", headers, None)
+                    if signed:
+                        self.assertIsNone(request.get_header("Authorization"))
+                    ticks[0] = 1000.0 + duration
+                    raise URLError(TimeoutError("fixture socket timeout"))
+
+                def artifact(
+                    identifier: int,
+                    read_fixture: Callable[[int], bytes] = original_archive,
+                    proof_id: int = waiting_artifact_id,
+                ) -> bytes:
+                    if identifier == proof_id:
+                        return core.GitHub.artifact(self.api, identifier)
+                    return read_fixture(identifier)
+
+                def monotonic(*, ticks: list[float] = clock) -> float:
+                    return ticks[0]
+
+                with (
+                    patch.object(self.api, "artifact", side_effect=artifact),
+                    patch.object(core, "build_opener") as opener,
+                    patch.object(core.time, "monotonic", side_effect=monotonic),
+                ):
+                    opener.return_value.open.side_effect = read
+                    expected = (
+                        subject.RecoveryProofDeferred if elapsed > 10 else subject.RecoveryRefused
+                    )
+                    with self.assertRaisesRegex(
+                        expected, "trusted artifact download transport failed"
+                    ):
+                        self.call(previous)
+                self.assertEqual(self.effects(), [])
+                self.assertEqual(
+                    hosts, ["api.github.com", "example.invalid"] if redirect else ["api.github.com"]
+                )
+                self.assertEqual(self.api.requests - requests, len(hosts))
+                self.assertEqual(self.api.deadline, 1480.0)
+                if elapsed > 10:
+                    self.assertEqual(self.reservations, saved)
+                else:
+                    self.assertEqual(next(iter(self.reservations.values()))["phase"], "suspended")
+
+    def check_shared_receipt_timeout(
+        self, *, retained: bool, phase: str, fault: str, corrected: bool, status: str = "pass"
+    ) -> None:
+        self.setUp()
+        authored_cases.admit_original_reader(self.api)
+        previous = self.prepared()
+        previous["dependency_state"] = deepcopy(self.state)
+        saved = deepcopy(previous["recoveries"])
+        ordinary_head = authored_cases.N
+        ordinary = core.Candidate(B, ordinary_head, 17, H, "renovate[bot]", "Bot", "pull_request")
+        if not retained:
+            previous["reports"][ordinary_head] = passing(ordinary)
+            authored_cases.complete_receipt(self.api, previous["reports"], 100, recoveries=saved)
+            core.report_status(self.api, previous["reports"][ordinary_head], 100)
+        queue = core.Candidate(B, "8" * 40, 995, H, "renovate[bot]", "Bot", "merge_group")
+        later = core.Candidate(B, "7" * 40, 18, H, "renovate[bot]", "Bot", "pull_request")
+        head = OLD_MERGE if retained else ordinary_head
+        status_path = f"commits/{head}/statuses?per_page=100"
+        self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
+            {"number": number, "head": {"sha": H}} for number in (17, 18)
+        ]
+        visited: list[int] = []
+        windows: list[tuple[str, float, int]] = []
+        clock = 1000.0
+        status_reads = 0
+        inject = fault != "none"
+        items = self.api.items
+        archive_bytes = self.api.artifact
+        new_key = "2" * 64
+        now = NOW + timedelta(seconds=1)
+
+        def evaluate(
+            _api: core.GitHub,
+            candidate: core.Candidate,
+            state: dict[str, Any],
+            _now: object,
+            *,
+            historical: bool = False,
+        ) -> dict[str, Any]:
+            self.assertEqual(historical, candidate.head == OLD_MERGE)
+            visited.append(candidate.number)
+            state = deepcopy(state)
+            if candidate.number == 17:
+                state["first_seen"][new_key] = NOW.isoformat()
+            return {
+                **passing(candidate),
+                "pull_request": candidate.number,
+                "scope": candidate.scope,
+                "status": status if candidate.head == head else "pass",
+                "state": state,
+            }
+
+        def request(request: Request, timeout: float) -> io.BytesIO:
+            nonlocal clock
+            self.assertEqual(request.host, "api.github.com")
+            self.assertTrue(
+                request.full_url.endswith("/100/zip")
+                if phase == "discovery"
+                else request.full_url.endswith(status_path)
+            )
+            windows.append((phase, timeout, self.api.request_limit - self.api.requests))
+            self.assertEqual(timeout, 10.0)
+            if fault in {"late", "late-buffered", "late-socket"}:
+                clock = self.api.deadline + 0.001
+                if fault == "late-buffered" or (fault == "late" and phase == "confirmation"):
+                    return io.BytesIO(json.dumps(items(status_path)).encode())
+                raise URLError(TimeoutError("fixture clipped to receipt deadline"))
+            if fault == "malformed":
+                return io.BytesIO(b"malformed proof bytes")
+            clock += 1
+            raise URLError(TimeoutError("fixture timed out before the proof deadline"))
+
+        def read_archive(identifier: int) -> bytes:
+            if inject and phase == "discovery" and identifier == 100:
+                return core.GitHub.artifact(self.api, identifier)
+            return archive_bytes(identifier)
+
+        def read_items(suffix: str) -> list[dict[str, Any]]:
+            nonlocal status_reads
+            if suffix == status_path:
+                status_reads += 1
+                # Snapshot, strict discovery, then the confirmation read.
+                if inject and status_reads == {"snapshot": 1, "confirmation": 3}.get(phase):
+                    body = core.GitHub.request(self.api, "GET", f"/repos/{REPOSITORY}/{suffix}")
+                    assert isinstance(body, list)
+                    return body
+            return items(suffix)
+
+        def visit(checkpoint: dict[str, Any], output: Path) -> dict[str, Any]:
+            service_run = checkpoint["run_id"] + 1
+            self.api.responses[f"actions/runs/{service_run}"] = {
+                **self.api.responses["actions/runs/100"],
+                "id": service_run,
+                "event": "schedule",
+                "created_at": now.isoformat(),
+                "status": "in_progress",
+                "conclusion": None,
+            }
+            visited.clear()
+            self.api.requests = 0
+            self.api.deadline = clock + 480
+            outer_deadline = self.api.deadline
+            self.api.posts.clear()
+            frontier = {
+                "protocol": 1,
+                "authority": False,
+                "fence": None,
+                "pending": [],
+                "service_created_at": now.isoformat(),
+            }
+            context = subject.ServiceContext(checkpoint, frontier, now, service_run, 1, True, False)
+            with (
+                patch.object(core, "previous_state", return_value=checkpoint),
+                patch.object(subject, "service_context", return_value=context),
+            ):
+                result = core.service(
+                    self.api,
+                    event_name="schedule",
+                    event={},
+                    implementation=C,
+                    run_id=service_run,
+                    output=output,
+                    now=now,
+                )
+            self.assertEqual(result, json.loads(output.read_text()))
+            self.assertEqual(self.api.deadline, outer_deadline)
+            self.assertEqual(self.api.request_limit, 500)
+            self.assertGreater(self.api.request_limit - self.api.requests, 32)
+            self.assertGreater(outer_deadline - clock, 40)
+            self.assertEqual(result["dependency_state"]["first_seen"][new_key], NOW.isoformat())
+            self.assertEqual(result["recoveries"], saved)
+            self.assertFalse(result["reruns"])
+            self.assertEqual(self.effects(), [])
+            return result
+
+        from boxferry_ci import fresh_binding
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(core.time, "monotonic", side_effect=lambda: clock),
+            patch.object(core, "build_opener") as opener,
+            patch.object(self.api, "artifact", side_effect=read_archive),
+            patch.object(self.api, "items", side_effect=read_items),
+            patch.object(core, "scheduled_queue_heads", return_value=[queue.head]),
+            patch.object(core, "queue_candidate", return_value=queue),
+            patch.object(core, "evaluate", side_effect=evaluate),
+            patch.object(core, "still_current", return_value=True),
+            patch.object(
+                core,
+                "pr_candidate",
+                side_effect=lambda _api, number: ordinary if number == 17 else later,
+            ),
+            patch.object(fresh_binding, "scheduled", return_value=None),
+            patch.object(
+                subject,
+                "probe_retained",
+                side_effect=lambda _api, number, *_args, **_kwargs: retained and number == 17,
+            ),
+            patch.object(subject, "reader_closure"),
+            patch.object(
+                subject,
+                "recover",
+                side_effect=lambda _api, _candidate, _report, state, *_args, **_kwargs: state,
+            ),
+        ):
+            opener.return_value.open.side_effect = request
+            output = Path(temporary) / "state.json"
+            shared = visit(previous, output)
+            self.assertEqual(len(windows), int(inject))
+            self.assertIn(queue.head, shared["reports"])
+            self.assertEqual(head in shared["reports"], not inject or status != "pass")
+            if status != "pass":
+                self.assertEqual(shared["reports"][head]["status"], status)
+                expected_status = "pending" if status == "waiting" else "failure"
+                self.assertIn(
+                    (f"statuses/{head}", expected_status),
+                    [(path, data.get("state")) for path, data in self.api.posts],
+                )
+            deferred = corrected and fault.startswith("late") and status == "pass"
+            self.assertEqual(
+                shared["scan_ordinary_next"], deferred, shared["infrastructure_errors"]
+            )
+            self.assertEqual(shared["scan_after"], None)
+            self.assertEqual(visited, [995, 17] if deferred else [995, 17, 18])
+            if deferred:
+                self.assertEqual(shared["scan_cursor"], 0)
+                self.assertTrue(
+                    any(
+                        "scheduled proof deferred" in error
+                        for error in shared["infrastructure_errors"]
+                    )
+                )
+                inject = False
+                full = visit(shared, output)
+                self.assertEqual(visited, [17, 18])
+                self.assertIn(head, full["reports"])
+                self.assertNotIn(queue.head, full["reports"])
+                self.assertFalse(full["scan_ordinary_next"])
+
+    def test_shared_turn_defers_only_clipped_historical_and_ordinary_receipt_proofs(self) -> None:
+        for retained in (False, True):
+            for phase in ("discovery", "confirmation"):
+                for fault in ("none", "late", "early", "malformed"):
+                    with self.subTest(retained=retained, phase=phase, fault=fault):
+                        self.check_shared_receipt_timeout(
+                            retained=retained, phase=phase, fault=fault, corrected=True
+                        )
+
+    def test_shared_turn_first_snapshot_defers_only_passing_candidates_on_typed_timeout(
+        self,
+    ) -> None:
+        for retained in (False, True):
+            for fault, status in (
+                ("none", "pass"),
+                ("late-socket", "pass"),
+                ("late-buffered", "pass"),
+                ("early", "pass"),
+                ("malformed", "pass"),
+                ("late-socket", "waiting"),
+                ("late-buffered", "failure"),
+            ):
+                with self.subTest(retained=retained, fault=fault, status=status):
+                    self.check_shared_receipt_timeout(
+                        retained=retained,
+                        phase="snapshot",
+                        fault=fault,
+                        status=status,
+                        corrected=True,
+                    )
+
+    def test_exact_attempt_association_must_agree_without_rebinding_tested_base(self) -> None:
+        for agrees in (False, True):
+            with self.subTest(agrees=agrees):
+                self.setUp()
+                previous = self.prepared()
+                attempt = deepcopy(self.original)
+                self.original["pull_requests"][0]["base"]["sha"] = B
+                if agrees:
+                    attempt["pull_requests"][0]["base"]["sha"] = B
+                self.api.responses["actions/runs/50/attempts/1"] = attempt
+                if agrees:
+                    self.call(previous)
+                    self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+                    self.assertEqual(self.reports[OLD_MERGE]["base_sha"], P)
+                else:
+                    with self.assertRaisesRegex(
+                        subject.RecoveryRefused, "exact original CI attempt"
+                    ):
+                        self.call(previous)
+                    self.assertEqual(self.effects(), [])
 
     def test_adopted_original_retains_exact_event_proof_and_single_effect(self) -> None:
         from test_fresh_binding import C as FIXTURE_PIN
@@ -164,6 +589,7 @@ class RetainedOriginalTests(unittest.TestCase):
             {"path": f"{fresh_binding.PLAN_PATH}@{C}", "sha": C}
         )
         self.original["check_suite_id"] = 900
+        self.install_age_evidence()
         self.api.responses["actions/runs/50/attempts/1"] = deepcopy(self.original)
         locator = {
             "schema": 1,
@@ -392,6 +818,136 @@ class RetainedOriginalTests(unittest.TestCase):
             )
         )
 
+    def test_older_completed_receipt_survives_unrelated_pr_and_queue_checkpoints(self) -> None:
+        authored_cases.admit_original_reader(self.api)
+        prepared = self.prepared()
+        previous = prepared
+        for run_id, scope, head in (
+            (101, "pull_request", "7" * 40),
+            (102, "merge_group", "8" * 40),
+        ):
+            other = core.Candidate(B, head, 18, "9" * 40, "human", "User", scope)
+            unrelated = passing(other)
+            core.report_status(self.api, unrelated, run_id)
+            previous = authored_cases.complete_receipt(
+                self.api, {head: unrelated}, run_id, recoveries=prepared["recoveries"]
+            )
+        self.assertNotIn(OLD_MERGE, previous["reports"])
+        with patch.object(self.api, "artifact", wraps=self.api.artifact) as download:
+            self.call(previous)
+        self.assertEqual(download.call_args_list.count(call(100)), 1)
+        self.assertEqual(self.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
+        self.assertIn("Dependency eligibility: pass", authored_cases.original_waiter(self.api))
+        self.call(previous)
+        self.assertEqual(len(self.effects()), 1)
+
+    def test_preparation_from_this_visit_or_a_shared_alias_cannot_be_consumed(self) -> None:
+        for fault in ("current", "shared", "absent", "wrong-authority"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                previous = self.prepared()
+                if fault == "current":
+                    self.reservations.clear()
+                    self.call(previous)
+                    # Even a detached copy cannot make run 101's preparation prior to run 101.
+                    previous["recoveries"] = deepcopy(self.reservations)
+                elif fault == "shared":
+                    previous["recoveries"] = self.reservations
+                elif fault == "absent":
+                    previous["recoveries"] = {}
+                else:
+                    previous["implementation_revision"] = "7" * 40
+                self.call(previous)
+                self.assertEqual(self.effects(), [])
+                self.assertEqual(next(iter(self.reservations.values()))["phase"], "prepared")
+
+    def test_current_or_future_historical_receipt_cannot_be_republished_or_used(self) -> None:
+        for receipt_run in (101, 102):
+            with self.subTest(receipt_run=receipt_run):
+                self.setUp()
+                previous = self.prepared()
+                authored_cases.complete_receipt(self.api, previous["reports"], receipt_run)
+                if receipt_run == 102:
+                    self.api.status_clock = NOW + timedelta(seconds=1)
+                core.report_status(self.api, previous["reports"][OLD_MERGE], receipt_run)
+                posts = deepcopy(self.api.posts)
+                self.call(previous)
+                self.assertEqual(self.api.posts, posts)
+                self.assertEqual(next(iter(self.reservations.values()))["phase"], "prepared")
+
+    def test_historical_pass_must_still_be_latest_in_original_reader_context(self) -> None:
+        for newer in ("waiting", "failure"):
+            with self.subTest(newer=newer):
+                self.setUp()
+                authored_cases.admit_original_reader(self.api)
+                previous = self.prepared()
+                get = self.api.get
+
+                def shadow(
+                    path: str,
+                    *,
+                    read: Callable[[str], dict[str, Any]] = get,
+                    state: str = "pending" if newer == "waiting" else "failure",
+                    context: str = previous["reports"][OLD_MERGE]["ordinary_receipt_context"],
+                ) -> dict[str, Any]:
+                    result = read(path)
+                    if path != "actions/runs/100/artifacts?per_page=100":
+                        return result
+                    self.api.post(
+                        f"statuses/{OLD_MERGE}",
+                        {
+                            "context": context,
+                            "state": state,
+                            "target_url": f"https://github.com/{self.api.repository}/actions/runs/102",
+                        },
+                    )
+                    return result
+
+                with patch.object(self.api, "get", side_effect=shadow):
+                    self.call(previous)
+                self.assertEqual(self.effects(), [])
+                self.assertEqual(next(iter(self.reservations.values()))["phase"], "prepared")
+
+    def test_historical_archive_must_remain_live_without_a_second_download(self) -> None:
+        for fault in ("expired", "deleted", "replaced", "unavailable"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                previous = self.prepared()
+                get = self.api.get
+                reads = [0]
+
+                def inventory(
+                    path: str,
+                    *,
+                    read: Callable[[str], dict[str, Any]] = get,
+                    calls: list[int] = reads,
+                    mutation: str = fault,
+                ) -> dict[str, Any]:
+                    result = read(path)
+                    if path != "actions/runs/100/artifacts?per_page=100":
+                        return result
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        return result
+                    if mutation == "expired":
+                        result["artifacts"][0]["expired"] = True
+                    elif mutation == "deleted":
+                        return {"total_count": 0, "artifacts": []}
+                    elif mutation == "replaced":
+                        result["artifacts"][0]["id"] = 101
+                    else:
+                        raise core.ServiceUnavailable("fixture archive inventory unavailable")
+                    return result
+
+                with (
+                    patch.object(self.api, "get", side_effect=inventory),
+                    patch.object(self.api, "artifact", wraps=self.api.artifact) as download,
+                ):
+                    self.call(previous)
+                self.assertEqual(reads, [2])
+                self.assertEqual(download.call_args_list.count(call(100)), 1)
+                self.assertEqual(self.effects(), [])
+
     def test_waiting_age_never_consumes_retry_or_first_seen(self) -> None:
         previous = self.prepared()
         before = deepcopy(self.state)
@@ -586,6 +1142,7 @@ class RetainedOriginalTests(unittest.TestCase):
                     "id": 100,
                     "run_attempt": 1,
                     "created_at": NOW.isoformat(),
+                    "updated_at": NOW.isoformat(),
                     "event": "workflow_run",
                     "path": core.WORKFLOW_PATH,
                     "head_branch": "main",
@@ -929,6 +1486,8 @@ class StaticEventExclusionTests(unittest.TestCase):
             ("NATIVE_RESULT: ${{ needs.native-conformance.result }}", "NATIVE_RESULT: success"),
             ('"$EVENT_NAME" == pull_request || "$EVENT_NAME" == merge_group', "true"),
             ("        native-conformance,", "        different-job,"),
+            ("    runs-on: ubuntu-24.04", "    runs-on: ubuntu-latest"),
+            ("    runs-on: ubuntu-24.04", "    runs-on: ubuntu-25.04"),
         )
         for before, after in mutations:
             with self.subTest(change=before):
@@ -959,7 +1518,7 @@ class StaticEventExclusionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.exclusions("docker-lens", caller.replace(gate, changed_gate))
 
-    def test_synthetic_retained_docker_flow_reproves_closed_catalog_event_exclusions(self) -> None:
+    def docker_case(self) -> RetainedOriginalTests:
         case = RetainedOriginalTests()
         case.setUp()
         repository = "Strukturpiloten/docker-lens"
@@ -972,7 +1531,7 @@ class StaticEventExclusionTests(unittest.TestCase):
         }
         case.original["repository"]["full_name"] = repository
         case.original["head_repository"]["full_name"] = repository
-        case.jobs[1]["check_run_url"] = f"https://api.github.com/repos/{repository}/check-runs/800"
+        case.install_age_evidence()
         hint = {
             "schema": 1,
             "repository": repository,
@@ -986,11 +1545,13 @@ class StaticEventExclusionTests(unittest.TestCase):
         case.api.archives[1] = archive(hint)
         case.files.pop(".github/workflows/ci.yml")
         # Explicit synthetic pin normalization only, as in recovery-callers.json.
-        case.files[".github/workflows/check.yml"] = (
-            self.records["docker-lens"]["workflow"]
-            .replace("95f5514f00f0f27475f9a58d5e17d149c2983b03", C)
-            .encode()
+        caller = self.records["docker-lens"]["workflow"].replace(
+            "95f5514f00f0f27475f9a58d5e17d149c2983b03", C
         )
+        gate = subject.job_blocks(caller.encode())["check-gate"]
+        case.files[".github/workflows/check.yml"] = caller.replace(
+            gate, gate.replace("    runs-on: ubuntu-24.04", "    runs-on: ubuntu-26.04")
+        ).encode()
         case.files["scripts/validation-policy.json"] = json.dumps(
             {
                 "jobs": [
@@ -1003,9 +1564,9 @@ class StaticEventExclusionTests(unittest.TestCase):
                 ]
             }
         ).encode()
-        for sha in (P, B, H, OLD_MERGE):
+        for sha in (P, B, H, OLD_MERGE, authored_cases.N):
             files = dict(case.files)
-            if sha in {H, OLD_MERGE}:
+            if sha in {H, OLD_MERGE, authored_cases.N}:
                 files["Cargo.lock"] = files["Cargo.lock"].replace(b'"1.0.0"', b'"2.0.0"')
             case.api.files(sha, files)
         for name in ["MSRV", "Dependencies", "API", "Documentation"]:
@@ -1015,11 +1576,71 @@ class StaticEventExclusionTests(unittest.TestCase):
         case.api.responses["actions/runs/50/attempts/1/jobs?per_page=100"]["total_count"] = len(
             case.jobs
         )
+        return case
+
+    def test_synthetic_retained_docker_flow_reproves_closed_catalog_event_exclusions(self) -> None:
+        case = self.docker_case()
         previous = case.prepared()
         case.call(previous)
         self.assertEqual(case.effects(), [("actions/runs/50/rerun-failed-jobs", {})])
         self.assertEqual(set(case.reports), {OLD_MERGE})
         self.assertTrue(case.reports[OLD_MERGE]["protected_queue_required"])
+
+    def test_docker_live_successor_rechecks_exact_protected_skips(self) -> None:
+        for fault in ("none", "independent failure", "missing", "duplicate", "changed scope"):
+            with self.subTest(fault=fault):
+                case = self.docker_case()
+                worker = authored_cases.RecoveryTests()
+                worker.api = case.api
+                worker.reservations = {}
+                worker.reports = {authored_cases.N: passing(authored_cases.CANDIDATE)}
+                previous = worker.prepared()
+                self.assertIn(OLD_MERGE, worker.reports)
+                self.assertEqual(worker.effects(), [])
+                listing = "actions/runs/50/attempts/1/jobs?per_page=100"
+                get = worker.api.get
+                reads = 0
+
+                def read(
+                    path: str,
+                    *,
+                    fetch: Callable[[str], dict[str, Any]] = get,
+                    issue: str = fault,
+                    endpoint: str = listing,
+                ) -> dict[str, Any]:
+                    nonlocal reads
+                    result = fetch(path)
+                    if path != endpoint:
+                        return result
+                    reads += 1
+                    if reads != 2 or issue == "none":
+                        return result
+                    jobs = result["jobs"]
+                    native = next(
+                        job for job in jobs if job["name"] == "Native Engine ${{ matrix.lane }}"
+                    )
+                    if issue == "missing":
+                        jobs.remove(native)
+                    elif issue == "duplicate":
+                        jobs.append(native.copy())
+                    elif issue == "changed scope":
+                        native["name"] = "Native Engine unrelated scope"
+                    else:
+                        jobs[2]["conclusion"] = "failure"
+                    result["total_count"] = len(jobs)
+                    return result
+
+                with patch.object(worker.api, "get", side_effect=read):
+                    if fault == "none":
+                        worker.recover(previous)
+                        self.assertEqual(
+                            worker.effects(), [("actions/runs/50/rerun-failed-jobs", {})]
+                        )
+                    else:
+                        with self.assertRaises(subject.RecoveryRefused):
+                            worker.recover(previous)
+                        self.assertEqual(worker.effects(), [])
+                self.assertEqual(reads, 2)
 
     def test_synthetic_eligible_original_uses_source_bound_exclusions_not_plan_flags(self) -> None:
         authored = authored_cases.RecoveryTests()

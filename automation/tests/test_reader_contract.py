@@ -11,14 +11,228 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from datetime import UTC, datetime
+from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request
 
 from boxferry_ci import eligibility as subject
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE, HEAD, AUTHORITY = (character * 40 for character in "abc")
+
+
+class QueueReceiptTimeline:
+    """Model the late #772 publisher through the real bounded read-only client."""
+
+    repository = "Strukturpiloten/boxferry"
+    base = "3dfd46227d7b1bbaef260a35506e52cb6060f1ef"
+    tested = "65a06824147b1dc015a56e9e128cdd888bec197b"
+    authority = "d5be62e0844595ad1fd78dfcd8f671ce5197a6f5"
+    run = 49766145666
+    artifact = 16983552405
+    origin = f"/repos/{repository}"
+    download = "https://receipt.invalid/queue.zip"
+
+    def __init__(
+        self,
+        *,
+        completes_at: int | None = 102,
+        status_visible: bool = True,
+        wrong_base: bool = False,
+        download_seconds: int = 2,
+    ) -> None:
+        self.completes_at = completes_at
+        self.status_visible = status_visible
+        self.download_seconds = download_seconds
+        self.elapsed = 0.0
+        self.polls: list[float] = []
+        self.publisher_reads: list[bool] = []
+        self.downloads: list[tuple[float, float]] = []
+        payload = {
+            "schema": 1,
+            "repository": self.repository,
+            "workflow_path": subject.WORKFLOW_PATH,
+            "implementation_revision": self.authority,
+            "run_id": self.run,
+            "run_attempt": 1,
+            "observed_at": "2026-12-16T09:39:14.279548Z",
+            "dependency_state": {"schema_version": 1, "first_seen": {}},
+            "reruns": {},
+            "reports": {
+                self.tested: {
+                    "candidate_sha": self.tested,
+                    "base_sha": BASE if wrong_base else self.base,
+                    "scope": "merge_group",
+                    "status": "pass",
+                    "results": [],
+                }
+            },
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(subject.STATE_FILE, json.dumps(payload))
+        self.archive = buffer.getvalue()
+
+    def monotonic(self) -> float:
+        return self.elapsed
+
+    def sleep(self, seconds: float) -> None:
+        self.elapsed += seconds
+
+    def open(self, request: Request, timeout: float) -> io.BytesIO:
+        assert request.get_method() == "GET"
+        started = self.elapsed
+        if request.full_url == self.download:
+            assert request.get_header("Authorization") is None
+            self.downloads.append((started, timeout))
+            # Keep late buffered bytes visible to the client's post-read cutoff.
+            self.elapsed += self.download_seconds
+            return io.BytesIO(self.archive)
+
+        assert request.host == "api.github.com"
+        self.elapsed += 1
+        resource = request.selector.removeprefix(self.origin)
+        value: object
+        if resource == "":
+            value = {"default_branch": "main"}
+        elif resource == f"/commits/{self.tested}/statuses?per_page=100":
+            self.polls.append(started)
+            # The success pointer becomes visible before its publisher can serve a receipt.
+            value = (
+                [
+                    {
+                        "context": subject.STATUS_CONTEXT,
+                        "state": "success",
+                        "creator": {"login": "github-actions[bot]"},
+                        "target_url": f"https://github.com/{self.repository}/actions/runs/"
+                        f"{self.run}",
+                    }
+                ]
+                if self.status_visible
+                else []
+            )
+        elif resource == f"/actions/runs/{self.run}":
+            complete = self.completes_at is not None and started >= self.completes_at
+            self.publisher_reads.append(complete)
+            value = {
+                "id": self.run,
+                "run_attempt": 1,
+                "event": "workflow_run",
+                "path": subject.WORKFLOW_PATH,
+                "repository": {"full_name": self.repository},
+                "head_branch": "main",
+                "head_sha": self.base,
+                "status": "completed" if complete else "in_progress",
+                "conclusion": "success" if complete else None,
+                "referenced_workflows": [
+                    {
+                        "path": f"{subject.SHARED_WORKFLOW_PATH}@{self.authority}",
+                        "sha": self.authority,
+                    }
+                ],
+            }
+        elif resource == f"/compare/{self.base}...main":
+            value = {"status": "identical"}
+        elif resource == f"/actions/runs/{self.run}/artifacts?per_page=100":
+            assert self.publisher_reads[-1]
+            value = {
+                "total_count": 1,
+                "artifacts": [
+                    {
+                        "id": self.artifact,
+                        "name": subject.ARTIFACT_NAME,
+                        "expired": False,
+                        "size_in_bytes": len(self.archive),
+                    }
+                ],
+            }
+        elif resource == f"/actions/artifacts/{self.artifact}/zip":
+            headers = Message()
+            headers["Location"] = self.download
+            raise HTTPError(request.full_url, 302, "artifact redirect", headers, None)
+        else:
+            raise AssertionError(f"unexpected receipt request: {resource}")
+        return io.BytesIO(json.dumps(value).encode())
+
+    def run_reader(self, event: str, *options: str, hosted: bool = True) -> tuple[int, str]:
+        output = io.StringIO()
+        environment = {"GH_TOKEN": "fixture", "GITHUB_EVENT_NAME": event}
+        if hosted:
+            environment["GITHUB_ACTIONS"] = "true"
+        with (
+            patch.object(subject, "time", self),
+            patch.object(subject, "build_opener", return_value=self),
+            patch.object(subject, "datetime", wraps=datetime) as wall_clock,
+            patch.dict(os.environ, environment, clear=True),
+            redirect_stdout(output),
+        ):
+            wall_clock.now.return_value = datetime(2026, 12, 16, 10, tzinfo=UTC)
+            status = subject.main(
+                [
+                    "wait",
+                    "--repository",
+                    self.repository,
+                    "--candidate-sha",
+                    self.tested,
+                    "--implementation-revision",
+                    self.authority,
+                    "--expected-base-sha",
+                    self.base,
+                    *options,
+                ]
+            )
+        return status, output.getvalue()
+
+
+class QueueReceiptTimingTests(unittest.TestCase):
+    def test_completed_publisher_at_102_seconds_passes_inside_queue_window(self) -> None:
+        timeline = QueueReceiptTimeline()
+        status, output = timeline.run_reader("merge_group")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(timeline.polls, list(range(1, 106, 13)))
+        self.assertIn(False, timeline.publisher_reads[:-1])
+        self.assertTrue(timeline.publisher_reads[-1])
+        self.assertEqual(timeline.downloads, [(110, 5)])
+        self.assertEqual(timeline.elapsed, 112)
+
+    def test_missing_late_wrong_or_unready_receipt_still_waits(self) -> None:
+        for case, timeline, fetched in (
+            ("missing", QueueReceiptTimeline(status_visible=False), False),
+            ("publisher late", QueueReceiptTimeline(completes_at=121), False),
+            ("wrong base", QueueReceiptTimeline(wrong_base=True), True),
+            ("publisher unready", QueueReceiptTimeline(completes_at=None), False),
+            ("verification over budget", QueueReceiptTimeline(download_seconds=6), True),
+        ):
+            with self.subTest(case=case):
+                status, output = timeline.run_reader("merge_group")
+                self.assertEqual(status, 1, output)
+                self.assertIn("No trusted exact-candidate receipt", output)
+                self.assertEqual(bool(timeline.downloads), fetched)
+                self.assertEqual(timeline.elapsed, 120)
+
+    def test_cli_default_and_explicit_shorter_wait_are_unchanged(self) -> None:
+        for event, hosted, options, timeout in (
+            ("pull_request", True, (), 90),
+            ("merge_group", False, (), 90),
+            ("merge_group", True, ("--timeout", "35"), 35),
+        ):
+            with self.subTest(event=event, hosted=hosted, options=options):
+                timeline = QueueReceiptTimeline()
+                status, output = timeline.run_reader(event, *options, hosted=hosted)
+                self.assertEqual(status, 1, output)
+                self.assertEqual(timeline.elapsed, timeout)
+                self.assertEqual(timeline.downloads, [])
+
+    def test_exact_archive_buffered_after_outer_deadline_is_refused(self) -> None:
+        timeline = QueueReceiptTimeline(download_seconds=11)
+        status, output = timeline.run_reader("merge_group")
+        self.assertEqual(status, 1, output)
+        self.assertEqual(timeline.downloads, [(110, 5)])
+        self.assertEqual(timeline.elapsed, 121)
 
 
 class ReaderContractTests(unittest.TestCase):

@@ -1,0 +1,25 @@
+{
+  "provenance": "Sanitized public identifiers and Git object facts. The service test extends quadlet-45135575420.json with modeled provider endpoints and execution times.",
+  "failed_podman_callback": 49651710666,
+  "quadlet_233": {
+    "base": "aae3d32ea0fd9b1d2bc6a6481bd4077f751ead82",
+    "head": "badec82607f7680078ce8a4c6d3581f16441e3a6",
+    "implementation": "3dfd46227d7b1bbaef260a35506e52cb6060f1ef",
+    "caller_blob": "79510919ed7fdda6cad2178d78c1b1b43a2d14e1",
+    "companion_mode": "100755",
+    "companion_blob": "a350642dd8a259048e505dec2a740c6c4c27db88",
+    "failed_callback": 49720097990,
+    "successor": {
+      "number": 197,
+      "head": "a1cfb1f19a03152842e3e0952b5569d2f7663975",
+      "tested": "82f4b5f45d7708188a682a9371af08117ec89fcf",
+      "ordinary_merge": "7c4cf715413fd0ad5bf36e94c6630dbe3192a06d"
+    }
+  },
+  "peer_template": {
+    "before_implementation": "79833af33f6bd48c8989ab36c3353b26c7005995",
+    "implementation": "d5be62e0844595ad1fd78dfcd8f671ce5197a6f5",
+    "successor_companion_blob": "cbfb95169521ca7d40cdc9a9ea9262c6b940710f",
+    "successor_sha256": "dddca18a802769d1a63b4ff6177a010e36dccdbca16ae6ca793e1bd6793e0875"
+  }
+}

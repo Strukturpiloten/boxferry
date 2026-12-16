@@ -58,6 +58,7 @@ READER_CLOSURE = (
     "automation/src/boxferry_ci/__init__.py",
     "automation/src/boxferry_ci/admission.py",
     "automation/src/boxferry_ci/bootstrap.py",
+    "automation/src/boxferry_ci/caller_transition.py",
     "automation/src/boxferry_ci/cargo_tools.py",
     "automation/src/boxferry_ci/contracts.py",
     "automation/src/boxferry_ci/dependencies.py",
@@ -79,7 +80,7 @@ READER_CLOSURE = (
 )
 
 
-# Reviewed complete Docker aggregate; only immutable source/checkout pins vary.
+# Reviewed complete Docker aggregate with two exact runner spellings.
 _DOCKER_REQUIRED_GATE = (
     "  check-gate:\n"
     "    name: Required CI\n"
@@ -193,16 +194,11 @@ def hint_artifact(api: core.GitHub, run: dict[str, Any]) -> dict[str, Any] | Non
     if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
         raise RecoveryRefused("original CI run lacks an exact run/attempt identity")
     listing = api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
-    artifacts = listing.get("artifacts")
-    if (
-        not isinstance(artifacts, list)
-        or len(artifacts) >= 100
-        or type(listing.get("total_count")) is not int
-        or listing["total_count"] != len(artifacts)
-        or not all(
-            isinstance(item, dict) and isinstance(item.get("name"), str) for item in artifacts
-        )
-    ):
+    try:
+        artifacts = core.complete_artifact_inventory(listing)
+    except core.EligibilityError as error:
+        raise RecoveryRefused("candidate hint artifact listing is incomplete") from error
+    if len(artifacts) >= 100:
         raise RecoveryRefused("candidate hint artifact listing is incomplete")
     name = f"dependency-candidate-hint-{run_id}-{attempt}"
     hints = [item for item in artifacts if item["name"].startswith("dependency-candidate-hint")]
@@ -459,6 +455,8 @@ def ruleset_bypasses(
     label = f"ruleset {identifier} ({source})"
     try:
         detail = api.get(f"rulesets/{identifier}?includes_parents=true")
+    except core.PROOF_TIMEOUTS:
+        raise
     except core.EligibilityError as error:
         # The client exposes errors as text. Only recognize fixed client messages;
         # never copy provider bodies, exception text or candidate metadata to the report.
@@ -614,19 +612,18 @@ def required_ci_provider(api: core.GitHub, run: dict[str, Any], jobs: list[dict[
         raise RecoveryRefused("Required CI check suite does not match the original job")
 
 
-def original_run(
+def original_run_identity(
     api: core.GitHub,
     run_id: int,
     candidate: core.Candidate,
     implementation: str | None,
-    *,
-    excluded_jobs: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     run = api.get(f"actions/runs/{run_id}")
     if not all(isinstance(run.get(field), dict) for field in ("repository", "head_repository")):
         raise RecoveryRefused("original CI repository metadata is malformed")
     if (
-        run.get("id") != run_id
+        type(run.get("id")) is not int
+        or run["id"] != run_id
         or not core.candidate_run(api, run, candidate.source_head)
         or run.get("event") != "pull_request"
         or run.get("status") != "completed"
@@ -641,12 +638,20 @@ def original_run(
         or len(prs) != 1
         or not isinstance(prs[0], dict)
         or not isinstance(prs[0].get("head"), dict)
+        or type(prs[0].get("number")) is not int
         or prs[0].get("number") != candidate.number
         or prs[0].get("head", {}).get("sha") != candidate.source_head
     ):
         raise RecoveryRefused("original CI does not identify the unchanged owned source H")
     if implementation is not None:
         reader_reference(run, implementation)
+    return run
+
+
+def original_attempt_jobs(
+    api: core.GitHub, run: dict[str, Any], excluded_jobs: frozenset[str]
+) -> list[dict[str, Any]]:
+    run_id = run["id"]
     attempt = run["run_attempt"]
     listing = api.get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
     jobs = listing.get("jobs")
@@ -680,6 +685,31 @@ def original_run(
             failed_reader = True
     if not failed_reader:
         raise RecoveryRefused("original CI has no failed dependency reader")
+    return jobs
+
+
+def original_run(
+    api: core.GitHub,
+    run_id: int,
+    candidate: core.Candidate,
+    implementation: str | None,
+    *,
+    excluded_jobs: frozenset[str] = frozenset(),
+    age_candidate: core.Candidate | None = None,
+    retained_original: bool = False,
+) -> dict[str, Any]:
+    run = original_run_identity(api, run_id, candidate, implementation)
+    if age_candidate is not None:
+        run = core.exact_original_attempt(api, run)
+    jobs = original_attempt_jobs(api, run, excluded_jobs)
+    if age_candidate is not None:
+        from .retry_evidence import prove_age_failure
+
+        if implementation is None:
+            raise RecoveryRefused("original age failure has no immutable reader")
+        prove_age_failure(
+            api, run, age_candidate, jobs, implementation, historical_queue=retained_original
+        )
     return run
 
 
@@ -1635,7 +1665,7 @@ def graph_proof(
     implementation: str,
     *,
     hint: dict[str, Any] | None = None,
-) -> tuple[core.Candidate, str, str]:
+) -> tuple[core.Candidate, str, str, frozenset[str]]:
     hint = candidate_hint(api, run, candidate) if hint is None else hint
     historical = core.Candidate(
         hint["base_sha"],
@@ -1704,9 +1734,12 @@ def graph_proof(
         if old_authority[0] == implementation and tested_caller == old_caller:
             raise RecoveryRefused("unexplained workflow catalog change refuses recovery")
         kind = "handoff"
+    excluded = frozenset[str]()
     if kind == "retained-graph":
         reader_closure(api, implementation)
-    return historical, kind, reader_revision
+        if api.repository == "Strukturpiloten/docker-lens":
+            excluded = static_pr_exclusions(api.repository, tested_caller, old_authority[2])
+    return historical, kind, reader_revision, excluded
 
 
 def label_unused(
@@ -1804,74 +1837,7 @@ def label_unused(
             )
 
 
-def historical_report(
-    api: core.GitHub,
-    historical: core.Candidate,
-    state: dict[str, Any],
-    reports: dict[str, Any],
-    service_run: int,
-    now: datetime,
-    *,
-    implementation: str,
-    reader_revision: str,
-    branch: str,
-    publish: bool = True,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    report = core.evaluate(api, historical, state, now, historical=True)
-    state = report.pop("state")
-    if publish:
-        publish_historical_report(
-            api,
-            historical,
-            report,
-            service_run,
-            now,
-            implementation,
-            reader_revision,
-            branch,
-            protected_queue_required=False,
-        )
-        reports[historical.head] = report
-    return report, state
-
-
 HISTORICAL_REPORT = "independently-evaluated-historical-hint"
-
-
-def historical_pass(
-    api: core.GitHub,
-    candidate: core.Candidate,
-    authority: str,
-    branch: str,
-    now: datetime,
-    *,
-    protected_queue_required: bool,
-    discover: bool = False,
-) -> core.VerifiedCandidateReceipt | None:
-    """Use the original waiter's context and only an authenticated completed receipt."""
-    with api.receipt_budget():
-        scope = core.ordinary_receipt_context(api, candidate.base, authority, candidate.number)
-        receipt = core.verified_candidate_receipt(
-            api,
-            candidate.head,
-            authority,
-            branch,
-            now,
-            expected_base_sha=candidate.base,
-            require_explicit_live_artifact=True,
-            require_exact_attempt=True,
-            ordinary_context=scope,
-            allow_incomplete_pass_fallback=True,
-            strict_discovery=discover,
-        )
-        if (
-            receipt is not None
-            and report_matches(receipt.report, candidate)
-            and receipt.report.get("evidence_kind") == HISTORICAL_REPORT
-            and receipt.report.get("protected_queue_required", False) is protected_queue_required
-        ):
-            return receipt
-    return None
 
 
 def historical_status_run(
@@ -1885,34 +1851,57 @@ def historical_status_run(
     branch: str,
     *,
     protected_queue_required: bool,
-) -> int | None:
-    """Select the historical status writer without publishing a status."""
+    before: core.ReceiptStatusSnapshot,
+) -> tuple[int | None, core.VerifiedCandidateReceipt | None]:
+    """Select a historical status URL and separately return any completed proof."""
     report["evidence_kind"] = HISTORICAL_REPORT
     if protected_queue_required:
         report["protected_queue_required"] = True
     if reader_revision != implementation:
         # An authority handoff can retain independently evaluated metadata.
         # Publishing it as the original reader's receipt would shadow A.
-        return None
+        return None, None
     scope = core.ordinary_receipt_context(api, candidate.base, reader_revision, candidate.number)
     if scope is not None:
         report["ordinary_receipt_context"] = scope
-    receipt = None
     if report_matches(report, candidate):
+        if isinstance(before, core.PROOF_TIMEOUTS):
+            raise before
+        if before is None:
+            return None, None
         try:
-            receipt = historical_pass(
-                api,
-                candidate,
-                reader_revision,
-                branch,
-                now,
-                protected_queue_required=protected_queue_required,
-                discover=True,
-            )
+            with api.receipt_budget():
+                receipt = core.verified_candidate_receipt(
+                    api,
+                    candidate.head,
+                    reader_revision,
+                    branch,
+                    now,
+                    expected_base_sha=candidate.base,
+                    require_explicit_live_artifact=True,
+                    require_exact_attempt=True,
+                    ordinary_context=scope,
+                    allow_incomplete_pass_fallback=True,
+                    strict_discovery=True,
+                    publication_run_id=service_run,
+                    expected_status_page=before,
+                )
+        except core.PROOF_TIMEOUTS:
+            raise
         except core.EligibilityError:
             # Keep any usable pass visible while discovery is uncertain.
-            return None
-    return receipt.run_id if receipt is not None else service_run
+            return None, None
+        if receipt is not None:
+            if (
+                report_matches(receipt.report, candidate)
+                and receipt.report.get("evidence_kind") == HISTORICAL_REPORT
+                and (
+                    receipt.report.get("protected_queue_required", False)
+                    is protected_queue_required
+                )
+            ):
+                return receipt.run_id, receipt
+    return service_run, None
 
 
 def publish_historical_report(
@@ -1926,8 +1915,9 @@ def publish_historical_report(
     branch: str,
     *,
     protected_queue_required: bool,
-) -> None:
-    status_run = historical_status_run(
+    before: core.ReceiptStatusSnapshot,
+) -> tuple[bool, core.VerifiedCandidateReceipt | None]:
+    status_run, receipt = historical_status_run(
         api,
         candidate,
         report,
@@ -1937,13 +1927,51 @@ def publish_historical_report(
         reader_revision,
         branch,
         protected_queue_required=protected_queue_required,
+        before=before,
     )
-    if status_run is not None:
-        core.report_status(api, report, status_run)
+    if status_run is None:
+        return False, None
+    if report["status"] == "pass" and isinstance(before, tuple):
+        try:
+            return core.confirm_or_publish_candidate_pass(api, report, service_run, before, receipt)
+        except core.PROOF_TIMEOUTS:
+            raise
+        except core.EligibilityError:
+            return False, None
+    core.report_status(api, report, status_run)
+    return True, None
+
+
+def prepared_in_prior_checkpoint(
+    context: ServiceContext, key: str, reservation: dict[str, Any]
+) -> bool:
+    previous = context.previous
+    if not context.can_effect or previous is None:
+        return False
+    prior = previous.get("recoveries", {}).get(key)
+    prepared_run = reservation.get("prepared_service_run")
+    checkpoint_run = previous.get("run_id")
+    return (
+        prior is not reservation
+        and prior == reservation
+        and reservation["phase"] == "prepared"
+        and previous.get("implementation_revision") == reservation["authority"]
+        and type(prepared_run) is int
+        and type(checkpoint_run) is int
+        and 0 < prepared_run <= checkpoint_run < context.run_id
+    )
 
 
 class RecoveryRefusedAfterObservation(RecoveryRefused):
     """Report a refused preparation together with the observations already accepted."""
+
+    def __init__(self, reason: str, dependency_state: dict[str, Any]) -> None:
+        super().__init__(reason)
+        self.dependency_state = dependency_state
+
+
+class RecoveryProofDeferred(core.ProofDeadline):
+    """The known pre-dispatch proof ran out of budget after observing ages."""
 
     def __init__(self, reason: str, dependency_state: dict[str, Any]) -> None:
         super().__init__(reason)
@@ -2045,17 +2073,29 @@ def consume(
     context: ServiceContext,
     *,
     retained: RetainedBinding | None = None,
-    historical: core.Candidate | None = None,
+    historical_receipt: core.VerifiedCandidateReceipt | None = None,
+    historical_candidate: core.Candidate | None = None,
+    current_receipt: core.VerifiedCandidateReceipt | None = None,
     source_ref: str | None = None,
+    excluded_jobs: frozenset[str] = frozenset(),
 ) -> None:
+    if not 0 < reservation["prepared_service_run"] < service_run:
+        return
     identifier = run["id"]
     label_handoff = reservation["kind"] in {"handoff", "native-legacy-handoff"}
     if retained is None:
-        original_run(api, identifier, candidate, reader_revision)
+        confirmed = original_run(
+            api,
+            identifier,
+            candidate,
+            reader_revision,
+            excluded_jobs=excluded_jobs,
+            age_candidate=historical_candidate,
+        )
         protection(api, branch)
         if label_handoff:
             require_live_rebase(api, candidate, branch, source_ref=source_ref)
-        elif not core.still_current(api, candidate, branch):
+        elif not core.still_current(api, candidate, branch, defer_on_deadline=True):
             raise RecoveryRefused("PR changed before consuming the prepared recovery")
     else:
         fresh = retained_proof(api, candidate.number, reservation["authority"], branch)
@@ -2066,43 +2106,73 @@ def consume(
             fresh.historical, fresh.target, fresh.identity
         ):
             raise RecoveryRefused("retained source or target changed before the effect")
-        original = original_run(
-            api, identifier, candidate, reader_revision, excluded_jobs=fresh.excluded_jobs
+        confirmed = original_run(
+            api,
+            identifier,
+            candidate,
+            reader_revision,
+            excluded_jobs=fresh.excluded_jobs,
+            age_candidate=candidate,
+            retained_original=True,
         )
-        hint = candidate_hint(api, original, candidate)
+        hint = candidate_hint(api, confirmed, candidate)
         if (hint["candidate_sha"], hint["base_sha"]) != (candidate.head, candidate.base):
             raise RecoveryRefused("original hint changed before consuming prepared recovery")
         from .fresh_binding import historical_event_selection
 
-        historical_event_selection(api, original, candidate)
+        historical_event_selection(api, confirmed, candidate)
     if label_handoff:
         label_unused(
             api, candidate.number, now, source_head=candidate.source_head, since=run["created_at"]
         )
-    else:
-        tested = retained.historical if retained is not None else historical
-        if tested is None or reader_revision is None or reader_revision != reservation["authority"]:
-            raise RecoveryRefused("original retry has no compatible immutable reader")
-        try:
-            receipt = historical_pass(
-                api,
-                tested,
-                reader_revision,
-                branch,
-                now,
-                protected_queue_required=retained is not None,
-            )
-        except core.EligibilityError:
-            return
-        if receipt is None:
-            return
+    elif (
+        historical_receipt is None
+        or reader_revision != reservation["authority"]
+        or (retained is None and (current_receipt is None or historical_candidate is None))
+    ):
+        raise RecoveryRefused("original retry has no compatible immutable reader receipt")
     # The reader and strict protection checks can take time. Revalidate the
     # exact writer and retry budget immediately before recording the effect.
     require_effect(api, context, reservation["authority"], branch)
     api.check_deadline()
     if label_handoff:
         require_live_rebase(api, candidate, branch, source_ref=source_ref)
-        api.check_deadline()
+    elif historical_receipt is not None:
+        target = candidate.base if retained is None else retained.target
+        receipts = (
+            (historical_receipt,)
+            if current_receipt is None
+            else (current_receipt, historical_receipt)
+        )
+        with api.receipt_budget():
+            if core.target_revision(api, branch) != target:
+                raise RecoveryRefused("protected target changed before the original retry")
+            if not core.live_candidate_receipts(api, *receipts):
+                return
+            # The endpoint accepts a run ID only. This final read shares the
+            # status deadline and narrows the race without an atomic precondition.
+            latest = api.get(f"actions/runs/{identifier}")
+        if type(latest.get("run_attempt")) is not int or any(
+            latest.get(field) != confirmed.get(field)
+            for field in (
+                "id",
+                "run_attempt",
+                "status",
+                "conclusion",
+                "event",
+                "path",
+                "head_sha",
+                "workflow_id",
+                "check_suite_id",
+                "created_at",
+                "pull_requests",
+                "repository",
+                "head_repository",
+                "referenced_workflows",
+            )
+        ):
+            raise RecoveryRefused("original attempt changed before the failed-jobs request")
+    api.check_deadline()
     reservation["phase"] = "attempted"
     reservation["effect_service_run"] = service_run
     try:
@@ -2121,8 +2191,9 @@ def consume(
                     for label in api.items(f"issues/{candidate.number}/labels?per_page=100")
                 ][:100]
         else:
-            observed = api.get(f"actions/runs/{identifier}")
-            reservation["observed_attempt"] = observed.get("run_attempt")
+            with suppress(ValueError):
+                observed = api.get(f"actions/runs/{identifier}")
+                reservation["observed_attempt"] = observed.get("run_attempt")
 
 
 def native_caller(content: bytes) -> None:
@@ -2636,6 +2707,7 @@ def recover_run(
     branch: str,
     now: datetime,
     context: ServiceContext,
+    current_receipt: core.VerifiedCandidateReceipt | None = None,
 ) -> dict[str, Any]:
     if not context.can_prepare:
         return state
@@ -2651,14 +2723,17 @@ def recover_run(
     reservation = reservations.get(key)
     if reservation is not None and reservation.get("phase") != "prepared":
         return state
+    kind = None
     label_handoff = False
     historical_recorded = False
     source_ref = None
     status_run = None
+    evaluated_state = state
     try:
-        run = original_run(api, identifier, candidate, None)
+        run = original_run_identity(api, identifier, candidate, None)
         artifact = hint_artifact(api, run)
         if artifact is None:
+            original_attempt_jobs(api, run, frozenset())
             native_handoff(
                 api,
                 run,
@@ -2677,29 +2752,23 @@ def recover_run(
         hint = candidate_hint(api, run, candidate, artifact=artifact)
         if hint["base_sha"] == candidate.base:
             return state  # The unchanged ordinary equal-base path owns this run.
-        historical, kind, reader_revision = graph_proof(
+        historical, kind, reader_revision, excluded_jobs = graph_proof(
             api, run, candidate, implementation, hint=hint
         )
+        original_attempt_jobs(api, run, excluded_jobs)
         label_handoff = kind == "handoff"
         if label_handoff:
             if spent_reservation(reservations, identifier, candidate, label=True):
                 return state
             source_ref = require_rebase_owner(api, candidate, branch)
         facts = protection(api, branch)
-        old_report, evaluated_state = historical_report(
-            api,
-            historical,
-            state,
-            reports,
-            service_run,
-            now,
-            implementation=implementation,
-            reader_revision=reader_revision,
-            branch=branch,
-            publish=not label_handoff,
-        )
+        before = core.observe_receipt_status_page(api, historical.head)
+        old_report = core.evaluate(api, historical, state, now, historical=True)
+        evaluated_state = old_report.pop("state")
 
-        if not label_handoff and not core.still_current(api, candidate, branch):
+        if not label_handoff and not core.still_current(
+            api, candidate, branch, defer_on_deadline=True
+        ):
             raise RecoveryRefused("source/current candidate changed during historical evaluation")
         # Queued workflows can be created before a preparation's wall-clock timestamp.
         # Scan from the original CI creation, including failed and cancelled executions.
@@ -2719,8 +2788,9 @@ def recover_run(
             reservation.get(name) != value for name, value in bindings.items()
         ):
             raise RecoveryRefused("prepared recovery binding changed; retry budget is suspended")
+        historical_receipt = None
         if label_handoff:
-            status_run = historical_status_run(
+            status_run, receipt = historical_status_run(
                 api,
                 historical,
                 old_report,
@@ -2730,15 +2800,40 @@ def recover_run(
                 reader_revision,
                 branch,
                 protected_queue_required=False,
+                before=before,
             )
             # Discovery may have outlasted the selected owner or the protected graph.
             require_live_rebase(api, candidate, branch, source_ref=source_ref)
             api.check_deadline()
             if status_run is not None:
-                core.report_status(api, old_report, status_run)
+                if old_report["status"] == "pass" and isinstance(before, tuple):
+                    accepted, _ready = core.confirm_or_publish_candidate_pass(
+                        api, old_report, service_run, before, receipt
+                    )
+                    if not accepted:
+                        raise RecoveryRefused("historical status changed before the handoff")
+                else:
+                    core.report_status(api, old_report, status_run)
             reports[historical.head] = old_report
             state = evaluated_state
             historical_recorded = True
+        else:
+            accepted, historical_receipt = publish_historical_report(
+                api,
+                historical,
+                old_report,
+                service_run,
+                now,
+                implementation,
+                reader_revision,
+                branch,
+                protected_queue_required=False,
+                before=before,
+            )
+            if accepted:
+                reports[historical.head] = old_report
+            else:
+                reports.pop(historical.head, None)
         if reservation is None:
             if label_handoff and status_run is not None:
                 # The status write itself may have outlasted the live binding.
@@ -2752,22 +2847,27 @@ def recover_run(
                 "protection": facts,
             }
             return evaluated_state
-        previous_reports = {} if previous is None else previous["reports"]
-        current = (old_report, report)
-        prior = (previous_reports.get(historical.head), previous_reports.get(candidate.head))
         if kind == "retained-graph":
-            ready = all(
-                report_matches(value, expected)
-                for value, expected in zip(
-                    (*current, *prior), (historical, candidate, historical, candidate), strict=True
-                )
+            ready = (
+                prepared_in_prior_checkpoint(context, key, reservation)
+                and historical_receipt is not None
+                and report_matches(report, candidate)
+                and current_receipt is not None
+                and current_receipt.run_id != service_run
+                and report_matches(current_receipt.report, candidate)
+                and not (current_receipt.report.keys() & {"evidence_kind", "fresh_binding"})
+                and not current_receipt.report.get("protected_queue_required")
             )
         else:
             # A label requests a fresh graph; it does not approve either graph or waive its hold.
+            previous_reports = {} if previous is None else previous["reports"]
+            prior = (previous_reports.get(historical.head), previous_reports.get(candidate.head))
             ready = all(
                 report_matches(value, expected, frozenset({"pass", "waiting"}))
                 for value, expected in zip(
-                    (*current, *prior), (historical, candidate, historical, candidate), strict=True
+                    (old_report, report, *prior),
+                    (historical, candidate, historical, candidate),
+                    strict=True,
                 )
             )
         if ready and context.can_effect:
@@ -2781,8 +2881,11 @@ def recover_run(
                 branch,
                 now,
                 context,
-                historical=historical,
+                historical_receipt=historical_receipt,
+                historical_candidate=None if label_handoff else historical,
+                current_receipt=None if label_handoff else current_receipt,
                 source_ref=source_ref,
+                excluded_jobs=excluded_jobs,
             )
     except RebaseOwnerRefused:
         # Keep the ordinary report and any previously recorded handoff evidence.
@@ -2790,6 +2893,15 @@ def recover_run(
             return state
         raise
     except ValueError as error:
+        if (
+            isinstance(error, core.PROOF_TIMEOUTS)
+            and (
+                kind is not None
+                or (reservation is not None and reservation["kind"] == "retained-graph")
+            )
+            and (reservation is None or reservation["phase"] == "prepared")
+        ):
+            raise RecoveryProofDeferred(str(error), evaluated_state) from error
         if reservation is not None:
             reservation["phase"] = "suspended"
             reservation["reason"] = str(error)
@@ -2889,7 +3001,11 @@ def static_pr_exclusions(repository: str, caller: bytes, policy: bytes) -> froze
             expected_gate = _DOCKER_REQUIRED_GATE.replace(
                 "__ADMISSION_SHA__", revisions[0]
             ).replace("__CHECKOUT_PIN__", checkouts[0])
-            if gate.rstrip("\n") != expected_gate.rstrip("\n"):
+            accepted_gates = (
+                expected_gate,
+                expected_gate.replace("    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-26.04\n"),
+            )
+            if gate.rstrip("\n") not in {value.rstrip("\n") for value in accepted_gates}:
                 raise RecoveryRefused(
                     "native event exclusion requires the complete reviewed aggregate"
                 )
@@ -2900,6 +3016,8 @@ def static_pr_exclusions(repository: str, caller: bytes, policy: bytes) -> froze
         ):
             raise RecoveryRefused("publisher exclusion is not downstream of the fixed PR gate")
         excluded.add(name)
+    if repository == "Strukturpiloten/docker-lens" and len(excluded) != len(shapes):
+        raise RecoveryRefused("Docker PR exclusions require both exact protected jobs")
     return frozenset(excluded)
 
 
@@ -2941,6 +3059,8 @@ def retained_pr(api: core.GitHub, number: int, branch: str) -> RetainedBinding:
     try:
         unchanged = identity(api.get(f"pulls/{number}")) == (observed, fingerprint)
         unchanged = unchanged and core.target_revision(api, branch) == target
+    except core.PROOF_TIMEOUTS:
+        raise
     except ValueError as error:
         raise RetainedBindingChanged("retained PR changed during proof") from error
     if not unchanged:
@@ -3143,12 +3263,12 @@ def recover_retained(
             reservation.get(name) != value for name, value in bindings.items()
         ):
             raise RecoveryRefused("prepared retained-original bindings changed; budget suspended")
+        before = core.observe_receipt_status_page(api, historical.head)
         report = core.evaluate(api, historical, state, now, historical=True)
         state = report.pop("state")
         if retained_pr(api, number, branch) != observed:
             raise RecoveryRefused("retained original changed during metadata evaluation")
-        prior = None if previous is None else previous["reports"].get(historical.head)
-        publish_historical_report(
+        accepted, historical_receipt = publish_historical_report(
             api,
             historical,
             report,
@@ -3158,8 +3278,12 @@ def recover_retained(
             implementation,
             branch,
             protected_queue_required=True,
+            before=before,
         )
-        reports[historical.head] = report
+        if accepted:
+            reports[historical.head] = report
+        else:
+            reports.pop(historical.head, None)
         if reservation is None:
             reservations[key] = {
                 **bindings,
@@ -3168,22 +3292,28 @@ def recover_retained(
                 "prepared_service_run": service_run,
                 "protection": facts,
             }
-        elif report_matches(report, historical) and report_matches(prior, historical):
-            if context.can_effect:
-                consume(
-                    api,
-                    run,
-                    historical,
-                    reservation,
-                    implementation,
-                    service_run,
-                    branch,
-                    now,
-                    context,
-                    retained=proof,
-                )
+        elif historical_receipt is not None and prepared_in_prior_checkpoint(
+            context, key, reservation
+        ):
+            consume(
+                api,
+                run,
+                historical,
+                reservation,
+                implementation,
+                service_run,
+                branch,
+                now,
+                context,
+                retained=proof,
+                historical_receipt=historical_receipt,
+            )
         return state
     except ValueError as error:
+        if isinstance(error, core.PROOF_TIMEOUTS) and (
+            reservation is None or reservation["phase"] == "prepared"
+        ):
+            raise RecoveryProofDeferred(str(error), state) from error
         if reservation is not None:
             reservation["phase"] = "suspended"
             reservation["reason"] = str(error)
@@ -3205,6 +3335,7 @@ def recover(
     now: datetime,
     context: ServiceContext,
     diagnostics: core.OperatorObservations | None = None,
+    current_receipt: core.VerifiedCandidateReceipt | None = None,
 ) -> dict[str, Any]:
     """Prepare then consume one older-base recovery; equal-base retries stay separate."""
     if candidate.scope != "pull_request":
@@ -3241,5 +3372,6 @@ def recover(
             branch=branch,
             now=now,
             context=context,
+            current_receipt=current_receipt,
         )
     return state

@@ -160,6 +160,7 @@ class MergedQueueTests(unittest.TestCase):
     def service(
         self, output: Path, *, action: str = "completed", now: datetime = NOW
     ) -> dict[str, Any]:
+        self.api.status_clock = now
         with contextlib.redirect_stdout(io.StringIO()):
             return core.service(
                 self.api,
@@ -744,7 +745,7 @@ class MergedQueueTests(unittest.TestCase):
                     "state": deepcopy(previous["dependency_state"]),
                 }
                 with patch.object(core, "evaluate", return_value=report):
-                    payload = self.service(output)
+                    payload = self.service(output, now=NOW + timedelta(minutes=step))
                 self.assertIsNone(payload["recovery_frontier"]["fence"])
                 self.assertEqual(
                     payload["infrastructure_errors"],
@@ -752,7 +753,13 @@ class MergedQueueTests(unittest.TestCase):
                 )
                 self.assertIn("observation_metadata_since", payload["recovery_frontier"])
                 self.api.add(
-                    {**self.api.current, "status": "completed", "conclusion": "success"}, payload
+                    {
+                        **self.api.current,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "updated_at": self.api.status_clock.isoformat(),
+                    },
+                    payload,
                 )
                 self.api.history["workflow_runs"].insert(0, {"id": self.api.current["id"]})
                 self.api.history["total_count"] += 1
