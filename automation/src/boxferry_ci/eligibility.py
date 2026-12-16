@@ -967,10 +967,14 @@ class ObservationHistory:
     # None means a complete bounded read. An empty list means the gap has no
     # exact run ID, such as a prior-success listing that could not be read.
     gaps: list[int] | None = None
+    unidentified_gap: bool = False
     unavailable: str | None = None
     verified: set[int] = field(default_factory=set)
     retained_gaps: set[int] = field(default_factory=set)
     writers: dict[int, dict[str, Any]] = field(default_factory=dict)
+    carried_gaps: set[int] = field(default_factory=set)
+    completed: dict[int, dict[str, Any]] = field(default_factory=dict)
+    deferred_successes: set[int] = field(default_factory=set)
     prior_expected: bool = False
     overflow: bool = False
     metadata_since: datetime | None = None
@@ -1020,11 +1024,15 @@ class ObservationHistory:
         ):
             self.metadata_since = self.metadata_through = None
 
-    def record_gaps(self, identifiers: set[int], *, incomplete: bool) -> None:
+    def record_gaps(
+        self, identifiers: set[int], *, incomplete: bool, priority: set[int] | None = None
+    ) -> None:
         self.overflow |= len(identifiers) > MAX_OBSERVATION_GAPS
-        self.gaps = (
-            sorted(identifiers)[:MAX_OBSERVATION_GAPS] if incomplete or self.overflow else None
-        )
+        self.gaps = None
+        if incomplete or self.overflow:
+            preferred = sorted(identifiers & priority) if priority else []
+            others = sorted(identifiers - priority) if priority else sorted(identifiers)
+            self.gaps = sorted((preferred + others)[:MAX_OBSERVATION_GAPS])
 
     def write_metadata_coverage(self, frontier: dict[str, Any]) -> None:
         proof = self.metadata_coverage
@@ -1047,6 +1055,32 @@ class ObservationHistory:
             frontier["observation_gap_overflow"] = True
 
 
+def observation_archive_owner(run: dict[str, Any], inventory: dict[str, Any]) -> bool:
+    """Bind the unique validated archive's provider owner to the exact run."""
+    head_repository = run.get("head_repository")
+    repository_id = run["repository"].get("id")
+    if (
+        type(repository_id) is not int
+        or repository_id < 1
+        or not isinstance(head_repository, dict)
+        or type(head_repository.get("id")) is not int
+        or head_repository["id"] != repository_id
+    ):
+        return False
+    artifact = next(item for item in inventory["artifacts"] if item.get("name") == ARTIFACT_NAME)
+    owner = artifact.get("workflow_run")
+    return (
+        isinstance(owner, dict)
+        and all(
+            type(owner.get(key)) is int for key in ("id", "repository_id", "head_repository_id")
+        )
+        and owner["id"] == run["id"]
+        and owner["repository_id"] == owner["head_repository_id"] == repository_id
+        and owner.get("head_branch") == run["head_branch"]
+        and owner.get("head_sha") == run["head_sha"]
+    )
+
+
 def previous_run_state(
     api: GitHub,
     run_id: int,
@@ -1055,9 +1089,11 @@ def previous_run_state(
     now: datetime,
     *,
     history: ObservationHistory | None,
+    run: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     require_exact_history = history is not None
-    run = api.get(f"actions/runs/{run_id}")
+    if run is None:
+        run = api.get(f"actions/runs/{run_id}")
     source = service_revision(run)
     if (
         type(run.get("id")) is not int
@@ -1070,12 +1106,16 @@ def previous_run_state(
         if require_exact_history:
             raise EligibilityError("prior observation has no exact trusted run identity")
         return None
+    inventory = (
+        api.get(f"actions/runs/{run_id}/artifacts?per_page=100") if require_exact_history else None
+    )
     state = validate_state(
         run_artifact(
             api,
             run_id,
             require_explicit_live_artifact=require_exact_history,
             verify_reported_digest=require_exact_history,
+            inventory=inventory,
         ),
         repository=api.repository,
         run_id=run_id,
@@ -1091,6 +1131,16 @@ def previous_run_state(
     if history is not None and exact_attempt and "run_created_at" in state:
         history.writers[run_id] = run
     frontier = state.get("recovery_frontier") or {}
+    if (
+        history is not None
+        and exact_attempt
+        and "run_created_at" in state
+        and frontier.get("service_created_at") == state["run_created_at"]
+        and run_id not in frontier.get("observation_gaps", [])
+        and inventory is not None
+        and observation_archive_owner(run, inventory)
+    ):
+        history.completed[run_id] = run
     if require_exact_history and (
         not exact_attempt or frontier.get("service_created_at") != state.get("run_created_at")
     ):
@@ -1196,6 +1246,7 @@ def previous_state(
                 return None
             raise
         history.gaps = []
+        history.unidentified_gap = True
         if isinstance(error, ServiceUnavailable):
             history.unavailable = str(error)
         return None
@@ -1239,6 +1290,7 @@ def previous_state(
             try:
                 selected = merge_observation_evidence(selected, state)
             except RecoveryRefused:
+                history.completed.pop(run_id, None)
                 unread.add(run_id)
                 continue
         gap = frontier.get("observation_gaps")
@@ -1258,9 +1310,12 @@ def previous_state(
             ):
                 break
     if history is not None:
+        history.carried_gaps = carried
+        history.deferred_successes = page_ids - visited
         history.retained_gaps = carried - history.verified
         gaps = unread | history.retained_gaps
-        history.record_gaps(gaps, incomplete=bool(uncertain or gaps or (runs and not baseline)))
+        history.unidentified_gap = uncertain or bool(runs and not baseline)
+        history.record_gaps(gaps, incomplete=history.unidentified_gap or bool(gaps))
     return selected
 
 
