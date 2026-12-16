@@ -35,6 +35,7 @@ WORKFLOW = 500
 PR_LIST = "pulls?state=open&per_page=100&sort=updated&direction=desc"
 QUEUE_RUNS = "actions/workflows/ci.yml/runs?event=merge_group&per_page=20"
 METADATA_RUNS = "actions/workflows/dependency-eligibility.yml/runs?per_page=100&created="
+OBSERVATION_SKIPS = Path(__file__).parent / "fixtures/recovery/boxferry-observation-skips.json.txt"
 
 
 class CutoverAPI(CheckpointAPI):
@@ -43,6 +44,22 @@ class CutoverAPI(CheckpointAPI):
         self.timeouts: list[float] = []
         self.redirects = 0
         self.queue_nodes: list[dict[str, Any]] | None = None
+
+    def add(self, run: dict[str, Any], state: dict[str, Any] | None = None) -> None:
+        repository = run.get("repository", {"full_name": self.repository})
+        repository.setdefault("id", self.responses[""].get("id"))
+        run = {**run, "repository": repository}
+        run.setdefault("head_repository", repository)
+        super().add(run, state)
+        if state is not None:
+            inventory = self.responses[f"actions/runs/{run['id']}/artifacts?per_page=100"]
+            inventory["artifacts"][0]["workflow_run"] = {
+                "id": run["id"],
+                "repository_id": run["repository"]["id"],
+                "head_repository_id": run["head_repository"]["id"],
+                "head_branch": run["head_branch"],
+                "head_sha": run["head_sha"],
+            }
 
     def get(self, suffix: str) -> dict[str, Any]:
         if suffix == retry_cutover.WORKFLOW_RUNS:
@@ -247,15 +264,17 @@ class CutoverTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(core, "build_opener", return_value=self.api),
         ):
+            output = Path(directory) / core.STATE_FILE
             state = core.service(
                 client,
                 event_name="schedule",
                 event={},
                 implementation=source,
                 run_id=run["id"],
-                output=Path(directory) / core.STATE_FILE,
+                output=output,
                 now=self.api.status_clock,
             )
+            self.assertEqual(json.loads(output.read_bytes()), state)
         self.costs.append((client.requests, time.monotonic() - started))
         self.assertLess(client.requests, client.request_limit)
         self.api.add({**run, "status": "completed", "conclusion": "success"}, state)
@@ -629,6 +648,623 @@ class CutoverTests(unittest.TestCase):
             prior["recovery_frontier"]["fence"], (frontier["fence"], frontier.get("legacy_fence"))
         )
         self.assertTrue(all(path.startswith("statuses/") for path, _ in self.api.posts))
+
+    def observation_pending_zip(self) -> tuple[dict[str, Any], list[dict[str, int]]]:
+        legacy = self.legacy_observations()
+        actor = self.fixture.service_run(2002, NOW + timedelta(minutes=3), implementation=C)
+        actor.update(workflow_id=WORKFLOW, run_number=2)
+        complete = self.fixture.state(actor)
+        complete["observed_at"] = actor["created_at"]
+        complete["recovery_frontier"].update(authority=False, observation_only=True)
+        complete["dependency_state"]["first_seen"] = {"e" * 64: legacy["observed_at"]}
+        self.api.add(actor, complete)
+        pending = [
+            {"run_id": 1999, "run_attempt": 2},
+            {"run_id": 2002, "run_attempt": 1},
+            {"run_id": 2004, "run_attempt": 1},
+        ]
+        legacy["recovery_frontier"].update(
+            observation_only=True, pending=pending, observation_gaps=[2002]
+        )
+        self.api.add(self.api.runs[2001], legacy)
+        next_checkpoint = self.fixture.service_run(
+            2003, NOW + timedelta(minutes=3), implementation=P
+        )
+        next_checkpoint.update(workflow_id=WORKFLOW, run_number=3)
+        self.api.add(
+            next_checkpoint,
+            {
+                **complete,
+                "run_id": 2003,
+                "implementation_revision": P,
+                "recovery_frontier": {
+                    **complete["recovery_frontier"],
+                    "service_created_at": next_checkpoint["created_at"],
+                    "pending": [pending[1]],
+                    "observation_gaps": [2001, 2002],
+                },
+                "dependency_state": {
+                    "schema_version": 1,
+                    "first_seen": {"e" * 64: next_checkpoint["created_at"]},
+                },
+            },
+        )
+        cancelled = {
+            **actor,
+            "id": 2004,
+            "run_number": 4,
+            "conclusion": "cancelled",
+        }  # A separate run with the same creation timestamp as the completed actor.
+        self.api.add(cancelled)
+        self.api.responses["actions/runs/2004/attempts/1/jobs?per_page=100"] = {
+            "total_count": 1,
+            "jobs": [
+                {
+                    "run_id": 2004,
+                    "run_attempt": 1,
+                    "name": "eligibility / Trusted metadata",
+                    "conclusion": "cancelled",
+                    "steps": [],
+                    "runner_id": 0,
+                }
+            ],
+        }
+        source = legacy["implementation_revision"]
+        self.api.responses[f"/repos/Strukturpiloten/boxferry/compare/{source}...{P}"] = {
+            "status": "ahead",
+            "merge_base_commit": {"sha": source},
+        }
+        return legacy, pending
+
+    def test_no_record_closes_exact_success_after_multi_pin_merges(self) -> None:
+        legacy, pending = self.observation_pending_zip()
+        state = self.visit(5, source=P)
+        self.assert_no_record_facts(
+            state,
+            {
+                **legacy,
+                "recovery_frontier": {
+                    **legacy["recovery_frontier"],
+                    "pending": [pending[0], pending[2]],
+                },
+            },
+        )
+        self.assertEqual(state["dependency_state"], legacy["dependency_state"])
+        self.assertEqual(state["scan_cursor"], 0)
+        self.assertEqual(state["reports"], {})
+        self.assertEqual(state["recovery_frontier"]["observation_gaps"], [2004])
+        self.assertEqual(self.api.posts, [])
+
+    def test_no_record_preserves_pending_when_success_proof_is_ambiguous(self) -> None:
+        for defect in (
+            "later",
+            "workflow",
+            "registration",
+            "ref",
+            "owner",
+            "owner-repo",
+            "owner-head",
+            "digest",
+            "missing",
+            "expired",
+        ):
+            with self.subTest(defect=defect):
+                self.setUp()
+                legacy, pending = self.observation_pending_zip()
+                actor = self.api.runs[2002]
+                inventory = self.api.responses["actions/runs/2002/artifacts?per_page=100"]
+                artifact = inventory["artifacts"][0]
+                if defect == "later":
+                    actor["run_attempt"] = 2
+                    pending.append({"run_id": 2002, "run_attempt": 2})
+                    self.api.add(self.api.runs[2001], legacy)
+                elif defect == "workflow":
+                    actor["workflow_id"] += 1
+                elif defect == "registration":
+                    self.api.responses["actions/workflows/dependency-eligibility.yml"]["id"] += 1
+                elif defect == "ref":
+                    actor["head_branch"] = "topic"
+                elif defect == "owner":
+                    artifact["workflow_run"]["id"] += 1
+                elif defect == "owner-repo":
+                    artifact["workflow_run"]["head_repository_id"] += 1
+                elif defect == "owner-head":
+                    artifact["workflow_run"]["head_sha"] = H
+                elif defect == "digest":
+                    artifact["digest"] = "sha256:" + "f" * 64
+                elif defect == "missing":
+                    inventory.update(total_count=0, artifacts=[])
+                else:
+                    artifact["expired"] = True
+                state = self.visit(5, source=P)
+                frontier = state["recovery_frontier"]
+                self.assertIn(2002, frontier["observation_gaps"])
+                self.assertCountEqual(frontier["pending"], pending)
+                self.assertEqual(state["recoveries"], legacy["recoveries"])
+                self.assertEqual(state["dependency_state"], legacy["dependency_state"])
+                self.assertTrue(frontier["observation_only"])
+                self.assertFalse(frontier["authority"])
+                self.assertEqual(self.api.posts, [])
+
+    def test_no_record_reads_pending_success_behind_a_complete_baseline(self) -> None:
+        for on_page in (True, False):
+            with self.subTest(on_page=on_page):
+                self.setUp()
+                self.visit(1)
+                pending = {"run_id": 2001, "run_attempt": 1}
+                second = self.visit(2)
+                second["recovery_frontier"]["pending"] = [pending]
+                self.api.add(self.api.runs[2002], second)
+                self.assertNotIn("observation_gaps", second["recovery_frontier"])
+                if not on_page:
+                    self.api.runs.pop(2001)
+                state = self.visit(3)
+                self.assertEqual(
+                    state["recovery_frontier"]["pending"], [] if on_page else [pending]
+                )
+                self.assertTrue(state["recovery_frontier"]["observation_only"])
+                self.assertEqual(self.api.posts, [])
+
+    def test_no_record_list_conflict_keeps_pending_only_success_identity(self) -> None:
+        for field, value in (
+            ("run_attempt", 2),
+            ("conclusion", "cancelled"),
+            ("run_number", 4),
+            ("created_at", (NOW + timedelta(minutes=2, seconds=1)).isoformat()),
+            ("event", "workflow_run"),
+            ("path", ".github/workflows/other.yml"),
+        ):
+            with self.subTest(field=field):
+                self.setUp()
+                self.exercise_pending_only_success_listing({field: value})
+
+    def test_no_record_sparse_list_cannot_close_pending_success(self) -> None:
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.setUp()
+                self.exercise_pending_only_success_listing(
+                    {"run_attempt": 2} if conflict else {}, sparse=True
+                )
+
+    def exercise_pending_only_success_listing(
+        self, overrides: dict[str, Any], *, sparse: bool = False
+    ) -> None:
+        self.visit(1)
+        pending = {"run_id": 2002, "run_attempt": 1}
+        second = self.visit(2)
+        second["recovery_frontier"]["pending"] = [pending]
+        self.assertNotIn("observation_gaps", second["recovery_frontier"])
+        self.api.add(self.api.runs[2002], second)
+        get = self.api.get
+
+        def inventory(path: str) -> dict[str, Any]:
+            result = get(path)
+            if path.startswith(METADATA_RUNS):
+                for row in result["workflow_runs"]:
+                    if row["id"] == 2002:
+                        if sparse:
+                            del row["run_number"]
+                        row.update(overrides)
+            return result
+
+        with patch.object(self.api, "get", side_effect=inventory):
+            frontier = self.visit(3)["recovery_frontier"]
+        self.assertEqual(frontier["pending"], [pending])
+        self.assertEqual(frontier["observation_gaps"], [2002] if overrides else [])
+        self.assertEqual(frontier["observation_metadata_since"], self.api.runs[2002]["created_at"])
+        self.assertEqual(
+            frontier["observation_metadata_coverage"]["through"],
+            self.api.runs[2002]["created_at"],
+        )
+        self.assertTrue(frontier["observation_only"])
+        self.assertFalse(frontier["authority"])
+        self.assertEqual(self.api.posts, [])
+
+    def test_no_record_distinguishes_self_gap_from_self_pending(self) -> None:
+        for deferred in (False, True):
+            for self_gap in (False, True):
+                with self.subTest(deferred=deferred, self_gap=self_gap):
+                    self.setUp()
+                    first = self.visit(1)
+                    pending = {"run_id": 2001, "run_attempt": 1}
+                    if deferred:
+                        later = self.visit(2)
+                        later["recovery_frontier"]["pending"] = [pending]
+                        self.api.add(self.api.runs[2002], later)
+                        self.assertNotIn("observation_gaps", later["recovery_frontier"])
+                    first["recovery_frontier"]["pending"] = [pending]
+                    if self_gap:
+                        first["recovery_frontier"]["observation_gaps"] = [2001]
+                    self.api.add(self.api.runs[2001], first)
+                    frontier = self.visit(3 if deferred else 2)["recovery_frontier"]
+                    self.assertEqual(frontier["pending"], [pending] if self_gap else [])
+                    self.assertEqual(frontier.get("observation_gaps"), [2001] if self_gap else None)
+                    self.assertTrue(frontier["observation_only"])
+                    self.assertFalse(frontier["authority"])
+                    self.assertEqual(self.api.posts, [])
+
+    def test_no_record_caps_eager_and_deferred_pending_unions_and_publishes(self) -> None:
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                self.setUp()
+                first = self.legacy_observations()
+                second = self.visit(2)
+                older_pending = [{"run_id": i, "run_attempt": 2} for i in range(4000, 4100)]
+                newer_pending = [{"run_id": i, "run_attempt": 1} for i in range(3000, 3099)]
+                first["recovery_frontier"]["pending"] = older_pending
+                self.api.add(self.api.runs[2001], first)
+                second["recovery_frontier"]["pending"] = [
+                    {"run_id": 2001, "run_attempt": 1},
+                    *newer_pending,
+                ]
+                if not deferred:
+                    second["recovery_frontier"]["observation_gaps"] = [2001]
+                self.api.add(self.api.runs[2002], second)
+                now = NOW + timedelta(hours=75)
+                for payload in (first, second):
+                    core.validate_state(
+                        payload,
+                        repository=REPOSITORY,
+                        run_id=payload["run_id"],
+                        implementation=payload["implementation_revision"],
+                        now=now,
+                    )
+
+                pr = self.seed_scheduled_pr()
+                published = []
+                with (
+                    patch.object(core, "changed_paths", return_value=["Cargo.lock"]),
+                    patch.object(core, "snapshot", side_effect=self.mature_snapshot),
+                    patch.object(core, "registry_fetch", side_effect=self.mature_registry),
+                ):
+                    for seq in (3, 4):
+                        head = self.set_scheduled_sha(pr, seq)
+                        state = self.visit(seq, mature=True)
+                        frontier = state["recovery_frontier"]
+                        self.assertEqual(frontier["pending"], [*newer_pending, older_pending[0]])
+                        self.assertEqual(frontier["observation_gaps"], list(range(4001, 4100)))
+                        self.assertIs(frontier["observation_gap_overflow"], True)
+                        self.assertEqual(state["state_source"], "incomplete-observation")
+                        self.assert_no_record_facts(
+                            state,
+                            {
+                                **first,
+                                "recovery_frontier": {
+                                    **first["recovery_frontier"],
+                                    "pending": [*newer_pending, older_pending[0]],
+                                },
+                            },
+                        )
+                        self.assertEqual(
+                            state["dependency_state"]["first_seen"]["e" * 64], NOW.isoformat()
+                        )
+                        receipt = self.scheduled_receipt(head)
+                        assert receipt is not None
+                        self.assertEqual(
+                            (receipt.run_id, receipt.report["status"]), (2000 + seq, "pass")
+                        )
+                        published.append(f"statuses/{head}")
+                self.assertEqual([path for path, _ in self.api.posts], published)
+
+    def install_observation_skip(self) -> dict[str, Any]:
+        fixture = json.loads(OBSERVATION_SKIPS.read_bytes())
+        proof = fixture["skips"][3]
+        run = self.fixture.service_run(2002, NOW + timedelta(minutes=2), conclusion="skipped")
+        run.update(
+            name=fixture["registration"]["name"],
+            event="workflow_run",
+            workflow_id=WORKFLOW,
+            run_number=2,
+            updated_at=run["created_at"],
+            run_started_at=run["created_at"],
+        )
+        self.api.add(run)
+        self.api.responses["actions/workflows/dependency-eligibility.yml"]["name"] = run["name"]
+        source = proof["run"]["referenced_workflows"][0]["sha"]
+        caller = fixture["callers"][source].replace(source, C)
+        self.api.files(B, {core.WORKFLOW_PATH: caller.encode()})
+        jobs = proof["jobs"]
+        jobs["jobs"][0].update(run_id=2002, head_sha=B)
+        self.api.responses["actions/runs/2002/attempts/1/jobs?per_page=100"] = jobs
+        self.api.responses["actions/runs/2002/artifacts?per_page=100"] = proof["artifacts"]
+        return jobs
+
+    def test_no_record_last_identified_skip_keeps_only_independent_incompleteness(self) -> None:
+        for defect in ("none", "unidentified", "coverage", "overflow"):
+            with self.subTest(defect=defect):
+                self.setUp()
+                self.visit(1)
+                jobs = self.install_observation_skip()
+                jobs["total_count"] = 2
+                third = self.visit(3)
+                self.assertEqual(third["recovery_frontier"]["observation_gaps"], [2002])
+                jobs["total_count"] = 1
+                if defect == "coverage":
+                    self.api.extra_total = 1
+                if defect == "overflow":
+                    third["recovery_frontier"]["observation_gap_overflow"] = True
+                    self.api.add(self.api.runs[2003], third)
+                get = self.api.get
+
+                def inventory(
+                    path: str, *, get: Callable[[str], dict[str, Any]] = get, defect: str = defect
+                ) -> dict[str, Any]:
+                    result = get(path)
+                    if defect == "unidentified" and path == retry_cutover.WORKFLOW_RUNS:
+                        result["total_count"] += 1
+                    return result
+
+                with patch.object(self.api, "get", side_effect=inventory):
+                    state = self.visit(4)
+                frontier = state["recovery_frontier"]
+                self.assertEqual(frontier.get("observation_gaps"), None if defect == "none" else [])
+                self.assertEqual("observation_metadata_since" in frontier, defect == "coverage")
+                self.assertEqual("observation_gap_overflow" in frontier, defect == "overflow")
+                self.assertEqual(
+                    state["state_source"],
+                    "trusted-run:2003" if defect == "none" else "incomplete-observation",
+                )
+                self.assertEqual(frontier["pending"], [])
+                self.assertTrue(frontier["observation_only"])
+                self.assertFalse(frontier["authority"])
+                self.assertEqual(self.api.posts, [])
+
+    def test_no_record_skip_conflict_leaves_gap_and_withholds_metadata_coverage(self) -> None:
+        for complete_jobs in (False, True):
+            with self.subTest(complete_jobs=complete_jobs):
+                self.setUp()
+                first = self.visit(1)
+                pending = {"run_id": 2002, "run_attempt": 1}
+                first["recovery_frontier"]["pending"] = [pending]
+                self.api.add(self.api.runs[2001], first)
+                jobs = self.install_observation_skip()
+                if not complete_jobs:
+                    jobs["total_count"] = 2
+                get = self.api.get
+                paths: list[str] = []
+
+                def inventory(
+                    path: str,
+                    *,
+                    get: Callable[[str], dict[str, Any]] = get,
+                    paths: list[str] = paths,
+                ) -> dict[str, Any]:
+                    paths.append(path)
+                    result = get(path)
+                    if path.startswith(METADATA_RUNS):
+                        for row in result["workflow_runs"]:
+                            if row["id"] == 2002:
+                                # Keep the listing complete and contiguous so the newer
+                                # coverage is rejected because of the conflicting detail.
+                                row["created_at"] = (
+                                    NOW + timedelta(minutes=2, seconds=1)
+                                ).isoformat()
+                    return result
+
+                with patch.object(self.api, "get", side_effect=inventory):
+                    frontier = self.visit(3)["recovery_frontier"]
+                self.assertEqual(frontier["pending"], [pending])
+                self.assertEqual(frontier["observation_gaps"], [2002])
+                start = self.api.runs[2001]["created_at"]
+                self.assertEqual(frontier["observation_metadata_since"], start)
+                self.assertEqual(frontier["observation_metadata_coverage"]["through"], start)
+                self.assertIn("actions/runs/2002/attempts/1/jobs?per_page=100", paths)
+                self.assertEqual("actions/runs/2002/artifacts?per_page=100" in paths, complete_jobs)
+                self.assertTrue(frontier["observation_only"])
+                self.assertFalse(frontier["authority"])
+                self.assertEqual(self.api.posts, [])
+
+    def test_no_record_checks_omitted_skip_against_the_inclusive_interval(self) -> None:
+        for case in ("counted", "truncated", "outside"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.exercise_omitted_skip(case)
+
+    def exercise_omitted_skip(self, case: str) -> None:
+        first = self.visit(1)
+        pending = {"run_id": 2002, "run_attempt": 1}
+        first["recovery_frontier"]["pending"] = [pending]
+        # The lower anchor is already verified. Only ordinals 5 and 6
+        # appear in the subsequent metadata interval.
+        anchor = self.api.runs[2001]
+        anchor["run_number"] = 5
+        self.api.add(anchor, first)
+        self.install_observation_skip()
+        skipped = self.api.runs[2002]
+        lower = core.utc(anchor["created_at"])
+        observed = lower - timedelta(seconds=1) if case == "outside" else lower
+        skipped.update(
+            run_number=4,
+            created_at=observed.isoformat(),
+            updated_at=observed.isoformat(),
+            run_started_at=observed.isoformat(),
+        )
+        self.api.add(skipped)
+        get = self.api.get
+        paths = []
+
+        def inventory(path: str) -> dict[str, Any]:
+            paths.append(path)
+            result = get(path)
+            if path.startswith(METADATA_RUNS):
+                visible = [row for row in result["workflow_runs"] if row["id"] != 2002]
+                self.assertEqual(sorted(row["run_number"] for row in visible), [5, 6])
+                return {
+                    "workflow_runs": visible,
+                    "total_count": len(visible) + (case == "truncated"),
+                }
+            return result
+
+        with patch.object(self.api, "get", side_effect=inventory):
+            frontier = self.visit(6)["recovery_frontier"]
+        self.assertIn("actions/runs/2002/attempts/1/jobs?per_page=100", paths)
+        self.assertIn("actions/runs/2002/artifacts?per_page=100", paths)
+        if case == "outside":
+            self.assertEqual(frontier["pending"], [])
+            self.assertNotIn("observation_gaps", frontier)
+            self.assertNotIn("observation_metadata_since", frontier)
+            self.assertEqual(
+                frontier["observation_metadata_coverage"]["through"],
+                self.api.runs[2006]["created_at"],
+            )
+        else:
+            self.assertEqual(frontier["pending"], [pending])
+            self.assertEqual(frontier["observation_gaps"], [2002] if case == "counted" else [])
+            self.assertEqual(frontier["observation_metadata_since"], anchor["created_at"])
+            self.assertEqual(
+                frontier["observation_metadata_coverage"]["through"], anchor["created_at"]
+            )
+        self.assertTrue(frontier["observation_only"])
+        self.assertFalse(frontier["authority"])
+        self.assertEqual(self.api.posts, [])
+
+    def recorded_skip_context(
+        self, indices: tuple[int, ...], defect: str = ""
+    ) -> tuple[dict[str, Any], list[str], list[int]]:
+        fixture = json.loads(OBSERVATION_SKIPS.read_bytes())
+        self.api.repository = "Strukturpiloten/boxferry"
+        self.api.responses["actions/workflows/dependency-eligibility.yml"] = fixture["registration"]
+        rows = [fixture["skips"][index] for index in indices]
+        run_ids = [row["run"]["id"] for row in rows]
+        older, newer = rows[0]["run"], rows[-1]["run"]
+        for row in rows:
+            run = row["run"]
+            head = run["head_sha"]
+            source = run["referenced_workflows"][0]["sha"]
+            self.api.add(run)
+            self.api.files(head, {core.WORKFLOW_PATH: fixture["callers"][source].encode()})
+            self.api.responses[f"compare/{head}...main"] = {"status": "ahead"}
+            run_id = run["id"]
+            self.api.responses[f"actions/runs/{run_id}/attempts/1/jobs?per_page=100"] = row["jobs"]
+            self.api.responses[f"actions/runs/{run_id}/artifacts?per_page=100"] = row["artifacts"]
+
+        floor = core.utc(older["created_at"])
+        instant = core.utc(newer["created_at"]) + timedelta(minutes=1)
+        current = {
+            **newer,
+            "id": newer["id"] + 1,
+            "run_number": newer["run_number"] + 1,
+            "status": "in_progress",
+            "conclusion": None,
+            "created_at": instant.isoformat(),
+        }
+        self.api.add(current)
+        legacy = fixture["legacy_failure"]
+        self.api.add(legacy)
+        pending = [{"run_id": run_id, "run_attempt": 1} for run_id in [legacy["id"], *run_ids]]
+        if defect == "later":
+            pending.append({"run_id": older["id"], "run_attempt": 2})
+        elif defect == "caller":
+            self.api.files(older["head_sha"], {core.WORKFLOW_PATH: self.caller(C)})
+        elif defect == "ancestry":
+            self.api.responses[f"compare/{older['head_sha']}...main"]["status"] = "behind"
+        elif defect == "registration":
+            fixture["registration"]["id"] += 1
+        elif defect == "expanded":
+            rows[0]["jobs"]["jobs"][0].update(name="eligibility / Trusted metadata", runner_id=0)
+        elif defect == "job-count":
+            rows[0]["jobs"]["total_count"] = 2
+        elif defect == "artifact-count":
+            rows[0]["artifacts"]["total_count"] = 1
+
+        prior_gaps = [legacy["id"], older["id"]]
+        previous = {
+            "run_id": older["id"] - 1,
+            "run_created_at": floor.isoformat(),
+            "recovery_frontier": {"pending": pending, "fence": "legacy spend is unresolved"},
+        }
+        paths = []
+        transport = self.api.open
+        clock = [1000.0]
+
+        def capture(request: Request, timeout: float) -> io.BytesIO:
+            url = urlparse(request.full_url)
+            suffix = url.path.removeprefix(f"/repos/{self.api.repository}/") + (
+                f"?{url.query}" if url.query else ""
+            )
+            paths.append(suffix)
+            if (
+                defect == "deadline"
+                and suffix == f"actions/runs/{older['id']}/artifacts?per_page=100"
+            ):
+                clock[0] += 11
+            return transport(request, timeout)
+
+        with (
+            patch.object(core.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(core, "build_opener", return_value=self.api),
+            patch.object(self.api, "open", side_effect=capture),
+        ):
+            client = core.GitHub(self.api.repository, "fixture-token")
+            client.request_limit = 41 if defect == "budget" else 500
+            context = recovery.observation_context(
+                client,
+                current,
+                previous,
+                newer["referenced_workflows"][0]["sha"],
+                "main",
+                instant,
+                floor,
+                instant,
+                core.ObservationHistory(gaps=prior_gaps, overflow=True),
+            )
+        self.assertEqual(client.requests, len(paths))
+        self.assertFalse(context.can_prepare)
+        self.assertFalse(context.can_effect)
+        self.assertFalse(context.frontier["authority"])
+        self.assertTrue(context.frontier["observation_only"])
+        self.assertTrue(context.frontier["observation_gap_overflow"])
+        self.assertEqual(context.frontier["fence"], "legacy spend is unresolved")
+        self.assertEqual(self.api.posts, [])
+        return context.frontier, paths, run_ids
+
+    def test_no_record_closes_guarded_skips_from_both_pins(self) -> None:
+        for index in range(4):
+            with self.subTest(index=index):
+                self.setUp()
+                frontier, paths, run_ids = self.recorded_skip_context((index,))
+                self.assertEqual(frontier["pending"], [{"run_id": 49192036356, "run_attempt": 1}])
+                self.assertEqual(frontier["observation_gaps"], [49192036356])
+                self.assertIn(f"actions/runs/{run_ids[0]}/attempts/1/jobs?per_page=100", paths)
+                self.assertIn(f"actions/runs/{run_ids[0]}/artifacts?per_page=100", paths)
+
+    def test_no_record_closes_adjacent_skips_inside_twelve_requests(self) -> None:
+        frontier, paths, run_ids = self.recorded_skip_context((3, 4))
+        self.assertLessEqual(len(paths), 12)
+        self.assertEqual(paths.count("actions/workflows/dependency-eligibility.yml"), 1)
+        self.assertEqual(sum(path.startswith("compare/") for path in paths), 1)
+        self.assertEqual(sum(path.startswith("contents/") for path in paths), 1)
+        for run_id in run_ids:
+            self.assertEqual(paths.count(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100"), 1)
+            self.assertEqual(paths.count(f"actions/runs/{run_id}/artifacts?per_page=100"), 1)
+        self.assertEqual(frontier["pending"], [{"run_id": 49192036356, "run_attempt": 1}])
+        self.assertEqual(frontier["observation_gaps"], [49192036356])
+        self.assertIn("observation_metadata_since", frontier)
+
+    def test_no_record_retains_ambiguous_and_deferred_guarded_skips(self) -> None:
+        for defect in (
+            "later",
+            "caller",
+            "ancestry",
+            "registration",
+            "expanded",
+            "job-count",
+            "artifact-count",
+            "budget",
+            "deadline",
+        ):
+            with self.subTest(defect=defect):
+                self.setUp()
+                indices = (3, 4) if defect in ("budget", "deadline") else (3,)
+                frontier, paths, run_ids = self.recorded_skip_context(indices, defect)
+                self.assertIn(run_ids[0], frontier["observation_gaps"])
+                self.assertIn(
+                    {"run_id": run_ids[0], "run_attempt": 2 if defect == "later" else 1},
+                    frontier["pending"],
+                )
+                if defect in ("budget", "deadline"):
+                    self.assertNotIn(run_ids[1], frontier["observation_gaps"])
+                    self.assertLessEqual(len(paths), 12)
 
     def test_no_record_once_retries_the_listing_then_preserves_legacy_facts(self) -> None:
         legacy = self.legacy_observations()
@@ -1028,7 +1664,11 @@ class CutoverTests(unittest.TestCase):
         with patch.object(self.api, "get", side_effect=malformed):
             incomplete = self.visit(3)["recovery_frontier"]
         self.assertEqual(incomplete["observation_metadata_since"], lower)
-        self.assertEqual(incomplete["observation_gaps"], [2002])
+        # The counted omission disputes run 2001 at the inclusive lower edge.
+        # Its owned checkpoint is independently readable on both visits.
+        self.assertEqual(
+            incomplete["observation_gaps"], [2001, 2002] if defect == "missing-lower" else [2002]
+        )
         self.assertEqual(incomplete["observation_metadata_coverage"]["through"], lower)
 
         def unordered(path: str) -> dict[str, Any]:

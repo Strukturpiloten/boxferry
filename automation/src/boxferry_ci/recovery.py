@@ -799,8 +799,43 @@ def unstarted_service(api: core.GitHub, run: dict[str, Any]) -> bool:
     )
 
 
+class ObservationSkipReads:
+    """Share registration and exact caller reads only within one detail visit."""
+
+    def __init__(self, api: core.GitHub, branch: str) -> None:
+        self.api = api
+        self.branch = branch
+        self.workflow: dict[str, Any] | None = None
+        self.ancestry: dict[str, bool] = {}
+        self.callers: dict[str, bytes | None] = {}
+
+    def registration(self) -> dict[str, Any]:
+        self.api.check_deadline()
+        if self.workflow is None:
+            self.workflow = self.api.get("actions/workflows/dependency-eligibility.yml")
+        return self.workflow
+
+    def ancestor(self, head: str) -> bool:
+        self.api.check_deadline()
+        if head not in self.ancestry:
+            value = self.api.get(f"compare/{head}...{quote(self.branch, safe='')}")
+            self.ancestry[head] = value.get("status") in ("ahead", "identical")
+        return self.ancestry[head]
+
+    def caller(self, head: str) -> bytes | None:
+        self.api.check_deadline()
+        if head not in self.callers:
+            self.callers[head] = core.file_bytes(self.api, core.WORKFLOW_PATH, head)
+        return self.callers[head]
+
+
 def skipped_service(
-    api: core.GitHub, run: dict[str, Any], implementation: str, branch: str
+    api: core.GitHub,
+    run: dict[str, Any],
+    implementation: str,
+    branch: str,
+    *,
+    reads: ObservationSkipReads | None = None,
 ) -> bool:
     """Prove the exact guarded outer call never dispatched; this is no receipt."""
     if (
@@ -824,7 +859,8 @@ def skipped_service(
         return False
     head = core.revision(run.get("head_sha"))
     core.revision(implementation)
-    workflow = api.get("actions/workflows/dependency-eligibility.yml")
+    reads = reads if reads is not None else ObservationSkipReads(api, branch)
+    workflow = reads.registration()
     if (
         type(run.get("workflow_id")) is not int
         or run["workflow_id"] < 1
@@ -834,13 +870,10 @@ def skipped_service(
         or workflow.get("name") != run["name"]
     ):
         return False
-    if api.get(f"compare/{head}...{quote(branch, safe='')}").get("status") not in (
-        "ahead",
-        "identical",
-    ):
+    if not reads.ancestor(head):
         return False
-    caller = core.file_bytes(api, core.WORKFLOW_PATH, head)
-    if caller is None:
+    raw_caller = reads.caller(head)
+    if raw_caller is None:
         return False
     expected = (
         "  eligibility:\n    name: Trusted dependency metadata\n    if: >-\n"
@@ -852,7 +885,7 @@ def skipped_service(
         f"    uses: {core.SHARED_WORKFLOW_PATH}@{implementation} # automation-v1 interface v1\n"
         f"    with:\n      automation-sha: {implementation}\n"
     )
-    if job_blocks(caller) != {"eligibility": expected}:
+    if job_blocks(raw_caller) != {"eligibility": expected}:
         return False
     listing = api.get(f"actions/runs/{run['id']}/attempts/1/jobs?per_page=100")
     jobs = listing.get("jobs")
@@ -1066,6 +1099,11 @@ def retry_observation_history(
     if retry.metadata_coverage is not None:
         history.remember_metadata_coverage(retry.metadata_coverage)
     history.writers.update(retry.writers)
+    for run_id in retry.gaps or []:
+        history.completed.pop(run_id, None)
+    history.completed.update(retry.completed)
+    history.carried_gaps.update(retry.carried_gaps)
+    history.deferred_successes = retry.deferred_successes
     missing = set(history.gaps or []) - retry.verified
     history.verified.update(retry.verified)
     history.retained_gaps = (history.retained_gaps | retry.retained_gaps) - history.verified
@@ -1073,6 +1111,7 @@ def retry_observation_history(
     history.record_gaps(
         missing | set(retry.gaps or []), incomplete=bool(missing) or retry.gaps is not None
     )
+    history.unidentified_gap = retry.unidentified_gap
     history.unavailable = retry.unavailable
     return reread if reread is not None else previous
 
@@ -1208,7 +1247,9 @@ def service_context(
             )
             prior = (previous or {}).get("recovery_frontier") or {}
         if observe_without_record and observations is not None:
-            return observation_context(api, current, previous, branch, created, floor, observations)
+            return observation_context(
+                api, current, previous, implementation, branch, created, floor, now, observations
+            )
         if previous is not None:
             evidence.append(previous)
             if previous.get("observations_migrated"):
@@ -1367,6 +1408,34 @@ def service_context(
     )
 
 
+def observation_row_agreement(row: dict[str, Any], run: dict[str, Any]) -> bool | None:
+    """Distinguish a match, a conflict, and missing or malformed evidence."""
+    fields = {
+        "id": (int,),
+        "run_number": (int,),
+        "workflow_id": (int,),
+        "run_attempt": (int,),
+        "head_sha": (str,),
+        "event": (str,),
+        "path": (str,),
+        "head_branch": (str,),
+        "status": (str,),
+        "conclusion": (str, type(None)),
+    }
+    complete = True
+    for key, types in fields.items():
+        if any(key not in item or type(item[key]) not in types for item in (row, run)):
+            complete = False
+        elif row[key] != run[key]:
+            return False
+    try:
+        if core.utc(row.get("created_at")) != core.utc(run.get("created_at")):
+            return False
+    except core.EligibilityError:
+        return None
+    return True if complete else None
+
+
 def observation_sequence_covers(
     listing: dict[str, Any],
     current: dict[str, Any],
@@ -1427,27 +1496,7 @@ def observation_sequence_covers(
         # including writers that used another pin.
         for run in [current, *known]:
             row = by_id.get(run["id"])
-            if (
-                row is None
-                or type(run.get("run_number")) is not int
-                or type(row.get("run_attempt")) is not int
-                or core.utc(row["created_at"]) != core.utc(run["created_at"])
-                or "conclusion" not in row
-                or any(
-                    row.get(key) != run.get(key)
-                    for key in (
-                        "run_number",
-                        "workflow_id",
-                        "run_attempt",
-                        "head_sha",
-                        "event",
-                        "path",
-                        "head_branch",
-                        "status",
-                        "conclusion",
-                    )
-                )
-            ):
+            if row is None or observation_row_agreement(row, run) is not True:
                 return False
         return True
     except (core.EligibilityError, RecoveryRefused):
@@ -1458,28 +1507,30 @@ def observation_context(
     api: core.GitHub,
     current: dict[str, Any],
     previous: dict[str, Any] | None,
+    implementation: str,
     branch: str,
     created: datetime,
     floor: datetime,
+    now: datetime,
     observations: core.ObservationHistory,
 ) -> ServiceContext:
     """Keep the recent actor metadata without reopening effect checkpoints."""
     identifier, attempt = current["id"], current["run_attempt"]
     prior = (previous or {}).get("recovery_frontier") or {}
-    fence = prior.get("fence")
-    if prior.get("cutover") is not None:
-        fence = fence or "protected cutover could not be reconciled"
-    elif previous is None:
-        fence = "no authenticated continuing retry budget; history needs reconciliation"
-    elif previous.get("observations_migrated"):
-        fence = (
-            fence or "service history crosses a source revision; retry budget needs reconciliation"
-        )
-    if attempt != 1:
-        fence = "current service rerun has unresolved prior attempts; effect budget is suspended"
 
     pending = {(item["run_id"], item["run_attempt"]): item for item in prior.get("pending", [])}
+    carried = (
+        set(observations.gaps or [])
+        | observations.carried_gaps
+        | set(prior.get("observation_gaps", []))
+    )
+    targets = carried | {run_id for run_id, _ in pending}
     unread: set[int] = set()
+    closed: dict[int, dict[str, Any]] = {}
+    listed: dict[int, list[dict[str, Any]]] = {}
+    has_counted_inventory = False
+    conflicts: set[int] = set()
+    unconfirmed: set[int] = set()
     resolved = observations.verified | {identifier}
     if previous is not None and previous["run_id"] not in (observations.gaps or []):
         resolved.add(previous["run_id"])
@@ -1499,62 +1550,216 @@ def observation_context(
     if observations.metadata_since is not None:
         lower = min(lower, observations.metadata_since)
     observations.retain_metadata_interval(lower, created)
+    reads = ObservationSkipReads(api, branch)
+    workflow_id = current.get("workflow_id")
+
+    def check_detail(run_id: int, run: dict[str, Any]) -> None:
+        rows = listed.get(run_id)
+        if not rows:
+            return
+        agreements = [observation_row_agreement(row, run) for row in rows]
+        if False in agreements:
+            conflicts.add(run_id)
+        if agreements != [True]:
+            unconfirmed.add(run_id)
+
+    def check_omission(run: dict[str, Any]) -> None:
+        run_id = run["id"]
+        if (
+            run_id in listed
+            or type(workflow_id) is not int
+            or workflow_id < 1
+            or type(run.get("workflow_id")) is not int
+            or run["workflow_id"] != workflow_id
+            or type(run.get("run_number")) is not int
+            or run["run_number"] < 1
+        ):
+            return
+        try:
+            observed = core.utc(run.get("created_at"))
+        except core.EligibilityError:
+            unconfirmed.add(run_id)
+            return
+        if lower <= observed <= created:
+            unconfirmed.add(run_id)
+            if has_counted_inventory:
+                conflicts.add(run_id)
+
+    def registered_success(run: dict[str, Any]) -> bool:
+        if (
+            type(workflow_id) is not int
+            or workflow_id < 1
+            or type(run.get("workflow_id")) is not int
+            or run["workflow_id"] != workflow_id
+        ):
+            return False
+        registration = reads.registration()
+        return (
+            type(registration.get("id")) is int
+            and registration["id"] == workflow_id
+            and registration.get("path") == core.WORKFLOW_PATH
+        )
+
+    def close_successes() -> None:
+        for writer in observations.writers.values():
+            check_omission(writer)
+        for run_id in targets & observations.writers.keys():
+            check_detail(run_id, observations.writers[run_id])
+        for run_id in sorted(
+            (targets & observations.completed.keys()) - closed.keys() - {identifier}
+        ):
+            run = observations.completed[run_id]
+            if registered_success(run):
+                api.check_deadline()
+                closed[run_id] = run
+
+    incomplete = observations.unidentified_gap or observations.gaps == []
+    unclosed_execution = False
     try:
         with api.receipt_budget(deadline=api.deadline - 180):
             listing = history_inventory(api, lower)
             rows = listing.get("workflow_runs")
             if isinstance(rows, list):
-                unread = {
-                    row["id"]
-                    for row in rows[:100]
-                    if isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
-                } - resolved
-            covered = observation_sequence_covers(
-                listing, current, lower, observations.writers, initial=initial
-            )
-            api.check_deadline()
-            if covered:
-                observations.cover_metadata_interval(core.MetadataCoverage(lower, created), created)
-            for run_id in sorted(unread, reverse=True):
-                run = api.get(f"actions/runs/{run_id}")
-                run_attempt = run.get("run_attempt")
-                if (
-                    type(run.get("id")) is not int
-                    or run["id"] != run_id
-                    or type(run_attempt) is not int
-                    or run_attempt < 1
-                    or not isinstance(run.get("repository"), dict)
-                    or run["repository"].get("full_name") != api.repository
-                    or run.get("path") != core.WORKFLOW_PATH
-                    or run.get("head_branch") != branch
-                    or core.utc(run.get("created_at")) < lower
+                for row in rows[:100]:
+                    if isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0:
+                        listed.setdefault(row["id"], []).append(row)
+                unread = set(listed) - resolved
+            with suppress(RecoveryRefused):
+                has_counted_inventory = len(complete_history_rows(listing)) == len(listed)
+            try:
+                close_successes()
+                # Prioritize retained identities in the visible window. Use any
+                # remaining budget for the ones outside it.
+                eligible = (unread | targets) - resolved - closed.keys()
+                for run_id in sorted(
+                    eligible,
+                    key=lambda rid: (
+                        rid in listed,
+                        rid in observations.deferred_successes,
+                        rid in targets,
+                        rid,
+                    ),
+                    reverse=True,
                 ):
-                    continue
-                source = immutable_service_source(run)
-                if run.get("status") != "completed":
-                    if (run_id, run_attempt) not in pending and not unstarted_service(api, run):
-                        if len(pending) >= core.MAX_OBSERVATION_GAPS:
+                    try:
+                        run = api.get(f"actions/runs/{run_id}")
+                    except core.MissingResource:
+                        continue
+                    check_detail(run_id, run)
+                    run_attempt = run.get("run_attempt")
+                    if (
+                        type(run.get("id")) is not int
+                        or run["id"] != run_id
+                        or type(run_attempt) is not int
+                        or run_attempt < 1
+                        or not isinstance(run.get("repository"), dict)
+                        or run["repository"].get("full_name") != api.repository
+                        or run.get("path") != core.WORKFLOW_PATH
+                        or run.get("head_branch") != branch
+                        or (run_id not in targets and core.utc(run.get("created_at")) < lower)
+                    ):
+                        continue
+                    source = immutable_service_source(run)
+                    event = run.get("event")
+                    if isinstance(event, str) and event in core.ALLOWED_EVENTS:
+                        check_omission(run)
+                    if run.get("status") != "completed":
+                        if run_id not in unread:
                             continue
-                        pending[(run_id, run_attempt)] = {
-                            "run_id": run_id,
-                            "run_attempt": run_attempt,
-                        }
-                    unread.remove(run_id)
-                elif skipped_service(api, run, source, branch):
-                    unread.remove(run_id)
-                elif run.get("conclusion") != "success" or run_attempt != 1:
-                    fence = (
-                        fence or "recent service execution lacks completed original writer evidence"
+                        if (run_id, run_attempt) not in pending and not unstarted_service(api, run):
+                            pending[(run_id, run_attempt)] = {
+                                "run_id": run_id,
+                                "run_attempt": run_attempt,
+                            }
+                        unread.remove(run_id)
+                    elif (
+                        type(workflow_id) is int
+                        and run.get("workflow_id") == workflow_id
+                        and skipped_service(api, run, source, branch, reads=reads)
+                    ):
+                        api.check_deadline()
+                        closed[run_id] = run
+                    elif run_id in targets and run_id in observations.deferred_successes:
+                        # The bounded success page named this run, but its normal
+                        # baseline short-circuit did not read the archive.
+                        deferred = core.previous_run_state(
+                            api, run_id, implementation, branch, now, history=observations, run=run
+                        )
+                        if deferred is None:
+                            continue
+                        deferred_frontier = deferred.get("recovery_frontier") or {}
+                        deferred_gaps = deferred_frontier.get("observation_gaps")
+                        if run_id in (deferred_gaps or []):
+                            carried.add(run_id)
+                        if run_id in observations.completed and registered_success(run):
+                            previous = (
+                                deferred
+                                if previous is None
+                                else merge_observation_evidence(previous, deferred)
+                            )
+                            pending.update(
+                                ((item["run_id"], item["run_attempt"]), item)
+                                for item in deferred_frontier.get("pending", [])
+                            )
+                            carried.update(deferred_frontier.get("observation_gaps", []))
+                            observations.overflow |= (
+                                deferred_frontier.get("observation_gap_overflow") is True
+                            )
+                            observations.read_metadata_frontier(deferred_frontier)
+                            incomplete |= (
+                                deferred_gaps == []
+                                and "observation_metadata_since" not in deferred_frontier
+                            )
+                            targets.update(carried)
+                            targets.update(pending_id for pending_id, _ in pending)
+                            close_successes()
+                    elif run_id in unread and (
+                        run.get("conclusion") != "success" or run_attempt != 1
+                    ):
+                        unclosed_execution = True
+                    # A successful run only closes its observation gap after its
+                    # archive is authenticated by the bounded success-page reader.
+            finally:
+                if not unconfirmed and observation_sequence_covers(
+                    listing, current, lower, observations.writers, initial=initial
+                ):
+                    api.check_deadline()
+                    observations.cover_metadata_interval(
+                        core.MetadataCoverage(lower, created), created
                     )
-                # A successful run only closes its observation gap after its
-                # archive is authenticated by the bounded success-page reader.
     except (core.EligibilityError, RecoveryRefused):
-        observations.record_gaps(
-            set(observations.gaps or []) | (unread - resolved), incomplete=True
+        incomplete = True
+
+    gaps = carried | unread | conflicts
+    for run_id, run in closed.items():
+        if run_id not in unconfirmed:
+            pending.pop((run_id, run["run_attempt"]), None)
+    remaining_ids = {run_id for run_id, _ in pending}
+    gaps.difference_update(closed.keys() - remaining_ids - unconfirmed)
+
+    # Keep contradictory exact pairs first if the merged frontier cannot fit.
+    # Record omitted IDs where possible and keep overflow even if their IDs fit.
+    pending_items = sorted(pending.values(), key=lambda item: item["run_id"] not in conflicts)
+    omitted = pending_items[core.MAX_OBSERVATION_GAPS :]
+    if omitted:
+        observations.overflow = True
+        gaps.update(item["run_id"] for item in omitted)
+    observations.record_gaps(gaps, incomplete=incomplete or bool(gaps), priority=conflicts)
+
+    prior = (previous or {}).get("recovery_frontier") or {}
+    fence = prior.get("fence")
+    if prior.get("cutover") is not None:
+        fence = fence or "protected cutover could not be reconciled"
+    elif previous is None:
+        fence = "no authenticated continuing retry budget; history needs reconciliation"
+    elif previous.get("observations_migrated"):
+        fence = (
+            fence or "service history crosses a source revision; retry budget needs reconciliation"
         )
-    else:
-        if unread:
-            observations.record_gaps(set(observations.gaps or []) | unread, incomplete=True)
+    if attempt != 1:
+        fence = "current service rerun has unresolved prior attempts; effect budget is suspended"
+    if unclosed_execution:
+        fence = fence or "recent service execution lacks completed original writer evidence"
 
     frontier = {
         "protocol": 1,
@@ -1562,7 +1767,7 @@ def observation_context(
         "service_created_at": created.isoformat(),
         "authority": False,
         "fence": fence,
-        "pending": list(pending.values()),
+        "pending": pending_items[: core.MAX_OBSERVATION_GAPS],
         "predecessor_run_id": None,
         "observation_only": True,
         "cutover_refused": prior.get("cutover_refused") is True,

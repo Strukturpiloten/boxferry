@@ -1,0 +1,349 @@
+{
+  "registration": {
+    "id": 406525455,
+    "path": ".github/workflows/dependency-eligibility.yml",
+    "name": "Dependency eligibility service",
+    "state": "active"
+  },
+  "skips": [
+    {
+      "evidence": "Exact attempt 1 job listing and counted artifact inventory",
+      "run": {
+        "id": 49219199253,
+        "run_number": 1447,
+        "run_attempt": 1,
+        "created_at": "2026-12-14T05:24:48Z",
+        "updated_at": "2026-12-14T05:24:49Z",
+        "run_started_at": "2026-12-14T05:24:48Z",
+        "event": "workflow_run",
+        "path": ".github/workflows/dependency-eligibility.yml",
+        "name": "Dependency eligibility service",
+        "workflow_id": 406525455,
+        "head_sha": "84b1434c80457f16e929c3282a82a71060c17ad5",
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "skipped",
+        "referenced_workflows": [
+          {
+            "path": "Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@6fdd5e26d6ed142150b429de087a6f9a06e90e42",
+            "sha": "6fdd5e26d6ed142150b429de087a6f9a06e90e42"
+          }
+        ],
+        "repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        },
+        "head_repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        }
+      },
+      "jobs": {
+        "total_count": 1,
+        "jobs": [
+          {
+            "id": 151416719277,
+            "run_id": 49219199253,
+            "run_attempt": 1,
+            "head_sha": "84b1434c80457f16e929c3282a82a71060c17ad5",
+            "head_branch": "main",
+            "workflow_name": "Dependency eligibility service",
+            "name": "Trusted dependency metadata",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": [],
+            "labels": [],
+            "runner_id": null,
+            "runner_name": null,
+            "runner_group_id": null,
+            "runner_group_name": null,
+            "started_at": "2026-12-14T05:24:57Z",
+            "completed_at": "2026-12-14T05:24:48Z"
+          }
+        ]
+      },
+      "artifacts": {
+        "total_count": 0,
+        "artifacts": []
+      }
+    },
+    {
+      "evidence": "Exact attempt 1 job listing and counted artifact inventory",
+      "run": {
+        "id": 49236091992,
+        "run_number": 1458,
+        "run_attempt": 1,
+        "created_at": "2026-12-14T07:32:32Z",
+        "updated_at": "2026-12-14T07:32:33Z",
+        "run_started_at": "2026-12-14T07:32:32Z",
+        "event": "workflow_run",
+        "path": ".github/workflows/dependency-eligibility.yml",
+        "name": "Dependency eligibility service",
+        "workflow_id": 406525455,
+        "head_sha": "7357b06f24bf3c553ee71d7b1f5349d8ead69acd",
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "skipped",
+        "referenced_workflows": [
+          {
+            "path": "Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@6fdd5e26d6ed142150b429de087a6f9a06e90e42",
+            "sha": "6fdd5e26d6ed142150b429de087a6f9a06e90e42"
+          }
+        ],
+        "repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        },
+        "head_repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        }
+      },
+      "jobs": {
+        "total_count": 1,
+        "jobs": [
+          {
+            "id": 151471174296,
+            "run_id": 49236091992,
+            "run_attempt": 1,
+            "head_sha": "7357b06f24bf3c553ee71d7b1f5349d8ead69acd",
+            "head_branch": "main",
+            "workflow_name": "Dependency eligibility service",
+            "name": "Trusted dependency metadata",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": [],
+            "labels": [],
+            "runner_id": null,
+            "runner_name": null,
+            "runner_group_id": null,
+            "runner_group_name": null,
+            "started_at": "2026-12-14T07:32:33Z",
+            "completed_at": "2026-12-14T07:32:32Z"
+          }
+        ]
+      },
+      "artifacts": {
+        "total_count": 0,
+        "artifacts": []
+      }
+    },
+    {
+      "evidence": "Exact attempt 1 job listing and counted artifact inventory",
+      "run": {
+        "id": 49236414042,
+        "run_number": 1460,
+        "run_attempt": 1,
+        "created_at": "2026-12-14T07:34:52Z",
+        "updated_at": "2026-12-14T07:34:52Z",
+        "run_started_at": "2026-12-14T07:34:52Z",
+        "event": "workflow_run",
+        "path": ".github/workflows/dependency-eligibility.yml",
+        "name": "Dependency eligibility service",
+        "workflow_id": 406525455,
+        "head_sha": "7fc41d0e76d463ea2d0da444dda866eae5820b0a",
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "skipped",
+        "referenced_workflows": [
+          {
+            "path": "Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@6fdd5e26d6ed142150b429de087a6f9a06e90e42",
+            "sha": "6fdd5e26d6ed142150b429de087a6f9a06e90e42"
+          }
+        ],
+        "repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        },
+        "head_repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        }
+      },
+      "jobs": {
+        "total_count": 1,
+        "jobs": [
+          {
+            "id": 151472255275,
+            "run_id": 49236414042,
+            "run_attempt": 1,
+            "head_sha": "7fc41d0e76d463ea2d0da444dda866eae5820b0a",
+            "head_branch": "main",
+            "workflow_name": "Dependency eligibility service",
+            "name": "Trusted dependency metadata",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": [],
+            "labels": [],
+            "runner_id": null,
+            "runner_name": null,
+            "runner_group_id": null,
+            "runner_group_name": null,
+            "started_at": "2026-12-14T07:34:52Z",
+            "completed_at": "2026-12-14T07:34:52Z"
+          }
+        ]
+      },
+      "artifacts": {
+        "total_count": 0,
+        "artifacts": []
+      }
+    },
+    {
+      "evidence": "Exact attempt 1 job listing and counted artifact inventory",
+      "run": {
+        "id": 49544299630,
+        "run_number": 1489,
+        "run_attempt": 1,
+        "created_at": "2026-12-15T12:52:08Z",
+        "updated_at": "2026-12-15T12:52:10Z",
+        "run_started_at": "2026-12-15T12:52:08Z",
+        "event": "workflow_run",
+        "path": ".github/workflows/dependency-eligibility.yml",
+        "name": "Dependency eligibility service",
+        "workflow_id": 406525455,
+        "head_sha": "3dfd46227d7b1bbaef260a35506e52cb6060f1ef",
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "skipped",
+        "referenced_workflows": [
+          {
+            "path": "Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5",
+            "sha": "d5be62e0844595ad1fd78dfcd8f671ce5197a6f5"
+          }
+        ],
+        "repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        },
+        "head_repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        }
+      },
+      "jobs": {
+        "total_count": 1,
+        "jobs": [
+          {
+            "id": 152541478132,
+            "run_id": 49544299630,
+            "run_attempt": 1,
+            "head_sha": "3dfd46227d7b1bbaef260a35506e52cb6060f1ef",
+            "head_branch": "main",
+            "workflow_name": "Dependency eligibility service",
+            "name": "Trusted dependency metadata",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": [],
+            "labels": [],
+            "runner_id": null,
+            "runner_name": null,
+            "runner_group_id": null,
+            "runner_group_name": null,
+            "started_at": "2026-12-15T12:52:17Z",
+            "completed_at": "2026-12-15T12:52:08Z"
+          }
+        ]
+      },
+      "artifacts": {
+        "total_count": 0,
+        "artifacts": []
+      }
+    },
+    {
+      "evidence": "Exact attempt 1 job listing and counted artifact inventory",
+      "run": {
+        "id": 49546854116,
+        "run_number": 1490,
+        "run_attempt": 1,
+        "created_at": "2026-12-15T13:05:43Z",
+        "updated_at": "2026-12-15T13:05:44Z",
+        "run_started_at": "2026-12-15T13:05:43Z",
+        "event": "workflow_run",
+        "path": ".github/workflows/dependency-eligibility.yml",
+        "name": "Dependency eligibility service",
+        "workflow_id": 406525455,
+        "head_sha": "3dfd46227d7b1bbaef260a35506e52cb6060f1ef",
+        "head_branch": "main",
+        "status": "completed",
+        "conclusion": "skipped",
+        "referenced_workflows": [
+          {
+            "path": "Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5",
+            "sha": "d5be62e0844595ad1fd78dfcd8f671ce5197a6f5"
+          }
+        ],
+        "repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        },
+        "head_repository": {
+          "id": 1318220645,
+          "full_name": "Strukturpiloten/boxferry"
+        }
+      },
+      "jobs": {
+        "total_count": 1,
+        "jobs": [
+          {
+            "id": 152550279191,
+            "run_id": 49546854116,
+            "run_attempt": 1,
+            "head_sha": "3dfd46227d7b1bbaef260a35506e52cb6060f1ef",
+            "head_branch": "main",
+            "workflow_name": "Dependency eligibility service",
+            "name": "Trusted dependency metadata",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": [],
+            "labels": [],
+            "runner_id": null,
+            "runner_name": null,
+            "runner_group_id": null,
+            "runner_group_name": null,
+            "started_at": "2026-12-15T13:05:44Z",
+            "completed_at": "2026-12-15T13:05:43Z"
+          }
+        ]
+      },
+      "artifacts": {
+        "total_count": 0,
+        "artifacts": []
+      }
+    }
+  ],
+  "callers": {
+    "6fdd5e26d6ed142150b429de087a6f9a06e90e42": "---\nname: Dependency eligibility service\non: # zizmor: ignore[dangerous-triggers] -- Trusted listener delegates only immutable shared code; it never executes candidate code.\n  workflow_run:\n    workflows: [CI]\n    types: [requested, completed]\n  schedule:\n    - cron: \"17 * * * *\"\ncache-mode: none\npermissions:\n  actions: write\n  contents: read\n  pull-requests: read\n  statuses: write\n# Reviewed immutable bootstrap infrastructure; no automation release exists yet (ADR 0092).\njobs:\n  eligibility:\n    name: Trusted dependency metadata\n    if: >-\n      github.event_name == 'schedule' || (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'merge_group'))\n    permissions:\n      actions: write\n      checks: read\n      contents: read\n      pull-requests: write\n      statuses: write\n    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@6fdd5e26d6ed142150b429de087a6f9a06e90e42 # automation-v1 interface v1\n    with:\n      automation-sha: 6fdd5e26d6ed142150b429de087a6f9a06e90e42\n",
+    "d5be62e0844595ad1fd78dfcd8f671ce5197a6f5": "---\nname: Dependency eligibility service\non: # zizmor: ignore[dangerous-triggers] -- Trusted listener delegates only immutable shared code; it never executes candidate code.\n  workflow_run:\n    workflows: [CI]\n    types: [requested, completed]\n  schedule:\n    - cron: \"17 * * * *\"\ncache-mode: none\npermissions:\n  actions: write\n  contents: read\n  pull-requests: read\n  statuses: write\n# Reviewed immutable bootstrap infrastructure; no automation release exists yet (ADR 0092).\njobs:\n  eligibility:\n    name: Trusted dependency metadata\n    if: >-\n      github.event_name == 'schedule' || (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'merge_group'))\n    permissions:\n      actions: write\n      checks: read\n      contents: read\n      pull-requests: write\n      statuses: write\n    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1\n    with:\n      automation-sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5\n"
+  },
+  "legacy_failure": {
+    "id": 49192036356,
+    "run_number": 1407,
+    "run_attempt": 1,
+    "created_at": "2026-12-14T01:29:29Z",
+    "updated_at": "2026-12-14T01:30:20Z",
+    "run_started_at": "2026-12-14T01:29:29Z",
+    "event": "workflow_run",
+    "path": ".github/workflows/dependency-eligibility.yml",
+    "name": "Dependency eligibility service",
+    "workflow_id": 406525455,
+    "head_sha": "0913d843feb21c96d934b085bec0c9361e3a0b17",
+    "head_branch": "main",
+    "status": "completed",
+    "conclusion": "failure",
+    "referenced_workflows": [
+      {
+        "path": "Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@79833af33f6bd48c8989ab36c3353b26c7005995",
+        "sha": "79833af33f6bd48c8989ab36c3353b26c7005995"
+      }
+    ],
+    "repository": {
+      "id": 1318220645,
+      "full_name": "Strukturpiloten/boxferry"
+    },
+    "head_repository": {
+      "id": 1318220645,
+      "full_name": "Strukturpiloten/boxferry"
+    }
+  }
+}
