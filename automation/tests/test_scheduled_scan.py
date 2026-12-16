@@ -59,6 +59,8 @@ class MeteredAPI(API):
 
 class ScheduledScanTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.now = 1000.0
+        self.enterContext(patch.object(core.time, "monotonic", lambda: self.now))
         self.api = MeteredAPI()
         self.api.responses[""] = {"default_branch": "main"}
         self.api.responses[f"compare/{BASE}...main"] = {"status": "identical"}
@@ -72,11 +74,9 @@ class ScheduledScanTests(unittest.TestCase):
         )
         self.visited: list[int] = []
         self.expensive: set[int] = set()
-        self.now = 1000.0
         self.evaluate_hook: Callable[[core.GitHub, core.Candidate], None] = lambda _api, _pr: None
         self.real_evaluate = core.evaluate
         self.real_receipt = core.verified_candidate_receipt
-        self.enterContext(patch.object(core.time, "monotonic", lambda: self.now))
         self.enterContext(patch.object(fresh_binding, "scheduled", return_value=None))
         self.enterContext(patch.object(recovery, "probe_retained", return_value=None))
         self.enterContext(patch.object(core, "pr_candidate", side_effect=self.pr_candidate))
