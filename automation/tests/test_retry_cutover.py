@@ -591,9 +591,137 @@ class CutoverTests(unittest.TestCase):
         own = self.visit(4)["recovery_frontier"]
         self.assertEqual(own["pending"], pending)
         self.assertTrue(own["observation_only"])
+        self.assertNotIn("observation_gaps", own)
         restored = self.visit(5)["recovery_frontier"]
         self.assertEqual(restored["pending"], [])
         self.assertTrue(restored["authority"])
+        self.assertNotIn("observation_gaps", restored)
+        self.assertEqual(self.api.posts, [])
+
+    def test_protected_self_gap_keeps_exact_obligation_without_pending(self) -> None:
+        self.exercise_protected_self_gap(matching_pending=False)
+
+    def test_protected_self_gap_keeps_matching_pending_attempt(self) -> None:
+        self.exercise_protected_self_gap(matching_pending=True)
+
+    def exercise_protected_self_gap(self, *, matching_pending: bool) -> None:
+        self.enable()
+        raw = core.file_bytes(self.api, retry_cutover.PATH, B)
+        assert raw is not None
+        record = json.loads(raw)
+        spent = {N: 51}
+        record["denials"]["reruns"] = spent
+        self.api.files(
+            B, {retry_cutover.PATH: json.dumps(record).encode(), core.WORKFLOW_PATH: self.caller(C)}
+        )
+
+        queued = self.fixture.service_run(
+            2004, NOW + timedelta(minutes=4), status="queued", conclusion=None
+        )
+        queued.update(run_number=4, workflow_id=WORKFLOW)
+        self.api.add(queued)
+        opened = self.api.open
+        missed_detail = []
+
+        def unavailable(request: Request, timeout: float) -> io.BytesIO:
+            if request.full_url.endswith("/actions/runs/2004"):
+                missed_detail.append(request.full_url)
+                raise HTTPError(request.full_url, 404, "fixture unavailable", Message(), None)
+            return opened(request, timeout)
+
+        with patch.object(self.api, "open", side_effect=unavailable):
+            earlier = self.visit(2, head=OBSERVER)["recovery_frontier"]
+        self.assertTrue(missed_detail)
+        self.assertEqual(earlier["observation_gaps"], [2004])
+        self.assertEqual(earlier["pending"], [])
+
+        # Complete zero jobs prove the queued writer has not started. An
+        # incomplete jobs inventory leaves the exact queued attempt pending.
+        self.api.responses["actions/runs/2004/attempts/1/jobs?per_page=100"] = {
+            "total_count": int(matching_pending),
+            "jobs": [],
+        }
+        pending = [{"run_id": 2004, "run_attempt": 1}] if matching_pending else []
+        prior = self.visit(3, head=OBSERVER)
+        self.assertEqual(prior["recovery_frontier"]["observation_gaps"], [2004])
+        self.assertEqual(prior["recovery_frontier"]["pending"], pending)
+        self.assertEqual(prior["dependency_state"]["first_seen"], {})
+        self.assertEqual(prior["reruns"], {})
+
+        pr = self.seed_scheduled_pr()
+        head = self.set_scheduled_sha(pr, 4)
+
+        def registry(_api: core.GitHub, url: str, _headers: object = None) -> bytes:
+            name, version = url.rsplit("/", 2)[1:]
+            return cargo_metadata(name, version, None)
+
+        with (
+            patch.object(core, "changed_paths", return_value=["Cargo.lock"]),
+            patch.object(core, "snapshot", side_effect=self.mature_snapshot),
+            patch.object(core, "registry_fetch", side_effect=registry),
+        ):
+            self_gapped = self.visit(4)
+        successor = self.api.runs[2004]
+        self.assertEqual(
+            (successor["run_attempt"], successor["status"], successor["conclusion"]),
+            (1, "completed", "success"),
+        )
+        self.assertEqual(self_gapped["recovery_frontier"]["observation_gaps"], [2004])
+        self.assertEqual(self_gapped["recovery_frontier"]["pending"], pending)
+        self.assertEqual(self_gapped["reports"][head]["status"], "waiting")
+        self.assertTrue(self_gapped["dependency_state"]["first_seen"])
+        self.assertEqual(self_gapped["reruns"], spent)
+        self.api.responses[PR_LIST] = []
+        self.api.posts.clear()
+
+        # Give the protected reader the preceding observer state. It must
+        # import the later payload itself and reconcile the counted interval.
+        current = self.fixture.service_run(
+            2005, NOW + timedelta(minutes=5), status="in_progress", conclusion=None
+        )
+        current.update(run_number=5, workflow_id=WORKFLOW)
+        self.api.add(current)
+        with patch.object(core, "build_opener", return_value=self.api):
+            client = core.GitHub(REPOSITORY, "fixture-token")
+            cutover = retry_cutover.load(client, current, "main")
+            assert cutover is not None
+            context = retry_cutover.context(
+                client, current, prior, C, "main", NOW + timedelta(hours=3), self.api.floor, cutover
+            )
+        frontier = context.frontier
+        self.assertEqual(
+            frontier["pending"], pending, "self-gapped success settled its matching pending attempt"
+        )
+        self.assertEqual(
+            frontier.get("observation_gaps"),
+            [2004],
+            "self-gapped success cleared its own exact observation gap",
+        )
+        self.assertFalse(frontier["cutover_terminal"])
+        self.assertFalse(frontier["authority"])
+        self.assertTrue(frontier["observation_only"])
+        self.assertFalse(context.can_prepare)
+        self.assertFalse(context.can_effect)
+        self.assertEqual(frontier["predecessor_run_id"], 2001)
+        if not matching_pending:
+            self.assertEqual(
+                frontier["observation_metadata_coverage"]["through"], current["created_at"]
+            )
+        selected = context.previous
+        assert selected is not None
+        self.assertEqual(selected["run_id"], 2004)
+        self.assertEqual(selected["dependency_state"], self_gapped["dependency_state"])
+        self.assertEqual(selected["reruns"], spent)
+
+        for seq in (5, 6):
+            state = self.visit(seq)
+            self.assertEqual(state["dependency_state"], self_gapped["dependency_state"])
+            self.assertEqual(state["reruns"], spent)
+            frontier = state["recovery_frontier"]
+            self.assertEqual(frontier["pending"], pending)
+            self.assertEqual(frontier["observation_gaps"], [2004])
+            self.assertFalse(frontier["authority"])
+            self.assertTrue(frontier["observation_only"])
         self.assertEqual(self.api.posts, [])
 
     def legacy_observations(self) -> dict[str, Any]:

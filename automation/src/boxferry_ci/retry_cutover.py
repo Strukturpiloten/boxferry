@@ -616,6 +616,7 @@ def reconcile(
     terminal = None
     admitted = False
     verified_interval = None
+    settled_checkpoints: set[int] = set()
     settled_skips: set[int] = set()
     try:
         if previous_record is not None and previous_record != cutover.identity:
@@ -631,6 +632,7 @@ def reconcile(
             raise recovery.RecoveryRefused("current cutover run did not use the protected caller")
         checkpoint, anchor_state = select_anchor(api, cutover, current, branch, now, evidence)
         evidence[checkpoint["id"]] = (checkpoint, anchor_state)
+        settled_checkpoints.add(checkpoint["id"])
         admitted = authoritative(anchor_state, cutover)
         if core.utc(checkpoint["created_at"]) > created or checkpoint["id"] >= current["id"]:
             raise recovery.RecoveryRefused("cutover writer and predecessor are out of sequence")
@@ -768,9 +770,13 @@ def reconcile(
                             observer_seen = True
                     else:
                         terminal = "an unreconciled writer executed outside the protected record"
-                pending.pop(run["id"], None)
                 evidence[run["id"]] = (run, state)
                 frontier = state["recovery_frontier"]
+                # A writer can publish useful facts while still carrying its own
+                # unresolved execution. That payload cannot settle the writer.
+                if run["id"] not in frontier.get("observation_gaps", []):
+                    settled_checkpoints.add(run["id"])
+                    pending.pop(run["id"], None)
                 if frontier.get("cutover_terminal") is True:
                     terminal = (
                         terminal or frontier.get("fence") or "prior cutover has unresolved effects"
@@ -849,7 +855,7 @@ def reconcile(
         history.cover_metadata_interval(verified_interval, created)
         # The time range only proves enumeration. Clear exact IDs separately
         # where this sequence authenticated a checkpoint or a guarded skip.
-        known_gaps -= evidence.keys() | settled_skips
+        known_gaps -= settled_checkpoints | settled_skips
     if history.metadata_since is not None:
         known_gaps.update(history.gaps or [])
     history.record_gaps(
