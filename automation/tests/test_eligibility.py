@@ -4249,6 +4249,7 @@ jobs_extra:
         selected = self.candidate
         previous = None
         clock = NOW
+        ordinary_subject = recovery.ordinary_subject(17, SOURCE)
 
         def snapshot(
             api: subject.GitHub,
@@ -4304,9 +4305,18 @@ jobs_extra:
             patch.object(subject, "registry_fetch", side_effect=fetch),
             patch.object(self.api, "post", side_effect=post),
         ):
+            output = Path(temporary) / subject.STATE_FILE
             for index, selected in zip(
-                (11, 12, 13, 14, 16, 17),
-                (self.candidate, self.candidate, other, queue, self.candidate, self.candidate),
+                (11, 12, 13, 14, 16, 17, 18),
+                (
+                    self.candidate,
+                    self.candidate,
+                    other,
+                    queue,
+                    self.candidate,
+                    self.candidate,
+                    self.candidate,
+                ),
                 strict=True,
             ):
                 clock = NOW if index == 11 else NOW + timedelta(hours=73)
@@ -4341,13 +4351,34 @@ jobs_extra:
                             "target_url": f"https://github.com/{REPOSITORY}/actions/runs/15",
                         },
                     )
+                if index == 18:
+                    reloaded = subject.previous_run_state(
+                        self.api, 17, IMPLEMENTATION, "main", clock, history=None
+                    )
+                    self.assertIsNotNone(reloaded)
+                    assert reloaded is not None
+                    self.assertEqual(reloaded, json.loads(output.read_text(encoding="utf-8")))
+                    self.assertIsNot(reloaded, previous)
+                    self.assertEqual(reloaded["reruns"], {HEAD: 50})
+                    self.assertEqual(reloaded["ordinary_subjects"], {ordinary_subject: 50})
+                    original_run = self.api.get("actions/runs/50")
+                    self.assertEqual(
+                        (
+                            original_run["run_attempt"],
+                            original_run["status"],
+                            original_run["conclusion"],
+                        ),
+                        (1, "completed", "failure"),
+                    )
+                    self.assertEqual(self.api.get("actions/runs/50/attempts/1"), original_run)
+                    previous = reloaded
                 previous = subject.service(
                     self.api,
                     event_name="schedule",
                     event={},
                     implementation=IMPLEMENTATION,
                     run_id=index,
-                    output=Path(temporary) / subject.STATE_FILE,
+                    output=output,
                     now=clock,
                 )
                 self.assertEqual(
@@ -4372,7 +4403,9 @@ jobs_extra:
                         }
                     ],
                 }
-                self.api.archives[index] = zip_state(previous)
+                self.api.archives[index] = zip_state(
+                    json.loads(output.read_text(encoding="utf-8")) if index == 17 else previous
+                )
                 if index in (13, 14):
                     self.assertNotIn(HEAD, previous["reports"])
                 if index == 17:
@@ -4385,8 +4418,15 @@ jobs_extra:
                     path for path, _ in self.api.posted if path.endswith("rerun-failed-jobs")
                 ]
                 self.assertEqual(
-                    retries, ["actions/runs/50/rerun-failed-jobs"] if index == 17 else []
+                    retries,
+                    ["actions/runs/50/rerun-failed-jobs"] if index >= 17 else [],
+                    "failed-job request history",
                 )
+                if index == 18:
+                    self.assertEqual(previous["reruns"], {HEAD: 50})
+                    self.assertEqual(previous["ordinary_subjects"], {ordinary_subject: 50})
+                    self.assertEqual(previous["infrastructure_errors"], [])
+                    self.assertEqual(json.loads(output.read_text(encoding="utf-8")), previous)
 
     def test_prior_failure_or_stale_binding_never_authorizes_rerun(self) -> None:
         self.api.responses["actions/runs/11"] = {
