@@ -1,0 +1,272 @@
+---
+name: CI
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  validation-plan:
+    name: Validation plan
+    permissions:
+      contents: read
+      actions: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-validation-plan.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+      config_path: scripts/validation-policy.json
+      binding_mode: ${{ github.event_name == 'pull_request' && 'auto-pr-base-v1' || 'event' }}
+  rust:
+    name: Rust quality
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_rust == 'true'
+    permissions:
+      contents: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+      task: rust-quality
+      require_configured_task: true
+  coverage:
+    name: Coverage ratchet
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_coverage == 'true'
+    permissions:
+      contents: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+      task: coverage
+      require_configured_task: true
+  msrv:
+    name: MSRV
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_msrv == 'true'
+    permissions:
+      contents: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+      task: msrv
+      require_configured_task: true
+  dependencies:
+    name: Dependency and license policy
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_dependencies == 'true'
+    permissions:
+      contents: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-dependencies.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+  api:
+    name: Public API compatibility
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_api == 'true'
+    permissions:
+      contents: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-semver.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      config_path: scripts/validation-policy.json
+      package: quadlet-lens
+      api_purpose: ${{ inputs.api_purpose || 'development' }}
+  documentation:
+    name: Repository files and documentation
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_documentation == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+        name: Check out exact tested revision
+      - name: Check out immutable shared automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
+          ref: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+          path: _automation
+          persist-credentials: false
+      - name: Install locked shared Python tooling
+        uses: ./_automation/.github/actions/shared-python
+      - name: Install canonical Node.js from selected automation
+        uses: ./_automation/.github/actions/shared-node
+        with:
+          automation-sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      - name: Install checksum-pinned native file-quality tools
+        run: |
+          set -euo pipefail
+          tool_dir="${RUNNER_TEMP}/quadlet-lens-tools"
+          bash scripts/install-file-tools.sh "${tool_dir}"
+          python3 scripts/shared-ci.py tools --destination "${tool_dir}" --tools actionlint lychee
+          printf '%s\n' "${tool_dir}" >> "${GITHUB_PATH}"
+      - name: Check workflow syntax with canonical actionlint
+        run: actionlint
+      - name: Check non-Rust file formatting and lint
+        run: bash scripts/check-files.sh --check
+      - name: Check local documentation links without network access
+        run: lychee --config lychee.toml --root-dir "${GITHUB_WORKSPACE}" --offline './**/*.md'
+      - name: Check repository Python and automation contracts
+        env:
+          QUADLET_LENS_TEST_NODE_INSTALLATION: selected
+        run: |
+          uv run --locked --project _automation/automation ruff check --config pyproject.toml scripts
+          uv run --locked --project _automation/automation ruff format --check --config pyproject.toml scripts
+          uv run --locked --project _automation/automation ty check --project . scripts
+          uv run --locked --project _automation/automation python scripts/test-automation-contract.py
+          uv run --locked --project _automation/automation python scripts/test-node-tools.py
+          uv run --locked --project _automation/automation python scripts/test-hosted-generator-podman.py
+      - name: Test release metadata policy
+        run: bash scripts/test-release-metadata.sh
+      - name: Check release metadata and changelog
+        env:
+          RELEASE_METADATA_MODE: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-') && '--release' || '--development' }}
+        run: bash scripts/check-release-metadata.sh "${RELEASE_METADATA_MODE}"
+  lockfile-release-age:
+    name: Dependency eligibility
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_lockfile_release_age == 'true'
+    permissions:
+      actions: read
+      contents: read
+      statuses: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-wait.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+  devcontainer-validation:
+    name: Native Dev Container image qualification
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_devcontainer_validation != 'false'
+    permissions:
+      contents: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-devcontainer-validation.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      policy_sha: ${{ needs.validation-plan.outputs.policy_sha }}
+      binding_mode: ${{ needs.validation-plan.outputs.binding_mode }}
+      automation_sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      config_path: scripts/validation-policy.json
+  pr-gate:
+    name: Required CI
+    if: always()
+    needs:
+      - validation-plan
+      - rust
+      - coverage
+      - msrv
+      - dependencies
+      - api
+      - documentation
+      - lockfile-release-age
+      - devcontainer-validation
+    outputs:
+      candidate_sha: ${{ steps.gate.outputs.candidate_sha }}
+      published_api_candidate_sha: ${{ steps.gate.outputs.published_api_candidate_sha }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Require admitted source plan
+        env:
+          SOURCE_PLAN_RESULT: ${{ needs.validation-plan.result }}
+        run: test "${SOURCE_PLAN_RESULT}" = success
+      - name: Check out immutable shared automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
+          ref: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+          path: _automation
+          persist-credentials: false
+      - name: Bind tested candidate and trusted policy
+        id: source
+        uses: ./_automation/.github/actions/shared-source
+        with:
+          candidate-sha: ${{ github.sha }}
+          automation-sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+          policy-sha: ${{ needs.validation-plan.outputs.policy_sha }}
+          binding-mode: ${{ needs.validation-plan.outputs.binding_mode }}
+          config-path: scripts/validation-policy.json
+      - name: Install locked shared Python tooling
+        uses: ./_automation/.github/actions/shared-python
+      - name: Require selected jobs and planned skips
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ needs.validation-plan.outputs.policy_sha }}
+          HEAD_SHA: ${{ needs.validation-plan.outputs.source_head_sha || github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          POLICY_SHA: ${{ needs.validation-plan.outputs.policy_sha }}
+          AUTOMATION_SHA: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+          POLICY_CONFIG: ${{ steps.source.outputs.config }}
+          PLAN_AUTOMATION_SHA: ${{ needs.validation-plan.outputs.automation_sha }}
+          PLAN_JSON: ${{ needs.validation-plan.outputs.plan }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          API_PURPOSE: ${{ inputs.api_purpose || 'development' }}
+          PUBLISHED_API_CANDIDATE_SHA: ${{ needs.api.outputs.published_api_candidate_sha }}
+        run: |
+          set -euo pipefail
+          test "${PLAN_AUTOMATION_SHA}" = "${AUTOMATION_SHA}"
+          uv run --locked --project _automation/automation python -m boxferry_ci gate \
+            --repository-root source --config "${POLICY_CONFIG}" \
+            --event "${EVENT_NAME}" --base-sha "${BASE_SHA}" --head-sha "${HEAD_SHA}" \
+            --tested-sha "${GITHUB_SHA}" --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" \
+            --plan-json "${PLAN_JSON}" --needs-json "${NEEDS_JSON}" \
+            --devcontainer-validation
+          case "${API_PURPOSE}" in
+            published)
+              test "${PUBLISHED_API_CANDIDATE_SHA}" = "${GITHUB_SHA}"
+              printf 'published_api_candidate_sha=%s\n' "${PUBLISHED_API_CANDIDATE_SHA}" >> "${GITHUB_OUTPUT}"
+              ;;
+            development) ;;
+            *) exit 1 ;;
+          esac
+          printf 'candidate_sha=%s\n' "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      api_purpose:
+        description: Published API validation by default; ordinary CI selects development.
+        type: string
+        default: published
+    outputs:
+      candidate_sha:
+        description: Exact candidate after all required validation succeeds
+        value: ${{ jobs.pr-gate.outputs.candidate_sha }}
+      published_api_candidate_sha:
+        description: Exact candidate with published-purpose API success.
+        value: ${{ jobs.pr-gate.outputs.published_api_candidate_sha }}
+  merge_group:

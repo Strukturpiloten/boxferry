@@ -30,8 +30,9 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.message import Message
@@ -125,6 +126,10 @@ class QueueTargetMoved(EligibilityError):
 _RESOLUTION_ENUMS = {
     "event_action": frozenset({"requested", "completed"}),
     "source_event": frozenset({"pull_request", "merge_group"}),
+    "outcome": frozenset({"deferred"}),
+    "queue_readiness": frozenset(
+        {"entry", "lookup-exhausted", "window-expired", "final-revalidation"}
+    ),
     "stage": frozenset(
         {
             "callback-event",
@@ -257,11 +262,13 @@ _ACTIVE_RESOLUTION: ContextVar[_ResolutionDiagnostics | None] = ContextVar(
 )
 
 
-def _resolution_observe(stage: str, *, emit: bool = False, **facts: object) -> None:
+def _resolution_observe(stage: str | None = None, *, emit: bool = False, **facts: object) -> None:
     trace = _ACTIVE_RESOLUTION.get()
     if trace is not None:
         try:
-            trace.observe(stage=stage, **facts)
+            if stage is not None:
+                facts["stage"] = stage
+            trace.observe(**facts)
             if emit:
                 trace.emit()
         except Exception:
@@ -297,25 +304,48 @@ def _resolution_source(source: object) -> None:
     )
 
 
+def _resolution_binding_facts(
+    node: dict[str, Any], source: str, merge: str | None, tested: str
+) -> dict[str, object]:
+    pull = node.get("pullRequest")
+    commit = node.get("headCommit")
+    queued_source = pull.get("headRefOid") if type(pull) is dict else None
+    queued_head = commit.get("oid") if type(commit) is dict else None
+    return {
+        "queue_source_sha": queued_source,
+        "pr_source_sha": source,
+        "queue_head_sha": queued_head,
+        "pr_merge_sha": merge,
+        "source_head_matches": _resolution_sha_equal(queued_source, source),
+        "queue_head_matches_tested": _resolution_sha_equal(queued_head, tested),
+        "queue_head_matches_source": _resolution_sha_equal(queued_head, source),
+        "queue_head_matches_merge": _resolution_sha_equal(queued_head, merge),
+    }
+
+
 def _resolution_binding_guard(
     guard: str, number: int, node: dict[str, Any], source: str, merge: str | None, tested: str
 ) -> None:
     try:
-        pull = node.get("pullRequest")
-        commit = node.get("headCommit")
-        queued_source = pull.get("headRefOid") if type(pull) is dict else None
-        queued_head = commit.get("oid") if type(commit) is dict else None
         _resolution_guard(
-            guard,
-            source_pr_number=number,
-            queue_source_sha=queued_source,
-            pr_source_sha=source,
-            queue_head_sha=queued_head,
-            pr_merge_sha=merge,
-            source_head_matches=_resolution_sha_equal(queued_source, source),
-            queue_head_matches_tested=_resolution_sha_equal(queued_head, tested),
-            queue_head_matches_source=_resolution_sha_equal(queued_head, source),
-            queue_head_matches_merge=_resolution_sha_equal(queued_head, merge),
+            guard, source_pr_number=number, **_resolution_binding_facts(node, source, merge, tested)
+        )
+    except Exception:
+        pass
+
+
+def _resolution_pending_binding(
+    nodes: list[dict[str, Any]], pending: CandidateComputationPending, tested: str
+) -> None:
+    trace = _ACTIVE_RESOLUTION.get()
+    if trace is None:
+        return
+    try:
+        matching = [node for node in nodes if node["pullRequest"].get("number") == pending.number]
+        node = matching[0] if len(matching) == 1 else {}
+        trace.observe(
+            source_pr_number=pending.number,
+            **_resolution_binding_facts(node, pending.source_head, pending.merge_head, tested),
         )
     except Exception:
         pass
@@ -395,6 +425,9 @@ class ClippedSocketTimeout(EligibilityError):
     """The socket timed out at an active deadline that clipped its timeout."""
 
 
+PROOF_TIMEOUTS = (ProofDeadline, ClippedSocketTimeout)
+
+
 class ScheduledBudgetDeferred(Exception):
     """A scheduling limit, with any validated observations from this work."""
 
@@ -441,6 +474,7 @@ class GitHub:
         self._writer_contracts: dict[str, str] = {}
         self._writer_catalogs: dict[str, str] = {}
         self._ordinary_receipt_bases: dict[str, bool] = {}
+        self._candidate_archive: tuple[tuple[object, ...], dict[str, Any]] | None = None
         self._scheduled_work: ScheduledWork | None = None
 
     def _charge_request(self) -> None:
@@ -458,6 +492,16 @@ class GitHub:
         if remaining <= 0:
             raise ProofDeadline("GitHub metadata request/time budget exhausted")
         return min(MAX_API_SOCKET_SECONDS, remaining)
+
+    def _transport_error(self, error: Exception, timeout: float, message: str) -> EligibilityError:
+        cause = error.reason if isinstance(error, URLError) else error
+        if (
+            isinstance(cause, TimeoutError)
+            and timeout < MAX_API_SOCKET_SECONDS
+            and time.monotonic() >= self.deadline
+        ):
+            return ClippedSocketTimeout(message)
+        return EligibilityError(message)
 
     @contextmanager
     def proof_window(self, deadline: float) -> Generator[None]:
@@ -593,15 +637,8 @@ class GitHub:
                 f"GitHub metadata request failed with HTTP {error.code}"
             ) from None
         except (OSError, HTTPException) as error:
-            cause = error.reason if isinstance(error, URLError) else error
             message = f"GitHub metadata transport failed: {type(error).__name__}"
-            if (
-                isinstance(cause, TimeoutError)
-                and timeout < MAX_API_SOCKET_SECONDS
-                and time.monotonic() >= self.deadline
-            ):
-                raise ClippedSocketTimeout(message) from None
-            raise EligibilityError(message) from None
+            raise self._transport_error(error, timeout, message) from None
         self._check_reply_deadline()
         if len(raw) > MAX_JSON_BYTES:
             raise EligibilityError("GitHub metadata response exceeds its size budget")
@@ -628,8 +665,8 @@ class GitHub:
             raise EligibilityError("GitHub metadata response must be an object list")
         return value
 
-    def post(self, suffix: str, data: dict[str, Any]) -> None:
-        self.request("POST", f"/repos/{self.repository}/{suffix}", data)
+    def post(self, suffix: str, data: dict[str, Any]) -> object:
+        return self.request("POST", f"/repos/{self.repository}/{suffix}", data)
 
     def artifact(self, artifact_id: int) -> bytes:
         """Follow a trusted API's HTTPS signed URL without forwarding any token."""
@@ -644,6 +681,20 @@ class GitHub:
         )
 
     def _download(self, endpoint: str, maximum: int, resource: str) -> bytes:
+        def read(request: Request) -> bytes:
+            timeout = MAX_API_SOCKET_SECONDS
+            try:
+                opener = build_opener(NoRedirect)
+                timeout = self._timeout()
+                with opener.open(request, timeout=timeout) as response:
+                    return response.read(maximum + 1)
+            except HTTPError:
+                raise
+            except (OSError, HTTPException) as error:
+                raise self._transport_error(
+                    error, timeout, f"{resource} download transport failed"
+                ) from None
+
         self._charge_request()
         request = Request(
             f"https://api.github.com/repos/{self.repository}/{endpoint}",
@@ -654,8 +705,7 @@ class GitHub:
             },
         )
         try:
-            with build_opener(NoRedirect).open(request, timeout=self._timeout()) as response:
-                raw = response.read(maximum + 1)
+            raw = read(request)
         except HTTPError as error:
             if error.code == 503 and endpoint.startswith("actions/artifacts/"):
                 raise ServiceUnavailable("trusted artifact download failed with HTTP 503") from None
@@ -678,20 +728,13 @@ class GitHub:
             self._charge_request()
             try:
                 # Deliberately a fresh request: no Authorization header crosses origins.
-                with build_opener(NoRedirect).open(
-                    Request(location), timeout=self._timeout()
-                ) as response:
-                    raw = response.read(maximum + 1)
+                raw = read(Request(location))
             except HTTPError as download_error:
                 if download_error.code == 503 and endpoint.startswith("actions/artifacts/"):
                     raise ServiceUnavailable(
                         "trusted artifact download failed with HTTP 503"
                     ) from None
                 raise EligibilityError(f"{resource} download transport failed") from None
-            except (OSError, HTTPException):
-                raise EligibilityError(f"{resource} download transport failed") from None
-        except (OSError, HTTPException):
-            raise EligibilityError(f"{resource} download transport failed") from None
         self.check_deadline()
         if len(raw) > maximum:
             label = "archive" if resource == "trusted artifact" else "data"
@@ -819,31 +862,42 @@ class ReceiptObservation:
     outcome: str = "unknown"
 
 
-def run_artifact(
-    api: GitHub,
-    run_id: int,
+def complete_artifact_inventory(listing: dict[str, Any]) -> list[dict[str, Any]]:
+    entries = listing.get("artifacts")
+    if (
+        not isinstance(entries, list)
+        or type(listing.get("total_count")) is not int
+        or listing["total_count"] != len(entries)
+        or len(entries) > 100
+    ):
+        raise EligibilityError("receipt artifact listing is incomplete")
+    identifiers: set[int] = set()
+    for entry in entries:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("name"), str)
+            or not entry["name"]
+            or type(entry.get("id")) is not int
+            or entry["id"] < 1
+            or entry["id"] in identifiers
+        ):
+            raise EligibilityError("receipt artifact listing has ambiguous identities")
+        identifiers.add(entry["id"])
+    return entries
+
+
+def state_artifact_entry(
+    artifacts: dict[str, Any],
     *,
-    require_explicit_live_artifact: bool = False,
-    expected_digest: str | None = None,
-    require_digest: bool = False,
-    verify_reported_digest: bool = False,
-    inventory: dict[str, Any] | None = None,
+    require_explicit_live_artifact: bool,
     observation: ReceiptObservation | None = None,
 ) -> dict[str, Any]:
-    artifacts = (
-        inventory
-        if inventory is not None
-        else api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
+    entries = (
+        complete_artifact_inventory(artifacts)
+        if require_explicit_live_artifact
+        else artifacts.get("artifacts", [])
     )
-    if require_explicit_live_artifact and (
-        not isinstance(artifacts.get("artifacts"), list)
-        or any(not isinstance(item, dict) for item in artifacts["artifacts"])
-        or len(artifacts["artifacts"]) > 100
-        or type(artifacts.get("total_count")) is not int
-        or artifacts["total_count"] != len(artifacts["artifacts"])
-    ):
-        raise EligibilityError("merged queue receipt artifact listing is incomplete")
-    matches = [item for item in artifacts.get("artifacts", []) if item.get("name") == ARTIFACT_NAME]
+    matches = [item for item in entries if item.get("name") == ARTIFACT_NAME]
     if len(matches) != 1 or matches[0].get("expired"):
         if observation is not None and len(matches) == 1 and matches[0].get("expired") is True:
             observation.outcome = "expired"
@@ -860,9 +914,37 @@ def run_artifact(
         or not 0 <= item["size_in_bytes"] <= MAX_STATE_BYTES
     ):
         raise EligibilityError("trusted state artifact metadata exceeds its bounds")
+    return item
+
+
+def run_artifact(
+    api: GitHub,
+    run_id: int,
+    *,
+    require_explicit_live_artifact: bool = False,
+    expected_digest: str | None = None,
+    require_digest: bool = False,
+    verify_reported_digest: bool = False,
+    inventory: dict[str, Any] | None = None,
+    observation: ReceiptObservation | None = None,
+    observe_verified_metadata: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    artifacts = (
+        inventory
+        if inventory is not None
+        else api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
+    )
+    item = state_artifact_entry(
+        artifacts,
+        require_explicit_live_artifact=require_explicit_live_artifact,
+        observation=observation,
+    )
+    if observe_verified_metadata is not None and item["size_in_bytes"] <= 0:
+        raise EligibilityError("authenticated archive metadata requires a positive size")
     raw = api.artifact(item["id"])
     if (
         require_digest
+        or observe_verified_metadata is not None
         or expected_digest is not None
         or (verify_reported_digest and "digest" in item)
     ):
@@ -873,6 +955,8 @@ def run_artifact(
             raise EligibilityError(
                 "checkpoint artifact bytes do not match its authenticated digest"
             )
+    if observe_verified_metadata is not None:
+        observe_verified_metadata(item)
     state = decode_artifact(raw)
     api.check_deadline()
     return state
@@ -1532,6 +1616,7 @@ def _wait_for_queue_pr(
             or api.requests >= api.request_limit
         ):
             raise
+        _resolution_observe(queue_readiness="window-expired")
         _resolution_guard("queue-readiness-window-expired", source_pr_number=pending.number)
         raise CandidateComputationPending(
             pending.number,
@@ -1540,6 +1625,7 @@ def _wait_for_queue_pr(
             queue_title=pending.queue_title,
             readiness_window_expired=True,
         ) from error
+    _resolution_observe(queue_readiness="lookup-exhausted")
     raise last_pending
 
 
@@ -1605,6 +1691,8 @@ def _current_queue_candidate(
                 )
                 != 1
             ):
+                if isinstance(pending, CandidateComputationPending):
+                    _resolution_observe(queue_readiness="entry")
                 raise
             identity = _wait_for_queue_pr(api, default_branch, base, nodes, rules, pending)
         source = identity[0]
@@ -1644,6 +1732,7 @@ def _current_queue_candidate(
         raise EligibilityError(
             "queue candidate has no unique source; multi-entry groups unsupported"
         )
+    _resolution_observe(queue_readiness="final-revalidation", matching_count=len(matched))
     for number, identity in identities:
         if (
             _queue_pr_identity(
@@ -1712,6 +1801,8 @@ def merged_queue_completion(
     branch: str,
     now: datetime,
     absent: QueueGroupAbsent,
+    *,
+    listener: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Close only a successfully tested, receipted, exactly merged single-parent group.
 
@@ -1755,6 +1846,7 @@ def merged_queue_completion(
         now,
         expected_base_sha=base,
         require_explicit_live_artifact=True,
+        allow_retained=False,
     )
     if (
         receipt is None
@@ -1787,9 +1879,31 @@ def merged_queue_completion(
         or policy is None
         or file_bytes(api, policy_path, head) != policy
         or caller is None
-        or file_bytes(api, workflow_file(api.repository), head) != caller
     ):
         raise EligibilityError("merged queue caller or policy lacks unchanged exact authority")
+    tested_caller = file_bytes(api, workflow_file(api.repository), head)
+    if tested_caller != caller:
+        if listener is None or tested_caller is None:
+            raise EligibilityError("merged queue caller or policy lacks unchanged exact authority")
+        from .caller_transition import prove
+
+        try:
+            prove(
+                api,
+                source,
+                listener,
+                commit,
+                pr,
+                receipt,
+                implementation,
+                branch,
+                now,
+                absent.rules,
+                {".github/automation.json": manifest, policy_path: policy},
+                (caller, tested_caller),
+            )
+        except (AdmissionError, RecoveryRefused) as error:
+            raise EligibilityError(str(error)) from error
     try:
         reader_shape(caller, implementation)
     except RecoveryRefused as error:
@@ -1884,16 +1998,20 @@ def queue_candidate(
     if current:
         if any(not isinstance(node.get("pullRequest"), dict) for node in current):
             raise EligibilityError("queue entry has no authoritative source PR")
-        return _current_queue_candidate(
-            api,
-            head,
-            default_branch,
-            base,
-            nodes,
-            rules,
-            current,
-            wait_for_pending=wait_for_pending,
-        )
+        try:
+            return _current_queue_candidate(
+                api,
+                head,
+                default_branch,
+                base,
+                nodes,
+                rules,
+                current,
+                wait_for_pending=wait_for_pending,
+            )
+        except CandidateComputationPending as pending:
+            _resolution_pending_binding(current, pending, head)
+            raise
     _resolution_observe("queue-fallback", selected_count=0)
     matching: list[Candidate] = []
     candidate_tree: str | None = None
@@ -1929,6 +2047,8 @@ def queue_candidate(
                 ) from pending
             if target_revision(api, default_branch) != base:
                 raise EligibilityError("queue target branch moved during verification") from pending
+            if isinstance(pending, CandidateComputationPending):
+                _resolution_pending_binding([node], pending, head)
             raise
         if node.get("pullRequest", {}).get("headRefOid") != pr.source_head:
             continue
@@ -2298,7 +2418,9 @@ def evaluate(
     return result
 
 
-def still_current(api: GitHub, candidate: Candidate, default_branch: str) -> bool:
+def still_current(
+    api: GitHub, candidate: Candidate, default_branch: str, *, defer_on_deadline: bool = False
+) -> bool:
     try:
         current = (
             queue_candidate(api, candidate.head, default_branch)
@@ -2306,7 +2428,9 @@ def still_current(api: GitHub, candidate: Candidate, default_branch: str) -> boo
             else pr_candidate(api, candidate.number)
         )
         return current == candidate
-    except EligibilityError:
+    except EligibilityError as error:
+        if defer_on_deadline and isinstance(error, PROOF_TIMEOUTS):
+            raise
         return False
 
 
@@ -2667,6 +2791,7 @@ def rerun_ready(
     recovery_reservations: dict[str, Any] | None = None,
     effect_context: ServiceContext | None = None,
     ordinary_subjects: dict[str, int] | None = None,
+    current_receipt: VerifiedCandidateReceipt | None = None,
 ) -> None:
     """After age eligibility changes, rerun once; never repair or expand a workflow."""
     from .recovery import ordinary_subject, spent_reservation
@@ -2782,7 +2907,16 @@ def rerun_ready(
                 return
         elif not still_current(api, candidate, default_branch):
             return
-        current = api.get(f"actions/runs/{run_id}")
+        if candidate.scope == "pull_request":
+            from .recovery import active_queue_protection
+
+            active_queue_protection(api, default_branch)
+            if effect_context is not None and current_receipt is None:
+                return
+        with api.receipt_budget() if current_receipt is not None else nullcontext():
+            if current_receipt is not None and not live_candidate_receipts(api, current_receipt):
+                return
+            current = api.get(f"actions/runs/{run_id}")
         if not candidate_run(api, current, run_head) or any(
             current.get(key) != run.get(key)
             for key in (
@@ -2801,10 +2935,7 @@ def rerun_ready(
             )
         ):
             return
-        if candidate.scope == "pull_request":
-            from .recovery import active_queue_protection
-
-            active_queue_protection(api, default_branch)
+        api.check_deadline()
         # Reserve the normal path's original run before a possibly ambiguous POST.
         ledger[candidate.head] = run_id
         if candidate.scope == "pull_request" and ordinary_subjects is not None:
@@ -2813,15 +2944,9 @@ def rerun_ready(
         return
 
 
-def prove_ordinary_retry(
-    api: GitHub,
-    run: dict[str, Any],
-    candidate: Candidate,
-    jobs: list[dict[str, Any]],
-    implementation: str,
-) -> bool:
-    from . import fresh_binding, recovery
-
+def exact_original_attempt(api: GitHub, run: dict[str, Any]) -> dict[str, Any]:
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] != 1:
+        raise EligibilityError("exact original CI attempt changed during retry proof")
     exact = api.get(f"actions/runs/{run['id']}/attempts/1")
     for key in (
         "id",
@@ -2837,9 +2962,23 @@ def prove_ordinary_retry(
         "referenced_workflows",
         "repository",
         "head_repository",
+        "created_at",
     ):
         if exact.get(key) != run.get(key):
             raise EligibilityError("exact original CI attempt changed during retry proof")
+    return exact
+
+
+def prove_ordinary_retry(
+    api: GitHub,
+    run: dict[str, Any],
+    candidate: Candidate,
+    jobs: list[dict[str, Any]],
+    implementation: str,
+) -> bool:
+    from . import fresh_binding, recovery
+
+    exact = exact_original_attempt(api, run)
     workflow = api.get(f"actions/workflows/{workflow_file(api.repository).rsplit('/', 1)[1]}")
     if (
         type(exact.get("workflow_id")) is not int
@@ -2869,7 +3008,7 @@ def prove_ordinary_retry(
     return True
 
 
-def report_status(api: GitHub, report: dict[str, Any], run_id: int) -> None:
+def report_status(api: GitHub, report: dict[str, Any], run_id: int) -> object:
     status = report.get("status")
     if not isinstance(status, str):
         raise EligibilityError("dependency policy returned no status")
@@ -2889,7 +3028,7 @@ def report_status(api: GitHub, report: dict[str, Any], run_id: int) -> None:
         from .fresh_binding import status_context
 
         context = status_context(report["fresh_binding"])
-    api.post(
+    return api.post(
         f"statuses/{revision(report.get('candidate_sha'))}",
         {
             "state": state,
@@ -2968,6 +3107,7 @@ def service(
     diagnostics: OperatorObservations | None = None,
 ) -> dict[str, Any]:
     """One serialized trusted service run; policy failure still persists evidence."""
+    api._candidate_archive = None
     now = now or datetime.now(UTC)
     revision(implementation)
     if event_name not in ALLOWED_EVENTS or run_id < 1:
@@ -3006,6 +3146,7 @@ def service(
     with api.observation_budget():
         previous = previous_state(api, implementation, default_branch, now, history=history)
     from .recovery import (
+        RecoveryProofDeferred,
         RecoveryRefused,
         RecoveryRefusedAfterObservation,
         probe_retained,
@@ -3043,7 +3184,7 @@ def service(
     )
     ledger = {} if previous is None else previous["reruns"]
     ordinary_subjects = {} if previous is None else previous.get("ordinary_subjects", {})
-    recoveries = {} if previous is None else previous.get("recoveries", {})
+    recoveries = {} if previous is None else deepcopy(previous.get("recoveries", {}))
     scan = ScheduledScan.restore(previous or {})
     candidates: list[Candidate] = []
     fresh_candidates: list[Binding] = []
@@ -3201,7 +3342,24 @@ def service(
                     ) from absent
                 no_action.append(
                     merged_queue_completion(
-                        api, source, implementation, default_branch, now, absent
+                        api,
+                        source,
+                        implementation,
+                        default_branch,
+                        now,
+                        absent,
+                        listener=current_run
+                        if (
+                            not effect_context.can_effect
+                            and not effect_context.can_prepare
+                            and effect_context.frontier.get("authority") is False
+                            and effect_context.frontier.get("observation_only") is True
+                            and not effect_context.frontier.get("cutover")
+                            and event.get("workflow_run", {}).get("run_attempt")
+                            == source.get("run_attempt")
+                            and event.get("workflow_run", {}).get("head_sha") == head
+                        )
+                        else None,
                     )
                 )
             except QueueTargetMoved as moved:
@@ -3251,6 +3409,8 @@ def service(
                     raise EligibilityError(
                         "candidate CI run is stale relative to the pending PR"
                     ) from pending
+                if source.get("event") == "merge_group":
+                    _resolution_observe(emit=True, outcome="deferred")
                 deferred.append(
                     {
                         "pull_request": pending.number,
@@ -3318,9 +3478,19 @@ def service(
             api.check_scheduled_work()
             errors.append(f"PR {candidate.number}: fresh binding refused: {error}")
 
+    def defer_candidate_proof(message: str) -> None:
+        api.defer_scheduled_work()
+        api.check_scheduled_work(state=dependency_state)
+        errors.append(message)
+
     def evaluate_candidate(candidate: Candidate) -> bool:
         nonlocal dependency_state
         try:
+            before = (
+                observe_receipt_status_page(api, candidate.head)
+                if candidate.scope == "pull_request"
+                else None
+            )
             report = evaluate(api, candidate, dependency_state, now)
             dependency_state = report.pop("state")
             api.check_scheduled_work()
@@ -3357,6 +3527,7 @@ def service(
             )
             publish = True
             receipt_context = None
+            current_receipt = None
             if candidate.scope == "pull_request":
                 receipt_context = ordinary_receipt_context(
                     api,
@@ -3372,7 +3543,14 @@ def service(
                 # it supplies readiness only, never observations or effect authority.
                 api.check_scheduled_work(reserve_requests=32, reserve_seconds=40)
                 observation = None if diagnostics is None else ReceiptObservation()
+                receipt = None
                 try:
+                    if isinstance(before, PROOF_TIMEOUTS):
+                        raise before
+                    if before is None:
+                        raise EligibilityError(
+                            "candidate has no status observation before evaluation"
+                        )
                     with api.receipt_budget():
                         receipt = verified_candidate_receipt(
                             api,
@@ -3387,28 +3565,37 @@ def service(
                             strict_discovery=True,
                             predecessor_run_id=receipt_run_id if ready_receipt else None,
                             ordinary_context=receipt_context,
+                            publication_run_id=run_id,
+                            expected_status_page=before,
                             observation=observation,
                         )
+                    if receipt is not None and (
+                        receipt.report.get("status") != "pass"
+                        or any(receipt.report.get(key) != value for key, value in bindings.items())
+                        or _fedora_receipt_proof(receipt.report) != _fedora_receipt_proof(report)
+                    ):
+                        receipt = None
+                    api.check_scheduled_work(reserve_requests=32, reserve_seconds=40)
+                    publish, current_receipt = confirm_or_publish_candidate_pass(
+                        api, report, run_id, before, receipt
+                    )
+                except PROOF_TIMEOUTS as error:
+                    reports.pop(candidate.head, None)
+                    defer_candidate_proof(f"PR {candidate.number}: receipt proof deferred: {error}")
+                    return False
                 except EligibilityError:
                     api.check_scheduled_work(reserve_requests=32, reserve_seconds=40)
-                    receipt = None
                     publish = False
-                ready_receipt = (
-                    receipt is not None
-                    and receipt.report.get("status") == "pass"
-                    and all(receipt.report.get(key) == value for key, value in bindings.items())
-                    and _fedora_receipt_proof(receipt.report) == _fedora_receipt_proof(report)
-                )
-                receipt_run_id = receipt.run_id if ready_receipt and receipt is not None else run_id
+                ready_receipt = current_receipt is not None
                 if diagnostics is not None and observation is not None:
                     diagnostics.receipts[candidate.head] = (
                         "exact"
                         if ready_receipt
                         else "untrusted"
-                        if receipt is not None
+                        if receipt is not None or observation.outcome == "exact"
                         else observation.outcome
                     )
-            if publish:
+            else:
                 try:
                     api.check_scheduled_work()
                     report_status(api, report, receipt_run_id)
@@ -3416,19 +3603,32 @@ def service(
                     api.check_scheduled_work()
                     reports[candidate.head] = report
                     raise
-            reports[candidate.head] = report
+            if publish:
+                reports[candidate.head] = report
+            else:
+                reports.pop(candidate.head, None)
             if ready_receipt and effect_context.can_effect and candidate.head not in ledger:
-                rerun_ready(
-                    api,
-                    candidate,
-                    ledger,
-                    default_branch,
-                    implementation=implementation,
-                    service_created_at=effect_context.created_at,
-                    recovery_reservations=recoveries,
-                    effect_context=effect_context,
-                    ordinary_subjects=ordinary_subjects,
-                )
+                try:
+                    rerun_ready(
+                        api,
+                        candidate,
+                        ledger,
+                        default_branch,
+                        implementation=implementation,
+                        service_created_at=effect_context.created_at,
+                        recovery_reservations=recoveries,
+                        effect_context=effect_context,
+                        ordinary_subjects=ordinary_subjects,
+                        current_receipt=current_receipt,
+                    )
+                except PROOF_TIMEOUTS as error:
+                    # An ordinary rerun records its charge before invoking the provider.
+                    if candidate.scope != "pull_request" or candidate.head in ledger:
+                        raise
+                    defer_candidate_proof(
+                        f"PR {candidate.number}: final retry proof deferred: {error}"
+                    )
+                    return False
             try:
                 if candidate.head in ledger:
                     return True
@@ -3446,7 +3646,11 @@ def service(
                     now=now,
                     context=effect_context,
                     diagnostics=diagnostics,
+                    current_receipt=current_receipt,
                 )
+            except RecoveryProofDeferred as error:
+                dependency_state = error.dependency_state
+                defer_candidate_proof(f"PR {candidate.number}: older-base proof deferred: {error}")
             except RecoveryRefused as error:
                 if isinstance(error, RecoveryRefusedAfterObservation):
                     dependency_state = error.dependency_state
@@ -3476,6 +3680,10 @@ def service(
                 context=effect_context,
                 original_run_id=original_run_id,
             )
+        except RecoveryProofDeferred as error:
+            dependency_state = error.dependency_state
+            defer_candidate_proof(f"PR {number}: retained-original proof deferred: {error}")
+            return False
         except (EligibilityError, RecoveryRefused) as error:
             api.check_scheduled_work()
             if diagnostics is not None:
@@ -3701,6 +3909,220 @@ class VerifiedCandidateReceipt:
     run_id: int
     run_attempt: int | None = None
     observed_at: datetime | None = None
+    artifact_id: int | None = None
+    status_page: tuple[StatusIdentity, ...] | None = None
+    publisher_identity: tuple[object, ...] | None = None
+    artifact_identity: tuple[object, ...] | None = None
+
+
+@dataclass(frozen=True)
+class StatusIdentity:
+    identifier: int
+    context: str
+    state: str
+    target: str | None
+    creator: str
+    created_at: datetime
+
+
+def canonical_status_context(value: object) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable():
+        raise EligibilityError("candidate status context is ambiguous")
+    return value.casefold()
+
+
+def receipt_status_page(
+    statuses: list[dict[str, Any]],
+) -> tuple[StatusIdentity, ...]:
+    """Record the ordered provider identities that a positive write must preserve."""
+    result: list[StatusIdentity] = []
+    identifiers: set[int] = set()
+    if len(statuses) > 100:
+        raise EligibilityError("candidate status inventory exceeds its bound")
+    for row in statuses:
+        if not isinstance(row, dict):
+            raise EligibilityError("candidate status inventory is malformed")
+        identifier, state, target = row.get("id"), row.get("state"), row.get("target_url")
+        context = row.get("context")
+        if not isinstance(context, str):
+            raise EligibilityError("candidate status context is ambiguous")
+        canonical_status_context(context)
+        creator = row.get("creator")
+        login = creator.get("login") if isinstance(creator, dict) else None
+        if (
+            type(identifier) is not int
+            or identifier < 1
+            or identifier in identifiers
+            or state not in ("success", "pending", "failure", "error")
+            or (target is not None and not isinstance(target, str))
+            or not isinstance(login, str)
+            or not login
+        ):
+            raise EligibilityError("candidate status identity is malformed or duplicated")
+        created_at = utc(row.get("created_at"))
+        if result and result[-1].created_at < created_at:
+            raise EligibilityError("candidate status chronology disagrees with provider ordering")
+        result.append(StatusIdentity(identifier, context, state, target, login, created_at))
+        identifiers.add(identifier)
+    return tuple(result)
+
+
+type ReceiptStatusSnapshot = (
+    tuple[StatusIdentity, ...] | ProofDeadline | ClippedSocketTimeout | None
+)
+
+
+def observe_receipt_status_page(api: GitHub, head: str) -> ReceiptStatusSnapshot:
+    """Hold a typed timeout until evaluation decides whether a pass needs the page."""
+    try:
+        with api.receipt_budget():
+            return receipt_status_page(api.items(f"commits/{head}/statuses?per_page=100"))
+    except PROOF_TIMEOUTS as error:
+        return error
+    except EligibilityError:
+        return None
+
+
+def confirm_or_publish_candidate_pass(
+    api: GitHub,
+    report: dict[str, Any],
+    service_run: int,
+    before: tuple[StatusIdentity, ...],
+    receipt: VerifiedCandidateReceipt | None,
+) -> tuple[bool, VerifiedCandidateReceipt | None]:
+    """Keep a visible completed pass or publish independent evaluated evidence."""
+    head = revision(report.get("candidate_sha"))
+    context = report.get("ordinary_receipt_context", STATUS_CONTEXT)
+    scope = canonical_status_context(context)
+    path = f"commits/{head}/statuses?per_page=100"
+    first = next((row for row in before if row.context.casefold() == scope), None)
+    with api.receipt_budget():
+        if receipt_status_page(api.items(path)) != before:
+            return False, None
+        if (
+            receipt is not None
+            and first is not None
+            and status_names_pass(api, first, context, receipt.run_id)
+            and receipt.status_page == before
+        ):
+            return True, replace(receipt, status_page=before)
+        # A new status always points to the new report. Reposting an earlier
+        # completed URL could let a waiter read it across an unobservable race.
+        created = report_status(api, report, service_run)
+        if not isinstance(created, dict):
+            return False, None
+        (identity,) = receipt_status_page([created])
+        after = receipt_status_page(api.items(path))
+        if (
+            not after
+            or after[0] != identity
+            or not status_names_pass(api, identity, context, service_run)
+            or after[1:] != before[:99]
+            or any(row.identifier == identity.identifier for row in before)
+        ):
+            return False, None
+        return True, None
+
+
+def receipt_publisher_identity(run: dict[str, Any]) -> tuple[object, ...]:
+    repository = run.get("repository")
+    return (
+        run.get("id"),
+        run.get("run_attempt"),
+        run.get("workflow_id"),
+        run.get("path"),
+        run.get("head_sha"),
+        run.get("head_branch"),
+        run.get("event"),
+        run.get("created_at"),
+        run.get("updated_at"),
+        service_revision(run),
+        repository.get("full_name") if isinstance(repository, dict) else None,
+        repository.get("id") if isinstance(repository, dict) else None,
+    )
+
+
+def status_names_pass(api: GitHub, status: StatusIdentity, context: str, run_id: int) -> bool:
+    return (
+        status.context == context
+        and status.state == "success"
+        and status.target == f"https://github.com/{api.repository}/actions/runs/{run_id}"
+        and status.creator == "github-actions[bot]"
+    )
+
+
+def live_candidate_receipts(api: GitHub, *receipts: VerifiedCandidateReceipt) -> bool:
+    """Recheck metadata for all roles before reading any role's status page."""
+    try:
+        metadata = {}
+        for receipt in receipts:
+            if receipt.status_page is None or receipt.artifact_identity is None:
+                return False
+            if receipt.run_id not in metadata:
+                run = api.get(f"actions/runs/{receipt.run_id}")
+                if (
+                    type(run.get("id")) is not int
+                    or type(run.get("run_attempt")) is not int
+                    or (run.get("status"), run.get("conclusion")) != ("completed", "success")
+                ):
+                    return False
+                entry = state_artifact_entry(
+                    api.get(f"actions/runs/{receipt.run_id}/artifacts?per_page=100"),
+                    require_explicit_live_artifact=True,
+                )
+                metadata[receipt.run_id] = (
+                    receipt_publisher_identity(run),
+                    (entry["id"], entry["size_in_bytes"], entry.get("digest")),
+                )
+            if metadata[receipt.run_id] != (
+                receipt.publisher_identity,
+                receipt.artifact_identity,
+            ):
+                return False
+        for receipt in receipts:
+            head = revision(receipt.report.get("candidate_sha"))
+            context = receipt.report.get("ordinary_receipt_context", STATUS_CONTEXT)
+            scope = canonical_status_context(context)
+            page = receipt_status_page(api.items(f"commits/{head}/statuses?per_page=100"))
+            first = next((row for row in page if row.context.casefold() == scope), None)
+            if (
+                page != receipt.status_page
+                or first is None
+                or not status_names_pass(api, first, context, receipt.run_id)
+            ):
+                return False
+        return bool(receipts)
+    except PROOF_TIMEOUTS:
+        raise
+    except EligibilityError:
+        return False
+
+
+def candidate_status_link(repository: str, status: dict[str, Any]) -> tuple[int, str]:
+    target = status.get("target_url")
+    match = (
+        re.fullmatch(
+            rf"https://github\.com/{re.escape(repository)}/actions/runs/([1-9][0-9]{{0,19}})",
+            target,
+        )
+        if isinstance(target, str)
+        else None
+    )
+    creator = status.get("creator")
+    if not match or not isinstance(creator, dict) or creator.get("login") != "github-actions[bot]":
+        raise EligibilityError("candidate status has no exact trusted receipt link")
+    state = status.get("state")
+    if state not in ("success", "pending", "failure"):
+        raise EligibilityError("candidate status state is unsupported")
+    return int(match[1]), state
+
+
+def check_status_publisher_chronology(identity: StatusIdentity, run: dict[str, Any]) -> None:
+    opened = utc(run.get("created_at"))
+    if opened > identity.created_at:
+        raise EligibilityError("candidate status predates its claimed publisher")
+    if run.get("status") == "completed" and utc(run.get("updated_at")) < opened:
+        raise EligibilityError("candidate publisher completion predates its creation")
 
 
 def verified_candidate_receipt(
@@ -3715,10 +4137,15 @@ def verified_candidate_receipt(
     require_exact_attempt: bool = False,
     expected_binding: dict[str, Any] | None = None,
     allow_incomplete_pass_fallback: bool = False,
+    allow_retained: bool = True,
+    require_queue_scope: bool = False,
     strict_discovery: bool = False,
     predecessor_run_id: int | None = None,
     ordinary_context: str | None = None,
+    publication_run_id: int | None = None,
+    expected_status_page: tuple[StatusIdentity, ...] | None = None,
     observation: ReceiptObservation | None = None,
+    verify_archive: Callable[[dict[str, Any], dict[str, Any], datetime], None] | None = None,
 ) -> VerifiedCandidateReceipt | None:
     """Accept an exact SHA/base/implementation report from a completed trusted run."""
     revision(expected_base_sha)
@@ -3728,14 +4155,47 @@ def verified_candidate_receipt(
 
         validate_descriptor(expected_binding, now=now)
         context = status_context(expected_binding)
+    scope = canonical_status_context(context)
+    if publication_run_id is not None and expected_status_page is None:
+        raise EligibilityError("candidate publication has no prior status observation")
     statuses = api.items(f"commits/{head}/statuses?per_page=100")
+    # A queue receipt or a fresh descriptor cannot consume historical evidence.
+    page_received_at = (
+        datetime.now(UTC)
+        if allow_retained and expected_binding is None and expected_status_page is None
+        else None
+    )
     if observation is not None and len(statuses) < 100:
         observation.outcome = "missing"
-    unavailable: set[int] = set()
+    cutoff = now.replace(microsecond=0)
+    if expected_status_page is not None and receipt_status_page(statuses) != expected_status_page:
+        raise EligibilityError("candidate status inventory changed during evaluation")
+    if expected_status_page is not None and publication_run_id is not None:
+        for row, identity in zip(statuses, expected_status_page, strict=True):
+            if identity.context.casefold() != scope:
+                continue
+            linked_run, state = candidate_status_link(api.repository, row)
+            if (
+                linked_run == publication_run_id
+                or identity.created_at > cutoff
+                or (state != "success" and identity.created_at == cutoff)
+            ):
+                raise EligibilityError("candidate status lacks older scoped chronology")
+    unavailable: dict[int, dict[str, Any]] = {}
+    unchecked_publishers: list[tuple[int, dict[str, Any]]] = []
+
+    def check_publisher(index: int, identity: StatusIdentity | None, run: dict[str, Any]) -> None:
+        if identity is None:
+            unchecked_publishers.append((index, run))
+        else:
+            check_status_publisher_chronology(identity, run)
+
+    stale_archive_status = None
     sources: list[tuple[object, int | None]] = [(status, None) for status in statuses[:100]]
     if predecessor_run_id is not None and len(statuses) < 100:
         sources.append((None, predecessor_run_id))
-    for status, predecessor in sources:
+    for index, (status, predecessor) in enumerate(sources):
+        identity = None
         if predecessor is not None:
             run_id, status_state = predecessor, "success"
         else:
@@ -3745,52 +4205,74 @@ def verified_candidate_receipt(
                 if strict_discovery:
                     raise EligibilityError("candidate status inventory is malformed")
                 return None
-            if status.get("context") != context:
+            status_context_value = status.get("context")
+            if expected_binding is not None:
+                if status_context_value != context:
+                    continue
+            elif canonical_status_context(status_context_value) != scope:
                 continue
-            target = status.get("target_url", "")
-            match = (
-                re.fullmatch(
-                    rf"https://github\.com/{re.escape(api.repository)}/actions/runs/([1-9][0-9]{{0,19}})",
-                    target,
-                )
-                if isinstance(target, str)
-                else None
-            )
-            creator = status.get("creator")
-            if (
-                not match
-                or not isinstance(creator, dict)
-                or creator.get("login") != "github-actions[bot]"
-            ):
+            try:
+                run_id, status_state = candidate_status_link(api.repository, status)
+            except EligibilityError:
                 if observation is not None:
                     observation.outcome = "untrusted"
                 if strict_discovery:
-                    raise EligibilityError("candidate status has no exact trusted receipt link")
+                    raise
                 return None
-            status_state = status.get("state")
-            if status_state not in ("success", "pending", "failure"):
-                if observation is not None:
-                    observation.outcome = "untrusted"
-                if strict_discovery:
-                    raise EligibilityError("candidate status state is unsupported")
-                return None
-            run_id = int(match[1])
+            if expected_status_page is not None:
+                identity = expected_status_page[index]
+        if publication_run_id == run_id:
+            raise EligibilityError("candidate status identifies the executing service")
         if run_id in unavailable and status_state == "success":
+            if predecessor is None:
+                check_publisher(index, identity, unavailable[run_id])
             continue
+        if (
+            strict_discovery
+            and publication_run_id is not None
+            and stale_archive_status is not None
+            and expected_status_page is not None
+            and api.request_limit - api.requests < 3
+        ):
+            # A complete publisher needs its run, protected ancestry and archive
+            # inventory. Stop before a new lookup only if the visible remainder
+            # contains no hold, failure or unknown status link in this context.
+            for remaining in expected_status_page[index:]:
+                if remaining.context.casefold() == scope:
+                    if remaining.created_at > stale_archive_status or remaining.state != "success":
+                        raise EligibilityError("candidate receipt investigation is incomplete")
+            api.check_deadline()
+            return None
         if observation is not None and observation.outcome not in {"expired", "publishing"}:
             observation.outcome = "untrusted"
         run = api.get(f"actions/runs/{run_id}")
-        if (
-            type(run.get("id")) is not int
-            or run["id"] != run_id
-            or not isinstance(run.get("repository"), dict)
-            or not trusted_run(api, run, implementation, default_branch, require_success=False)
-        ):
+        if type(run.get("id")) is not int or run["id"] != run_id:
+            if publication_run_id is not None:
+                raise EligibilityError("candidate status publisher identity is ambiguous")
             return None
+        trusted = trusted_run(api, run, implementation, default_branch, require_success=False)
+        if not trusted:
+            if publication_run_id is not None and not trusted_run(
+                api,
+                run,
+                implementation,
+                default_branch,
+                require_success=False,
+                allow_ancestor_observations=True,
+            ):
+                raise EligibilityError("candidate status publisher is not authenticated")
+            if publication_run_id is None:
+                return None
+        if predecessor is None:
+            check_publisher(index, identity, run)
         if strict_discovery and status_state != "success":
+            if publication_run_id is not None and run.get("status") != "completed":
+                raise EligibilityError("candidate hold or failure publisher is still active")
             # Publishing a new independent pass is safe here. Reusing an old
             # pass is not, even if the latest hold/failure artifact is gone.
             return None
+        if not trusted:
+            return None  # An authenticated older pin cannot supply the current receipt.
         if (run.get("status"), run.get("conclusion")) != ("completed", "success"):
             # A pass posted before its service finished has no receipt authority.
             # Keep looking for the previously completed report in this context.
@@ -3812,40 +4294,54 @@ def verified_candidate_receipt(
             ):
                 if observation is not None and run.get("status") != "completed":
                     observation.outcome = "publishing"
-                unavailable.add(run_id)
+                unavailable[run_id] = run
                 continue
             return None
         artifacts = None
+        artifact_identity = None
+        publisher = receipt_publisher_identity(run)
         if strict_discovery:
             artifacts = api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
-            entries = artifacts.get("artifacts")
-            if (
-                not isinstance(entries, list)
-                or type(artifacts.get("total_count")) is not int
-                or len(entries) != artifacts["total_count"]
-                or len(entries) > 100
-                or not all(isinstance(item, dict) for item in entries)
-            ):
-                raise EligibilityError("candidate receipt inventory is incomplete")
+            entries = complete_artifact_inventory(artifacts)
             matching = [item for item in entries if item.get("name") == ARTIFACT_NAME]
             if not matching or (len(matching) == 1 and matching[0].get("expired") is True):
                 if observation is not None:
                     observation.outcome = "expired" if matching else "missing"
-                unavailable.add(run_id)
+                unavailable[run_id] = run
+                if identity is not None and publication_run_id is not None:
+                    stale_archive_status = identity.created_at
                 continue
-        payload = validate_state(
-            run_artifact(
-                api,
-                run_id,
-                require_explicit_live_artifact=require_explicit_live_artifact,
-                inventory=artifacts,
-                observation=observation,
-            ),
-            repository=api.repository,
-            run_id=run_id,
-            implementation=implementation,
-            now=now,
-        )
+            entry = state_artifact_entry(artifacts, require_explicit_live_artifact=True)
+            artifact_identity = (entry["id"], entry["size_in_bytes"], entry.get("digest"))
+        # A single publisher can carry both graphs. Reread live inventory for
+        # each role, and reuse only identical verified archive bytes in this actor.
+        cache_key = (publisher, artifact_identity, implementation, now)
+        # A decoded payload cannot attest the digest and actual live listing row.
+        cacheable = artifact_identity is not None and verify_archive is None
+        cached = api._candidate_archive if cacheable else None
+        archive_rows: list[dict[str, Any]] = []
+        if cached is not None and cached[0] == cache_key:
+            payload = cached[1]
+        else:
+            payload = validate_state(
+                run_artifact(
+                    api,
+                    run_id,
+                    require_explicit_live_artifact=require_explicit_live_artifact,
+                    verify_reported_digest=strict_discovery,
+                    inventory=artifacts,
+                    observation=observation,
+                    observe_verified_metadata=archive_rows.append
+                    if verify_archive is not None
+                    else None,
+                ),
+                repository=api.repository,
+                run_id=run_id,
+                implementation=implementation,
+                now=now,
+            )
+            if cacheable:
+                api._candidate_archive = (cache_key, payload)
         if "run_attempt" in payload and payload["run_attempt"] != run.get("run_attempt"):
             return None
         if (require_exact_attempt or expected_binding is not None) and (
@@ -3859,6 +4355,19 @@ def verified_candidate_receipt(
             not isinstance(report, dict)
             or report.get("candidate_sha") != head
             or report.get("base_sha") != expected_base_sha
+        ):
+            return None
+        if require_queue_scope and (
+            report.get("scope") != "merge_group"
+            or any(
+                marker in report
+                for marker in (
+                    "evidence_kind",
+                    "protected_queue_required",
+                    "fresh_binding",
+                    "ordinary_receipt_context",
+                )
+            )
         ):
             return None
         result = report.get("status")
@@ -3876,8 +4385,56 @@ def verified_candidate_receipt(
             return None
         if report.get("ordinary_receipt_context") != ordinary_context:
             return None
+        observed = utc(payload["observed_at"])
+        status_page = expected_status_page
+        if status_state == "success" and (
+            "evidence_kind" in report or report.get("protected_queue_required") is True
+        ):
+            # Retained passes require proof for the selected status and every
+            # scoped publisher passed over on this same read.
+            if not allow_retained or expected_binding is not None or predecessor is not None:
+                return None
+            if status_page is None:
+                assert page_received_at is not None
+                status_page = receipt_status_page(statuses)
+                for position, publisher_run in unchecked_publishers:
+                    visited = status_page[position]
+                    if visited.created_at > page_received_at:
+                        raise EligibilityError(
+                            "retained receipt status was created after page receipt"
+                        )
+                    check_status_publisher_chronology(visited, publisher_run)
+            identity = status_page[index]
+        if identity is not None and status_page is not None:
+            opened = utc(run.get("created_at"))
+            completed = utc(run.get("updated_at"))
+            if (
+                not opened <= observed <= completed
+                or observed > now
+                or identity.created_at < opened
+                or identity.created_at < observed.replace(microsecond=0)
+            ):
+                raise EligibilityError("candidate receipt archive has inconsistent chronology")
+            if status_state == "success" and any(
+                row.context.casefold() == scope
+                and row.state != "success"
+                and row.created_at >= observed.replace(microsecond=0)
+                for row in status_page[index + 1 :]
+            ):
+                raise EligibilityError("candidate pass does not supersede a competing status")
+        if verify_archive is not None:
+            if len(archive_rows) != 1:
+                raise EligibilityError("candidate receipt lacks exact verified archive metadata")
+            verify_archive(run, archive_rows[0], observed)
         receipt = VerifiedCandidateReceipt(
-            report, run_id, run.get("run_attempt"), utc(payload["observed_at"])
+            deepcopy(report) if artifact_identity is not None else report,
+            run_id,
+            run.get("run_attempt"),
+            observed,
+            artifact_identity[0] if artifact_identity is not None else None,
+            status_page,
+            publisher,
+            artifact_identity,
         )
         api.check_deadline()
         if observation is not None:
@@ -3899,6 +4456,8 @@ def candidate_receipt(
     require_explicit_live_artifact: bool = False,
     expected_binding: dict[str, Any] | None = None,
     allow_incomplete_pass_fallback: bool = False,
+    allow_retained: bool = True,
+    require_queue_scope: bool = False,
     observe: Callable[[VerifiedCandidateReceipt], None] | None = None,
     ordinary_context: str | None = None,
     observation: ReceiptObservation | None = None,
@@ -3916,6 +4475,8 @@ def candidate_receipt(
         require_exact_attempt=observe is not None or ordinary_context is not None,
         expected_binding=expected_binding,
         allow_incomplete_pass_fallback=allow_incomplete_pass_fallback,
+        allow_retained=allow_retained,
+        require_queue_scope=require_queue_scope,
         ordinary_context=ordinary_context,
         observation=observation,
     )
@@ -3936,6 +4497,7 @@ def wait_for_candidate(
     expected_binding: dict[str, Any] | None = None,
     observe: Callable[[VerifiedCandidateReceipt], None] | None = None,
     ordinary_context: str | None = None,
+    require_queue_scope: bool = False,
     deadline: float | None = None,
     observation: ReceiptObservation | None = None,
 ) -> dict[str, Any]:
@@ -3971,6 +4533,8 @@ def wait_for_candidate(
                     or observe is not None,
                     expected_binding=expected_binding,
                     allow_incomplete_pass_fallback=True,
+                    allow_retained=not require_queue_scope,
+                    require_queue_scope=require_queue_scope,
                     observe=observe,
                     ordinary_context=ordinary_context,
                     observation=probe,
@@ -4601,6 +5165,10 @@ def hosted_ordinary_context(api: GitHub, head: str, base: str, implementation: s
 
 
 def main(argv: list[str] | None = None) -> int:
+    hosted_queue = (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_EVENT_NAME") == "merge_group"
+    )
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
     capability = subcommands.add_parser("reader-contract")
@@ -4619,7 +5187,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             child.add_argument("--candidate-sha", required=True)
             child.add_argument("--expected-base-sha", required=True)
-            child.add_argument("--timeout", type=int, default=90)
+            child.add_argument("--timeout", type=int, default=120 if hosted_queue else 90)
     options = parser.parse_args(argv)
     try:
         if options.command == "reader-contract":
@@ -4676,6 +5244,7 @@ def main(argv: list[str] | None = None) -> int:
                     and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
                     else None,
                     ordinary_context=receipt_context,
+                    require_queue_scope=hosted_queue,
                     deadline=deadline,
                     observation=observation if options.summary else None,
                 )

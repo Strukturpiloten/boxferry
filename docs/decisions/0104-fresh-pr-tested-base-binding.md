@@ -164,3 +164,20 @@ receipt and successful genuine Required CI followed by independently fresh
 protected-queue validation remain separate required evidence. The advisory fixes
 for ComposeLens #239 and QuadletLens #197 remain separate blockers to using those
 PRs as successful hosted acceptance.
+
+## Read-only age and continuation evidence
+
+The first-attempt immutable fresh waiter can provide a distinct causal age
+marker when it consumes an authenticated exact waiting report. The immutable
+Source plan records the full exact selection and the supplemental native
+selector. Trusted observers can authenticate an original PodmanLens failed
+attempt, including a versioned independent gate proof validated from actual
+delivered needs and receipts, and independently verify a later mature passing receipt for the same
+X/B/H/C graph. The original job and continued attempt have separate proof
+roles. The original descriptor and locator remain scoped to attempt 1.
+
+The internal continuation verifier requires a positive exact #629 grant and
+provider dispatch attribution from a separate trusted adapter. The hosted
+workflows and source action still refuse a stale-event attempt 2. Retained
+proof after B moves remains a separate #613 stage. See the [caller and evidence
+contract](../development/fresh-pr-binding.md#fresh-age-evidence-and-inactive-continuation).

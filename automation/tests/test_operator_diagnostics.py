@@ -183,7 +183,9 @@ class OperatorDiagnostics(unittest.TestCase):
             }
         ]
         api.responses["actions/runs/10/artifacts?per_page=100"] = {
-            "artifacts": [{"name": core.ARTIFACT_NAME, "expired": True}],
+            "artifacts": [
+                {"id": 9, "name": core.ARTIFACT_NAME, "expired": True, "size_in_bytes": 64}
+            ],
             "total_count": 1,
         }
         observation = core.ReceiptObservation()

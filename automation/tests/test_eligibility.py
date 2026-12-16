@@ -16,6 +16,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from http.client import IncompleteRead
+from itertools import count
 from pathlib import Path
 from typing import Any, Protocol
 from unittest.mock import MagicMock, patch
@@ -93,6 +94,8 @@ class API(subject.GitHub):
         self.graph: dict[str, Any] = {}
         self.requested: list[tuple[str, str]] = []
         self.read_paths: list[str] = []
+        self.status_ids = count(1)
+        self.status_clock = NOW
 
     def get(self, suffix: str) -> dict[str, Any]:
         self.read_paths.append(suffix)
@@ -102,6 +105,7 @@ class API(subject.GitHub):
         result = deepcopy(value)
         if "event" in result:
             result.setdefault("created_at", "2026-11-01T12:00:00Z")
+            result.setdefault("updated_at", self.status_clock.isoformat())
         for run in result.get("workflow_runs", []):
             run.setdefault("created_at", "2026-11-01T12:00:00Z")
         return result
@@ -112,10 +116,28 @@ class API(subject.GitHub):
             return []
         if not isinstance(value, list):
             raise subject.MissingResource(suffix)
-        return deepcopy(value)
+        if suffix.startswith("commits/") and "/statuses?" in suffix:
+            for row in value[:100]:
+                if isinstance(row, dict) and "id" not in row:
+                    row["id"] = next(self.status_ids)
+                if isinstance(row, dict):
+                    row.setdefault("created_at", self.status_clock.isoformat())
+        return deepcopy(value[:100] if "/statuses?" in suffix else value)
 
-    def post(self, suffix: str, data: dict[str, Any]) -> None:
+    def post(self, suffix: str, data: dict[str, Any]) -> object:
         self.posted.append((suffix, deepcopy(data)))
+        if suffix.startswith("statuses/"):
+            head = suffix.removeprefix("statuses/")
+            path = f"commits/{head}/statuses?per_page=100"
+            status = {
+                **data,
+                "creator": {"login": "github-actions[bot]"},
+                "id": next(self.status_ids),
+                "created_at": self.status_clock.isoformat(),
+            }
+            self.responses.setdefault(path, []).insert(0, status)
+            return deepcopy(status)
+        return None
 
     def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
         self.requested.append((method, path))
@@ -549,6 +571,16 @@ class EligibilityTests(unittest.TestCase):
             ],
         }
         self.api.archives[100] = zip_state(value or state_payload())
+
+    def visible_pass(self, head: str, run_id: int) -> None:
+        self.api.responses[f"commits/{head}/statuses?per_page=100"] = [
+            {
+                "context": subject.STATUS_CONTEXT,
+                "state": "success",
+                "target_url": f"https://github.com/{self.api.repository}/actions/runs/{run_id}",
+                "creator": {"login": "github-actions[bot]"},
+            }
+        ]
 
     def test_historical_default_branch_state_survives_main_advancement(self) -> None:
         self.assertTrue(subject.trusted_run(self.api, run_metadata(), IMPLEMENTATION, "main"))
@@ -1879,6 +1911,8 @@ class EligibilityTests(unittest.TestCase):
         ):
             with self.subTest(diagnostic=diagnostic):
                 self.api.posted.clear()
+                self.visible_pass(HEAD, 10)
+                self.visible_pass(other_head, 10)
                 signed_response = MagicMock()
                 read = signed_response.__enter__.return_value.read
                 read.side_effect = read_error
@@ -2023,6 +2057,214 @@ class EligibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(subject.EligibilityError, "not valid JSON"):
                 recovery.hint_artifact(api, ci_run())
 
+    def test_publication_budget_stop_requires_stale_archive_and_safe_tail(self) -> None:
+        for case in (
+            "absent",
+            "expired",
+            "unidentified-expired",
+            "pending-tail",
+            "failed-tail",
+            "newer-tail",
+            "bad-link-tail",
+            "incomplete-list",
+            "transport",
+            "live-archive",
+            "only-active",
+        ):
+            with self.subTest(case=case):
+                api = subject.GitHub(REPOSITORY, "fixture-token")
+                links = [
+                    {
+                        "id": index,
+                        "created_at": (NOW - timedelta(seconds=index)).isoformat(),
+                        "context": subject.STATUS_CONTEXT,
+                        "state": "success",
+                        "creator": {"login": "github-actions[bot]"},
+                        "target_url": f"https://github.com/{REPOSITORY}/actions/runs/{run_id}",
+                    }
+                    for index, run_id in enumerate(range(18, 11, -1), 1)
+                ]
+                responses: dict[str, Any] = {
+                    f"commits/{HEAD}/statuses?per_page=100": links,
+                    f"compare/{BASE}...main": {"status": "ahead"},
+                }
+                for run_id in range(18, 11, -1):
+                    run = run_metadata(run_id)
+                    run.update(created_at="2026-11-01T12:00:00Z", updated_at=NOW.isoformat())
+                    if case == "only-active":
+                        run.update(status="in_progress", conclusion=None)
+                    responses[f"actions/runs/{run_id}"] = run
+                    entries: list[dict[str, Any]] = []
+                    if case in ("expired", "unidentified-expired"):
+                        entries = [{"name": subject.ARTIFACT_NAME, "expired": True}]
+                        if case == "expired":
+                            entries[0]["id"] = run_id
+                    if case == "live-archive" and run_id == 17:
+                        entries = [
+                            {
+                                "name": subject.ARTIFACT_NAME,
+                                "expired": False,
+                                "id": 99,
+                                "size_in_bytes": 200,
+                            }
+                        ]
+                    responses[f"actions/runs/{run_id}/artifacts?per_page=100"] = {
+                        "total_count": len(entries),
+                        "artifacts": entries,
+                    }
+                if case in ("pending-tail", "failed-tail"):
+                    links[-1]["state"] = "pending" if case == "pending-tail" else "failure"
+                elif case == "newer-tail":
+                    links[-1]["target_url"] = f"https://github.com/{REPOSITORY}/actions/runs/50"
+                elif case == "bad-link-tail":
+                    links[-1]["target_url"] = "https://elsewhere.invalid/actions/runs/12"
+                elif case == "incomplete-list":
+                    responses["actions/runs/17/artifacts?per_page=100"]["total_count"] = 1
+                opener = MagicMock()
+
+                def response(
+                    request: Request,
+                    timeout: float,
+                    *,
+                    fault: str = case,
+                    rows: dict[str, Any] = responses,
+                ) -> io.BytesIO:
+                    self.assertLessEqual(timeout, 10)
+                    path = request.full_url.split(f"/repos/{REPOSITORY}/", 1)[1]
+                    if fault == "transport" and path == "actions/runs/17":
+                        raise HTTPError(request.full_url, 503, "fixture outage", Message(), None)
+                    if path == "actions/artifacts/99/zip":
+                        return io.BytesIO(b"invalid archive")
+                    return io.BytesIO(json.dumps(rows[path]).encode())
+
+                opener.open.side_effect = response
+
+                def discover(
+                    client: subject.GitHub, *, listed: list[dict[str, Any]] = links
+                ) -> subject.VerifiedCandidateReceipt | None:
+                    with client.receipt_budget():
+                        return subject.verified_candidate_receipt(
+                            client,
+                            HEAD,
+                            IMPLEMENTATION,
+                            "main",
+                            NOW,
+                            expected_base_sha=BASE,
+                            require_explicit_live_artifact=True,
+                            require_exact_attempt=True,
+                            allow_incomplete_pass_fallback=True,
+                            strict_discovery=True,
+                            publication_run_id=50,
+                            expected_status_page=subject.receipt_status_page(listed),
+                        )
+
+                with patch.object(subject, "build_opener", return_value=opener):
+                    if case in ("absent", "expired"):
+                        self.assertIsNone(discover(api))
+                        self.assertEqual(api.requests, 10)
+                    else:
+                        with self.assertRaises(subject.EligibilityError):
+                            discover(api)
+                    self.assertEqual(api.requests, opener.open.call_count)
+                    self.assertLessEqual(api.requests, 12)
+
+    def test_stale_status_chain_publishes_receipt_without_same_visit_retry(self) -> None:
+        statuses = f"commits/{HEAD}/statuses?per_page=100"
+        self.api.responses[statuses] = []
+        for run_id in range(18, 12, -1):
+            self.api.responses[f"actions/runs/{run_id}"] = run_metadata(run_id)
+            self.api.responses[f"actions/runs/{run_id}/artifacts?per_page=100"] = {
+                "total_count": 0,
+                "artifacts": [],
+            }
+            self.api.responses[statuses].append(
+                {
+                    "context": subject.STATUS_CONTEXT,
+                    "state": "success",
+                    "creator": {"login": "github-actions[bot]"},
+                    "target_url": f"https://github.com/{REPOSITORY}/actions/runs/{run_id}",
+                }
+            )
+        self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
+            {"number": 17}
+        ]
+        self.api.responses["actions/workflows/ci.yml/runs?event=merge_group&per_page=20"] = {
+            "workflow_runs": []
+        }
+        self.api.responses["actions/runs/20"] = {
+            **run_metadata(20),
+            "status": "in_progress",
+            "conclusion": None,
+        }
+        report = {
+            "status": "pass",
+            "candidate_sha": HEAD,
+            "base_sha": BASE,
+            "source_head_sha": SOURCE,
+            "scope": "pull_request",
+            "pull_request": 17,
+            "state": {"schema_version": 1, "first_seen": {}},
+        }
+        get, items, post = self.api.get, self.api.items, self.api.post
+
+        def metered_get(path: str) -> dict[str, Any]:
+            self.api._charge_request()
+            return get(path)
+
+        def metered_items(path: str) -> list[dict[str, Any]]:
+            self.api._charge_request()
+            return items(path)
+
+        def publish(path: str, data: dict[str, Any]) -> object:
+            self.api._charge_request()
+            return post(path, data)
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(self.api, "get", side_effect=metered_get),
+            patch.object(self.api, "items", side_effect=metered_items),
+            patch.object(self.api, "post", side_effect=publish),
+            patch.object(subject, "previous_state", return_value=None),
+            patch.object(subject, "evaluate", side_effect=lambda *args: deepcopy(report)),
+            patch.object(subject, "rerun_ready") as retry,
+        ):
+            checkpoint = subject.service(
+                self.api,
+                event_name="schedule",
+                event={},
+                implementation=IMPLEMENTATION,
+                run_id=20,
+                output=Path(temporary) / subject.STATE_FILE,
+                now=NOW,
+            )
+            retry.assert_not_called()
+        self.assertEqual(len(self.api.posted), 1)
+        self.assertTrue(self.api.posted[0][1]["target_url"].endswith("/20"))
+        self.assertIsNone(
+            subject.candidate_receipt(
+                self.api, HEAD, IMPLEMENTATION, "main", NOW, expected_base_sha=BASE
+            )
+        )
+        self.api.responses["actions/runs/20"].update(status="completed", conclusion="success")
+        self.install_artifact(checkpoint)
+        self.api.responses["actions/runs/20/artifacts?per_page=100"] = {
+            "total_count": 1,
+            "artifacts": [
+                {
+                    "id": 100,
+                    "name": subject.ARTIFACT_NAME,
+                    "expired": False,
+                    "size_in_bytes": len(self.api.archives[100]),
+                }
+            ],
+        }
+        self.assertEqual(
+            subject.candidate_receipt(
+                self.api, HEAD, IMPLEMENTATION, "main", NOW, expected_base_sha=BASE
+            ),
+            checkpoint["reports"][HEAD],
+        )
+
     def test_exact_shared_reader_label_can_be_retried_after_completed_receipt(self) -> None:
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
         self.api.responses[query] = {"workflow_runs": [ci_run()]}
@@ -2032,6 +2274,131 @@ class EligibilityTests(unittest.TestCase):
         jobs[0]["name"] = "Dependency eligibility / Dependency eligibility"
         subject.rerun_ready(self.api, self.candidate, {}, "main", implementation=IMPLEMENTATION)
         self.assertEqual(self.api.posted, [("actions/runs/50/rerun-failed-jobs", {})])
+
+    def test_status_race_cannot_archive_a_pass_under_the_new_status(self) -> None:
+        for fault in (
+            "pending before write",
+            "failure during write",
+            "response has other ID",
+            "missing time",
+            "duplicate ID",
+            "no context",
+        ):
+            with self.subTest(fault=fault):
+                self.setUp()
+                path = f"commits/{HEAD}/statuses?per_page=100"
+                self.api.responses[path] = []
+                statuses = self.api.responses[path]
+                self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
+                    {"number": 17}
+                ]
+                self.api.responses[
+                    "actions/workflows/ci.yml/runs?event=merge_group&per_page=20"
+                ] = {"workflow_runs": []}
+                self.api.responses["actions/runs/19"] = run_metadata(19)
+                self.api.responses["actions/runs/20"] = {
+                    **run_metadata(20),
+                    "status": "in_progress",
+                    "conclusion": None,
+                }
+                negative = {
+                    "context": subject.STATUS_CONTEXT.upper(),
+                    "state": "failure" if fault == "failure during write" else "pending",
+                    "creator": {"login": "github-actions[bot]"},
+                    "target_url": f"https://github.com/{REPOSITORY}/actions/runs/19",
+                }
+                if fault == "no context":
+                    statuses.append(
+                        {key: value for key, value in negative.items() if key != "context"}
+                    )
+                elif fault == "duplicate ID":
+                    statuses.extend([{**negative, "id": 50}] * 2)
+                elif fault == "missing time":
+                    statuses.append({**negative, "created_at": None})
+                seen = {"1" * 64: NOW.isoformat()}
+                report = {
+                    "status": "pass",
+                    "candidate_sha": HEAD,
+                    "base_sha": BASE,
+                    "source_head_sha": SOURCE,
+                    "pull_request": 17,
+                    "scope": "pull_request",
+                    "state": {"schema_version": 1, "first_seen": seen},
+                }
+                send = self.api.post
+
+                def evaluate(
+                    *_: object,
+                    result: dict[str, Any] = report,
+                    scenario: str = fault,
+                    rows: list[dict[str, Any]] = statuses,
+                    hold: dict[str, Any] = negative,
+                ) -> dict[str, Any]:
+                    if scenario == "pending before write":
+                        rows.insert(0, hold)
+                    return deepcopy(result)
+
+                def post(
+                    suffix: str,
+                    data: dict[str, Any],
+                    *,
+                    scenario: str = fault,
+                    rows: list[dict[str, Any]] = statuses,
+                    hold: dict[str, Any] = negative,
+                    publish: Callable[[str, dict[str, Any]], object] = send,
+                ) -> object:
+                    if scenario == "failure during write":
+                        rows.insert(0, hold)
+                    created = publish(suffix, data)
+                    if scenario == "response has other ID" and isinstance(created, dict):
+                        return {**created, "id": created["id"] + 1}
+                    return created
+
+                with (
+                    tempfile.TemporaryDirectory() as temporary,
+                    patch.object(subject, "previous_state", return_value=None),
+                    patch.object(subject, "evaluate", side_effect=evaluate),
+                    patch.object(subject, "rerun_ready") as rerun,
+                    patch.object(self.api, "post", side_effect=post),
+                ):
+                    payload = subject.service(
+                        self.api,
+                        event_name="schedule",
+                        event={},
+                        implementation=IMPLEMENTATION,
+                        run_id=20,
+                        output=Path(temporary) / subject.STATE_FILE,
+                        now=NOW,
+                    )
+                rerun.assert_not_called()
+                self.assertEqual(payload["dependency_state"]["first_seen"], seen)
+                self.assertNotIn(HEAD, payload["reports"])
+                accepted = fault in {"failure during write", "response has other ID"}
+                self.assertEqual(len(self.api.posted), int(accepted))
+                if accepted:
+                    self.api.responses["actions/runs/20"] = run_metadata(20)
+                    self.api.archives[120] = zip_state(payload)
+                    self.api.responses["actions/runs/20/artifacts?per_page=100"] = {
+                        "total_count": 1,
+                        "artifacts": [
+                            {
+                                "id": 120,
+                                "name": subject.ARTIFACT_NAME,
+                                "size_in_bytes": len(self.api.archives[120]),
+                                "expired": False,
+                            }
+                        ],
+                    }
+                    self.assertIsNone(
+                        subject.candidate_receipt(
+                            self.api,
+                            HEAD,
+                            IMPLEMENTATION,
+                            "main",
+                            NOW,
+                            expected_base_sha=BASE,
+                        )
+                    )
 
     def test_nested_reader_suffix_cannot_authorize_rust_failure_or_arbitrary_prefix(self) -> None:
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
@@ -2341,8 +2708,10 @@ jobs:
             previous,
         ):
             self.api.posted.clear()
+            self.api.responses[f"commits/{HEAD}/statuses?per_page=100"] = []
             if prior is not None:
                 self.install_artifact(prior)
+                self.visible_pass(HEAD, 10)
             with (
                 tempfile.TemporaryDirectory() as temporary,
                 patch.object(subject, "previous_state", return_value=prior),
@@ -2362,6 +2731,90 @@ jobs:
                 reruns, ["actions/runs/50/rerun-failed-jobs"] if prior is previous else []
             )
             self.assertEqual(result["reruns"], {HEAD: 50} if prior is previous else {})
+
+    def test_same_base_retry_rechecks_latest_policy_after_original_age_proof(self) -> None:
+        self.runner_upgrade()
+        self.api.responses["actions/runs/11"] = run_metadata(11)
+        self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
+            {"number": 17}
+        ]
+        self.api.responses["actions/workflows/ci.yml/runs?event=merge_group&per_page=20"] = {
+            "workflow_runs": []
+        }
+        report = {
+            "status": "pass",
+            "candidate_sha": HEAD,
+            "base_sha": BASE,
+            "source_head_sha": SOURCE,
+            "pull_request": 17,
+            "scope": "pull_request",
+        }
+        previous = state_payload()
+        previous["reports"][HEAD] = report
+        self.install_artifact(previous)
+        self.visible_pass(HEAD, 10)
+        proved = subject.prove_ordinary_retry
+        checked = []
+
+        def late_policy_failure(
+            api: subject.GitHub,
+            run: dict[str, Any],
+            candidate: subject.Candidate,
+            jobs: list[dict[str, Any]],
+            implementation: str,
+        ) -> bool:
+            result = proved(api, run, candidate, jobs, implementation)
+            self.assertTrue(result)
+            checked.append(True)
+            negative = {**report, "status": "failure"}
+            self.api.responses["actions/runs/9"] = run_metadata(9)
+            archive = self.api.archives[109] = zip_state(
+                {**state_payload(9), "reports": {HEAD: negative}}
+            )
+            self.api.responses["actions/runs/9/artifacts?per_page=100"] = {
+                "total_count": 1,
+                "artifacts": [
+                    {
+                        "id": 109,
+                        "name": subject.ARTIFACT_NAME,
+                        "size_in_bytes": len(archive),
+                        "expired": False,
+                    }
+                ],
+            }
+            subject.report_status(self.api, negative, 9)
+            return result
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(subject, "previous_state", return_value=previous),
+            patch.object(
+                subject, "evaluate", return_value={**report, "state": previous["dependency_state"]}
+            ),
+            patch.object(subject, "prove_ordinary_retry", side_effect=late_policy_failure),
+        ):
+            payload = subject.service(
+                self.api,
+                event_name="schedule",
+                event={},
+                implementation=IMPLEMENTATION,
+                run_id=11,
+                output=Path(temporary) / subject.STATE_FILE,
+                now=NOW,
+            )
+        self.assertEqual(checked, [True])
+        self.assertEqual(payload["reruns"], {})
+        self.assertFalse(any(path.endswith("rerun-failed-jobs") for path, _ in self.api.posted))
+        latest = subject.candidate_receipt(
+            self.api,
+            HEAD,
+            IMPLEMENTATION,
+            "main",
+            NOW,
+            expected_base_sha=BASE,
+        )
+        assert latest is not None
+        self.assertEqual(latest["status"], "failure")
 
     def test_ci_transform_changes_owned_pins_but_preserves_shell_bytes(self) -> None:
         before, after = self.upgrade()
@@ -3392,6 +3845,9 @@ jobs_extra:
             return {
                 "context": subject.STATUS_CONTEXT,
                 "state": state,
+                "created_at": (
+                    NOW if run_id == 11 else NOW - timedelta(seconds=1 if run_id == 9 else 2)
+                ).isoformat(),
                 "target_url": f"https://github.com/{REPOSITORY}/actions/runs/{run_id}",
                 "creator": {"login": "github-actions[bot]"},
             }
@@ -3425,16 +3881,23 @@ jobs_extra:
                         }
                     ],
                 }
-                self.api.responses["actions/runs/12"] = run_metadata(12)
+                self.api.responses["actions/runs/9"] = run_metadata(9)
                 shadow = [{"name": subject.ARTIFACT_NAME, "expired": True}] if expired else []
-                self.api.responses["actions/runs/12/artifacts?per_page=100"] = {
+                self.api.responses["actions/runs/9/artifacts?per_page=100"] = {
                     "total_count": len(shadow),
                     "artifacts": shadow,
                 }
                 self.api.responses[statuses] = (
-                    [{"context": "another check"}] * 100
+                    [
+                        {
+                            "context": "another check",
+                            "state": "success",
+                            "creator": {"login": "other"},
+                        }
+                        for _ in range(100)
+                    ]
                     if state == "page"
-                    else [link(state, 12), link("success", 10)]
+                    else [link(state, 9), link("success", 10)]
                 )
                 self.api.responses[inventory] = {"workflow_runs": [{"id": 10}]}
                 self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
@@ -3456,18 +3919,9 @@ jobs_extra:
                     "conclusion": None,
                 }
 
-                def published(suffix: str, fields: dict[str, Any]) -> None:
-                    self.api.posted.append((suffix, fields))
-                    if suffix == f"statuses/{HEAD}":
-                        self.api.responses[statuses].insert(
-                            0,
-                            {**fields, "creator": {"login": "github-actions[bot]"}},
-                        )
-
                 with (
                     tempfile.TemporaryDirectory() as temporary,
                     patch.object(subject, "evaluate", side_effect=lambda *args: deepcopy(report)),
-                    patch.object(self.api, "post", side_effect=published),
                 ):
                     output = Path(temporary) / subject.STATE_FILE
                     result = subject.service(
@@ -3545,8 +3999,11 @@ jobs_extra:
                         output=output,
                         now=NOW,
                     )
-                    self.assertEqual(final["reruns"], {HEAD: 50})
-                    self.assertEqual(self.api.posted[-1][0], "actions/runs/50/rerun-failed-jobs")
+                    self.assertEqual(final["reruns"], {} if predecessor else {HEAD: 50})
+                    self.assertEqual(
+                        self.api.posted[-1][0],
+                        f"statuses/{HEAD}" if predecessor else "actions/runs/50/rerun-failed-jobs",
+                    )
 
     def test_rerun_never_repairs_rust_failure_or_user_cancellation(self) -> None:
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
@@ -3602,6 +4059,8 @@ jobs_extra:
         previous = state_payload()
         previous["reports"][HEAD] = {key: value for key, value in report.items() if key != "state"}
         self.install_artifact(previous)
+        self.visible_pass(HEAD, 10)
+        self.api.posted.clear()
         # The new service is still running; its evaluation may take arbitrarily
         # longer than the candidate wait. The target must stay completed run10.
         with (
@@ -3620,7 +4079,12 @@ jobs_extra:
                 now=NOW,
             )
             rerun.assert_called_once()
-        self.assertTrue(self.api.posted[-1][1]["target_url"].endswith("/10"))
+        self.assertEqual(self.api.posted, [])
+        self.assertTrue(
+            self.api.responses[f"commits/{HEAD}/statuses?per_page=100"][0]["target_url"].endswith(
+                "/10"
+            )
+        )
 
     def test_completed_receipt_reuse_requires_the_current_fedora_proof(self) -> None:
         from boxferry_ci import recovery
@@ -3723,15 +4187,15 @@ jobs_extra:
                     rerun.assert_not_called()
                 self.assertEqual(result["reports"][HEAD], report)
                 self.assertEqual(result["dependency_state"], previous["dependency_state"])
-                path, status = self.api.posted[-1]
-                self.assertEqual(path, f"statuses/{HEAD}")
+                if reuse:
+                    self.assertEqual(self.api.posted, [])
+                else:
+                    self.assertEqual(self.api.posted[-1][0], f"statuses/{HEAD}")
+                status = self.api.responses[statuses][0]
                 expected_run = 10 if reuse else 11
                 self.assertEqual(
                     status["target_url"],
                     f"https://github.com/{REPOSITORY}/actions/runs/{expected_run}",
-                )
-                self.api.responses[statuses].insert(
-                    0, {**status, "creator": {"login": "github-actions[bot]"}}
                 )
                 if not reuse:
                     self.assertIsNone(
@@ -3810,12 +4274,8 @@ jobs_extra:
 
         original_post = self.api.post
 
-        def post(path: str, data: dict[str, Any]) -> None:
-            original_post(path, data)
-            if path.startswith("statuses/"):
-                self.api.responses[f"commits/{path.split('/')[1]}/statuses?per_page=100"] = [
-                    {**data, "creator": {"login": "github-actions[bot]"}}
-                ]
+        def post(path: str, data: dict[str, Any]) -> object:
+            created = original_post(path, data)
             if path.endswith("rerun-failed-jobs"):
                 # The actual immutable reader can consume a completed receipt
                 # at the instant the original retry is requested.
@@ -3826,6 +4286,7 @@ jobs_extra:
                 assert receipt is not None
                 self.assertEqual(receipt["status"], "pass")
                 raise subject.EligibilityError("GitHub metadata transport failed: TimeoutError")
+            return created
 
         with (
             tempfile.TemporaryDirectory() as temporary,
@@ -3843,10 +4304,13 @@ jobs_extra:
             patch.object(subject, "registry_fetch", side_effect=fetch),
             patch.object(self.api, "post", side_effect=post),
         ):
-            for index, selected in enumerate(
-                (self.candidate, self.candidate, other, queue, self.candidate, self.candidate), 11
+            for index, selected in zip(
+                (11, 12, 13, 14, 16, 17),
+                (self.candidate, self.candidate, other, queue, self.candidate, self.candidate),
+                strict=True,
             ):
                 clock = NOW if index == 11 else NOW + timedelta(hours=73)
+                self.api.status_clock = clock
                 self.api.responses[f"actions/runs/{index}"] = {
                     **run_metadata(index),
                     "status": "in_progress",
@@ -3862,9 +4326,9 @@ jobs_extra:
                     if selected.scope == "merge_group"
                     else []
                 }
-                if index == 15:
-                    self.api.responses["actions/runs/99"] = {
-                        **run_metadata(99),
+                if index == 16:
+                    self.api.responses["actions/runs/15"] = {
+                        **run_metadata(15),
                         "status": "completed",
                         "conclusion": "cancelled",
                     }
@@ -3873,7 +4337,8 @@ jobs_extra:
                         0,
                         {
                             **statuses[0],
-                            "target_url": f"https://github.com/{REPOSITORY}/actions/runs/99",
+                            "id": next(self.api.status_ids),
+                            "target_url": f"https://github.com/{REPOSITORY}/actions/runs/15",
                         },
                     )
                 previous = subject.service(
@@ -3910,7 +4375,7 @@ jobs_extra:
                 self.api.archives[index] = zip_state(previous)
                 if index in (13, 14):
                     self.assertNotIn(HEAD, previous["reports"])
-                if index == 15:
+                if index == 17:
                     self.assertEqual(previous["reruns"], {HEAD: 50})
                     self.assertEqual(
                         previous["infrastructure_errors"],
@@ -3920,7 +4385,7 @@ jobs_extra:
                     path for path, _ in self.api.posted if path.endswith("rerun-failed-jobs")
                 ]
                 self.assertEqual(
-                    retries, ["actions/runs/50/rerun-failed-jobs"] if index >= 15 else []
+                    retries, ["actions/runs/50/rerun-failed-jobs"] if index == 17 else []
                 )
 
     def test_prior_failure_or_stale_binding_never_authorizes_rerun(self) -> None:
@@ -4246,7 +4711,32 @@ jobs_extra:
                     self.assertFalse(
                         any(path.endswith("rerun-failed-jobs") for path, _ in self.api.posted)
                     )
-                    if case != "drift":
+                    refused_publication = {
+                        "duplicate",
+                        "incomplete-list",
+                        "wrong-authority",
+                        "wrong-provider",
+                        "wrong-run-id",
+                        "malformed-size",
+                        "invalid-url",
+                        "missing-run",
+                        "malformed-archive",
+                        "malformed-status",
+                        "malformed-provider",
+                        "malformed-event",
+                        "malformed-comparison",
+                        "decompression-error",
+                        "lzma-error",
+                        "unsupported-compression",
+                        "unsupported-directory",
+                        "truncated-archive",
+                        "budget",
+                        "drift",
+                    }
+                    if case in refused_publication:
+                        self.assertNotIn(HEAD, result["reports"])
+                        self.assertEqual(self.api.posted, [])
+                    else:
                         self.assertEqual(result["reports"][HEAD], fresh)
                     if case == "fenced":
                         self.assertEqual(
@@ -4781,6 +5271,7 @@ jobs_extra:
         for fault in ("regular-file", "snapshot"):
             visited: list[str] = []
             self.api.posted.clear()
+            self.api.responses[f"commits/{next_head}/statuses?per_page=100"] = []
 
             def read(
                 api: subject.GitHub, path: str, head: str, *, visited: list[str] = visited

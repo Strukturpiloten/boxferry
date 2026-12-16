@@ -51,7 +51,17 @@ EXTRA_CLOSURE = (
     ".github/workflows/shared-validation-plan.yml",
     ".github/actions/shared-source/action.yml",
     "automation/src/boxferry_ci/fresh_binding.py",
+    "automation/src/boxferry_ci/fresh_retry.py",
     "automation/bootstrap/fresh-source.py.txt",
+)
+RETRY_GATE_CLOSURE = (
+    "automation/src/boxferry_ci/__main__.py",
+    "automation/src/boxferry_ci/devcontainer_seed.py",
+    "automation/src/boxferry_ci/gate.py",
+    "automation/src/boxferry_ci/markdown.py",
+    "automation/src/boxferry_ci/planner.py",
+    "automation/src/boxferry_ci/podman_native.py",
+    "automation/src/boxferry_ci/policy.py",
 )
 HISTORICAL_PLAN_CONTRACTS = frozenset(
     {
@@ -59,6 +69,7 @@ HISTORICAL_PLAN_CONTRACTS = frozenset(
         "eb6c198aa89ccceb4f39788207cfa616da9c352cf92d5813597c2aca8f4a21c1",
         "d604adb27f48b5a119a7f2b908da135275614ad96e4ac28722ea5b6f6fcd10e4",
         "353ff1c38f17a312d4f938893f9ed86d15212c6bb7a85f0b51f64d3089361708",
+        "8f23dc80e9fcfbd22e38e8a77a9572e663e2d014b4b18c84996dba71909dc32d",
     }
 )
 DESCRIPTOR_KEYS = frozenset(
@@ -195,6 +206,17 @@ def run_identity(
     references(exact, implementation, live=True)
 
 
+def provider_second(value: object) -> datetime:
+    """Validate whole-second provider syntax before parsing could discard digits."""
+    if isinstance(value, str) and not re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+        value,
+        re.ASCII,
+    ):
+        fail("exact execution requires whole-second provider timestamps")
+    return core.utc(value)
+
+
 def job_provider(
     api: core.GitHub,
     run: dict[str, Any],
@@ -204,8 +226,12 @@ def job_provider(
     conclusion: str = "success",
     jobs: list[dict[str, Any]] | None = None,
     live: bool = False,
+    active_states: frozenset[str] | None = None,
+    strict_execution: bool = False,
 ) -> dict[str, Any]:
     """Authenticate a fixed job/check; its REST head is H, never proof of X."""
+    if strict_execution and (not completed or live or active_states is not None):
+        fail("strict execution requires the completed terminal job proof")
     attempt = run["run_attempt"]
     if jobs is None:
         listing = api.get(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")
@@ -218,7 +244,7 @@ def job_provider(
         ):
             fail("attempt jobs are incomplete")
     selected = [job for job in jobs if isinstance(job, dict) and job.get("name") == name]
-    if not selected and live:
+    if not selected and live and active_states is None:
         raise RegistrationPending("fresh PR plan job has not arrived")
     if len(selected) != 1:
         fail("attempt has no unique fixed trusted job")
@@ -234,10 +260,17 @@ def job_provider(
         or job.get("run_attempt") != attempt
         or job.get("head_sha") != run["head_sha"]
         or job.get("workflow_name") != run.get("name")
-        or job.get("status")
-        not in (("queued", "in_progress", "completed") if live else ("in_progress", "completed"))
-        or (job.get("status") == "completed" and job.get("conclusion") != conclusion)
-        or (completed and job.get("status") != "completed")
+        or (
+            active_states is None
+            and (
+                job.get("status")
+                not in (
+                    ("queued", "in_progress", "completed") if live else ("in_progress", "completed")
+                )
+                or (job.get("status") == "completed" and job.get("conclusion") != conclusion)
+                or (completed and job.get("status") != "completed")
+            )
+        )
     ):
         fail("trusted job belongs to another run/attempt or failed source proof")
     if (
@@ -257,13 +290,19 @@ def job_provider(
     ):
         if exact.get(key) != job.get(key):
             fail("exact job disagrees with the attempt inventory")
-    if not live and any(
-        exact.get(key) != job.get(key) for key in ("status", "conclusion", "steps")
+    if (
+        not live
+        and active_states is None
+        and any(exact.get(key) != job.get(key) for key in ("status", "conclusion", "steps"))
     ):
         fail("exact job disagrees with the attempt inventory")
     check = api.get(f"check-runs/{identifier}")
     app, check_suite = check.get("app"), check.get("check_suite")
-    if live and (app is None or check_suite is None or check.get("details_url") is None):
+    if (
+        live
+        and active_states is None
+        and (app is None or check_suite is None or check.get("details_url") is None)
+    ):
         raise RegistrationPending("fresh PR plan provider links have not arrived")
     if (
         check.get("id") != identifier
@@ -279,7 +318,37 @@ def job_provider(
         != f"https://github.com/{api.repository}/actions/runs/{run['id']}/job/{identifier}"
     ):
         fail("job check lacks exact GitHub Actions provider provenance")
-    if live:
+    if active_states is not None:
+        if exact.get("check_suite_id", suite) != suite:
+            fail("fresh continuation exact job has a contradictory check suite")
+        for observed in (job, exact, check):
+            state = observed.get("status")
+            if (
+                not isinstance(state, str)
+                or state not in active_states
+                or "conclusion" not in observed
+                or observed["conclusion"] is not None
+            ):
+                fail("fresh continuation job has a contradictory provider phase")
+        if check.get("completed_at") is not None:
+            fail("fresh continuation Check has a contradictory phase completion time")
+        if "in_progress" not in active_states:
+            # Queued provider views may have no step inventory yet. Any
+            # published steps must agree that execution has not started.
+            for observed in (job, exact):
+                steps = observed.get("steps", [])
+                if not isinstance(steps, list) or any(
+                    not isinstance(step, dict)
+                    or not isinstance(step.get("status"), str)
+                    or step["status"] not in active_states
+                    or any(
+                        step.get(key) is not None
+                        for key in ("conclusion", "started_at", "completed_at")
+                    )
+                    for step in steps
+                ):
+                    fail("fresh continuation unstarted job has contradictory steps")
+    elif live:
         # Different provider endpoints can see different steps of the same
         # progressing run. Corroborate immutable links and reject bad terminals.
         for observed in (job, exact, check):
@@ -288,6 +357,19 @@ def job_provider(
                 fail("live plan provider reports an unsupported terminal outcome")
     elif any(check.get(key) != job.get(key) for key in ("status", "conclusion")):
         fail("job check lacks exact GitHub Actions provider provenance")
+    if strict_execution:
+        if any(
+            type(row.get(key)) is not int
+            for row in (job, exact)
+            for key in ("id", "run_id", "run_attempt")
+        ) or any(type(value) is not int for value in (check["id"], app["id"], check_suite["id"])):
+            fail("exact job and check execution identities are malformed")
+        for key in ("started_at", "completed_at"):
+            listed_at, exact_at, checked_at = (
+                provider_second(row.get(key)) for row in (job, exact, check)
+            )
+            if not listed_at == exact_at == checked_at:
+                fail("exact job and check timing disagree with the attempt inventory")
     return job
 
 
@@ -324,27 +406,31 @@ def confirm_live_attempt(
     raise RegistrationPending("fresh PR immutable run and plan links are not ready")
 
 
-def emitted_step_log(api: core.GitHub, job: dict[str, Any], name: str) -> bytes:
+def successful_step(job: dict[str, Any], name: str) -> dict[str, Any]:
     steps = job.get("steps")
     if (
         not isinstance(steps, list)
         or not 1 <= len(steps) <= 64
         or not all(isinstance(step, dict) for step in steps)
     ):
-        fail("plan steps are incomplete")
-    emitters = [step for step in steps if step.get("name") == name]
-    if len(emitters) != 1:
-        fail("plan has no unique approved emission step")
-    emitter = emitters[0]
-    number = emitter.get("number")
+        fail("authenticated job steps are incomplete")
+    matches = [step for step in steps if step.get("name") == name]
+    if len(matches) != 1:
+        fail("authenticated job has no unique fixed step")
+    step = matches[0]
+    number = step.get("number")
     if (
         type(number) is not int
         or number < 1
         or sum(step.get("number") == number for step in steps) != 1
-        or (emitter.get("status"), emitter.get("conclusion")) != ("completed", "success")
+        or (step.get("status"), step.get("conclusion")) != ("completed", "success")
     ):
-        fail("plan emission step did not complete successfully")
-    return api.step_log(job["id"], number)
+        fail("fixed step has an ambiguous number or unsuccessful execution")
+    return step
+
+
+def emitted_step_log(api: core.GitHub, job: dict[str, Any], name: str) -> bytes:
+    return api.step_log(job["id"], successful_step(job, name)["number"])
 
 
 def plan_emission(api: core.GitHub, run: dict[str, Any], locator: dict[str, Any]) -> None:
@@ -509,11 +595,16 @@ def caller_shape(content: bytes, implementation: str) -> None:
             fail("opted-in task/gate reconstructs the stale event base")
 
 
-def canonical_closure(api: core.GitHub, implementation: str) -> None:
+def canonical_closure(api: core.GitHub, implementation: str, *, retry_gate: bool = False) -> None:
     api.check_deadline()
-    if getattr(api, "_fresh_closure", None) == implementation:
+    source_checked = getattr(api, "_fresh_closure", None) == implementation
+    if source_checked and not retry_gate:
         return
-    recovery.reader_closure(api, implementation)
+    if not source_checked:
+        recovery.reader_closure(api, implementation)
+    paths = () if source_checked else EXTRA_CLOSURE
+    if retry_gate:
+        paths += RETRY_GATE_CLOSURE
     canonical = core.GitHub("Strukturpiloten/boxferry", api.token)
     canonical.deadline = api.deadline
     canonical.requests = api.requests
@@ -521,7 +612,7 @@ def canonical_closure(api: core.GitHub, implementation: str) -> None:
     root = Path(__file__).resolve().parents[3]
     try:
         tree = recovery.inventory(canonical, implementation)
-        for path in EXTRA_CLOSURE:
+        for path in paths:
             remote = recovery.required_file(canonical, path, implementation, tree)
             local = root / path
             if local.is_symlink() or not local.is_file() or local.read_bytes() != remote:
@@ -1282,6 +1373,9 @@ def main(argv: list[str] | None = None) -> int:
                 output.write(f"source_head_sha={binding.candidate.source_head}\n")
                 output.write(f"binding_mode={CAPABILITY}\n")
         if options.command == "wait":
+            from .fresh_retry import hold_marker
+
+            receipts: list[core.VerifiedCandidateReceipt] = []
             deadline = min(api.deadline, time.monotonic() + 90)
             observation = core.ReceiptObservation()
             summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -1292,6 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
                     options.automation_sha,
                     expected_base_sha=binding.candidate.base,
                     expected_binding=binding.descriptor,
+                    observe=receipts.append,
                     deadline=deadline,
                     observation=observation if summary_path else None,
                 )
@@ -1322,6 +1417,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 rendered = core.summary(report)
             print(rendered, end="")
+            if len(receipts) == 1 and receipts[0].report is report and time.monotonic() < deadline:
+                # Supplemental evidence cannot change the active wait verdict.
+                try:
+                    marker = hold_marker(binding, receipts[0], datetime.now(UTC))
+                    if marker is not None and time.monotonic() < deadline:
+                        print(marker)
+                except (ValueError, KeyError, TypeError, OverflowError, RecursionError, OSError):
+                    pass
             append_job_summary(
                 Path(summary_path) if summary_path else None,
                 lambda: core.wait_operator_summary(report, observation),

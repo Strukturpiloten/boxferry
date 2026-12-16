@@ -395,8 +395,18 @@ jobs:
           AUTOMATION_SHA: ${{ steps.bootstrap.outputs.automation_sha }}
           HEAD_SHA: ${{ steps.fresh.outputs.source_head_sha || github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           POLICY_CONFIG: ${{ steps.fresh-source.outputs.config || steps.source.outputs.config }}
+          BINDING_MODE: ${{ steps.bootstrap.outputs.binding_mode }}
         run: |
+          set -euo pipefail
+          report=()
+          if [[ "${BINDING_MODE}" == fresh-pr-base-v1 ]]; then
+            report=(--report-json "${RUNNER_TEMP}/fresh-source-plan.json")
+          fi
           uv run --locked --project _automation/automation python -m boxferry_ci plan \
             --repository-root source --config "${POLICY_CONFIG}" --event "${GITHUB_EVENT_NAME}" \
             --base-sha "${POLICY_SHA}" --head-sha "${HEAD_SHA}" --tested-sha "${GITHUB_SHA}" \
-            --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" --github-output "${GITHUB_OUTPUT}"
+            --policy-sha "${POLICY_SHA}" --automation-sha "${AUTOMATION_SHA}" --github-output "${GITHUB_OUTPUT}" "${report[@]}"
+          if [[ "${BINDING_MODE}" == fresh-pr-base-v1 ]]; then
+            python3 -I -c 'import json, sys; print("boxferry-fresh-plan-v1 " + json.dumps(json.load(sys.stdin), separators=(",", ":")))' \
+              < "${RUNNER_TEMP}/fresh-source-plan.json"
+          fi

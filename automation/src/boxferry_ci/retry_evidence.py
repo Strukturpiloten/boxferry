@@ -158,7 +158,11 @@ def matching_wait(
     run_id: int,
     waited_before: datetime,
     attempt: int | None,
+    *,
+    historical_queue: bool | None = None,
 ) -> dict[str, Any]:
+    from .recovery import HISTORICAL_REPORT
+
     run = api.get(f"actions/runs/{run_id}")
     if (
         run.get("id") != run_id
@@ -169,13 +173,16 @@ def matching_wait(
     ):
         raise core.EligibilityError("original reader has no exact completed waiting artifact")
     payload = core.validate_state(
-        core.run_artifact(api, run_id, require_explicit_live_artifact=True),
+        core.run_artifact(
+            api, run_id, require_explicit_live_artifact=True, verify_reported_digest=True
+        ),
         repository=api.repository,
         run_id=run_id,
         implementation=authority,
         now=waited_before,
     )
     report = payload["reports"].get(candidate.head)
+    historical = isinstance(report, dict) and "evidence_kind" in report
     if (
         payload.get("run_attempt") != run["run_attempt"]
         or not isinstance(report, dict)
@@ -190,8 +197,15 @@ def matching_wait(
             )
         )
         or "fresh_binding" in report
-        or report.get("protected_queue_required")
-        or "evidence_kind" in report
+        or (
+            historical
+            and (
+                historical_queue is None
+                or report.get("evidence_kind") != HISTORICAL_REPORT
+                or report.get("protected_queue_required", False) is not historical_queue
+            )
+        )
+        or (not historical and report.get("protected_queue_required"))
         or not age_only(report, core.utc(payload["observed_at"]))
     ):
         raise core.EligibilityError("waiting receipt did not establish the exact age-only graph")
@@ -204,6 +218,8 @@ def legacy_wait(
     authority: str,
     lines: list[bytes],
     waited_before: datetime,
+    *,
+    historical_queue: bool | None = None,
 ) -> None:
     if authority != LEGACY_READER:
         raise core.EligibilityError("original reader has no supported release-age outcome")
@@ -211,29 +227,25 @@ def legacy_wait(
         statuses = api.items(f"commits/{candidate.head}/statuses?per_page=100")
         if len(statuses) >= 100:
             raise core.EligibilityError("legacy waiting receipt is outside bounded visible history")
-        for status in statuses:
+        identities = core.receipt_status_page(statuses)
+        for status, identity in zip(statuses, identities, strict=True):
             if (
-                status.get("context") != core.STATUS_CONTEXT
-                or core.utc(status.get("created_at")) > waited_before
+                identity.context.casefold() != core.STATUS_CONTEXT.casefold()
+                or identity.created_at > waited_before
             ):
                 continue
-            creator, url = status.get("creator"), status.get("target_url")
-            match = (
-                re.fullmatch(
-                    rf"https://github\.com/{re.escape(api.repository)}/actions/runs/([1-9][0-9]{{0,19}})",
-                    url,
-                )
-                if isinstance(url, str)
-                else None
-            )
-            if (
-                status.get("state") != "pending"
-                or not isinstance(creator, dict)
-                or creator.get("login") != "github-actions[bot]"
-                or match is None
-            ):
+            if identity.context != core.STATUS_CONTEXT or identity.state != "pending":
                 break
-            report = matching_wait(api, candidate, authority, int(match[1]), waited_before, None)
+            run_id, _ = core.candidate_status_link(api.repository, status)
+            report = matching_wait(
+                api,
+                candidate,
+                authority,
+                run_id,
+                waited_before,
+                None,
+                historical_queue=historical_queue,
+            )
             rendered = core.summary(report).strip().encode()
             if (
                 b"\n".join(lines).count(rendered) == 1
@@ -250,6 +262,8 @@ def prove_age_failure(
     candidate: core.Candidate,
     jobs: list[dict[str, Any]],
     authority: str,
+    *,
+    historical_queue: bool | None = None,
 ) -> None:
     from .fresh_binding import job_provider
 
@@ -272,7 +286,9 @@ def prove_age_failure(
     waited_before = core.utc(step.get("completed_at"))
     markers = log_json(lines, HOLD_MARKER.encode())
     if not markers:
-        legacy_wait(api, candidate, authority, lines, waited_before)
+        legacy_wait(
+            api, candidate, authority, lines, waited_before, historical_queue=historical_queue
+        )
     else:
         if len(markers) != 1:
             raise core.EligibilityError("original reader has repeated age-hold outcomes")
@@ -305,6 +321,7 @@ def prove_age_failure(
                 marker["service_run_id"],
                 waited_before,
                 marker["service_run_attempt"],
+                historical_queue=historical_queue,
             )
         if report_digest(report) != marker.get("digest"):
             raise core.EligibilityError(

@@ -150,3 +150,81 @@ receipt, genuine Required CI success or protected-queue acceptance. Complete gat
 and independent review precede producer admission; immutable adoption and hosted
 ordinary-PR plus fresh-queue validation follow separately. Keep #613 open for its
 remaining original-run recovery and queue evidence.
+
+## Fresh age evidence and inactive continuation
+
+The immutable first-attempt fresh waiter logs `boxferry-fresh-age-hold-v1` from its
+exact receipt step when a completed trusted publication supplies an exclusive
+age hold. The marker binds a digest of the original descriptor identity, the
+publisher run and attempt, and the canonical report digest. The stable identity
+includes observed P and the tested X/B/H/C closure, with the receipt observation
+time verified separately. Timeout, integrity failure, absence of an exact
+receipt and malformed supplemental evidence provide no marker. Failure to
+produce the optional line leaves the original waiter transcript and verdict
+intact. The successful immutable Source plan step also logs
+`boxferry-fresh-plan-v1` with its exact plan and supplemental native selector.
+The existing locator, descriptor, ordinary waiter marker and receipt schema keep
+their existing meanings.
+
+The read-only proof is limited to the exact reviewed PodmanLens caller topology
+on a live unchanged protected base B. It binds the original failed CI attempt,
+successful Source plan emitter and plan, waiter and Required CI through exact
+jobs, Actions App 15368 and the returned suite. Every expected job is accounted
+for. The full plan requires both Dev Container architecture lanes and their
+aggregate. The explicit supplemental native skip must match the plan.
+The reviewed caller opts in at its existing Required CI gate step by setting
+`BOXFERRY_FRESH_GATE_EVIDENCE` to `1` from the exact planner's fresh binding mode.
+On attempt 1, the gate can emit a separate `boxferry-fresh-gate-v1` line when the
+age job fails. It validates the actual delivered `needs` with the same native
+and Dev Container gate rules and independently recomputed plan, changing only
+the failed age result in a private counterfactual. The evidence binds the
+original run, exact X/B/H/C, plan digest, all required outcome results, native
+result and checked image candidate. The existing failure result, machine cause
+and normal outputs remain unchanged. The service requires the versioned line
+from the positively identified immutable gate step. The producer verifies
+the gate and its imported local planner helpers against canonical source. A job success or an
+operator summary cannot stand in for an independently checked receipt. A selected
+native job or unreviewed alternate topology stays outside this initial proof.
+The old waiting receipt must still have one live digest-verified artifact and
+match the causal marker at the original step's completion time. Readiness
+requires a separately observed completed passing publication after maturity,
+under the same binding, with one digest-verified archive. Status contexts are
+case-insensitive. A latest pending or failed status in that scope, malformed or
+ambiguous scoped metadata, an unavailable archive, an expired descriptor, a
+wrong publisher or a changed target closes the proof. The final target, exact publisher/attempt and
+live artifact metadata, and scoped latest status are reread after graph and
+step-log work. These are bounded observations with no atomic provider snapshot.
+A future effect adapter must reprove its final guards independently.
+
+The continuation verifier is an internal read-only interface and has no hosted
+caller. It requires a trusted adapter that positively attributes the expected
+[#629](https://github.com/Strukturpiloten/boxferry/issues/629) grant and
+exact failed-jobs dispatch, proves the provider's original and current attempts,
+and accounts for inherited jobs including the Source plan.
+While the waiter executes, the dependent Required CI job and Check may be absent.
+When the dependent job is listed, its attempt inventory, direct job and App
+Check must all corroborate an unstarted phase. The listed or direct job steps
+must contain no execution or completion evidence. The executing waiter or gate
+requires all three views to corroborate that it is in progress. The App Check
+cannot carry a completion time in either active phase. At the gate,
+the prior waiter's attempt inventory, exact job, App Check and successful marker
+step must agree on completed success. A full stale-event rerun still refuses.
+[#613](https://github.com/Strukturpiloten/boxferry/issues/613) owns retained proof when the
+protected target moves past B. Retry authority, transport and the live adapter
+remain separate from the proof here.
+
+Future PodmanLens adoption must re-anchor the immutable listener, source plan,
+tasks, reader and explicit source inputs together. Its new caller also needs
+independent fingerprint and provider-topology review. The waiter would verify
+the candidate from its own `GITHUB_SHA` and held source HEAD, its actual event
+P/H, inherited plan B/C and the exact grant for run R, attempt 1 to 2. Only a
+verified current waiter could emit `boxferry-fresh-continuation-v1` with the
+returned digest and expose that same digest as the proposed reusable workflow
+output `fresh_continuation_sha256`. Required CI would consume the output from
+the declared waiter prerequisite, require an identical digest from the exact
+current waiter step, and independently bind and recompute the existing
+candidate plan before checking actual outcomes. The gate keeps the original
+candidate and native evidence checks and does not issue any new receipt.
+A scoped integration must establish which metadata the waiter and gate can
+verify with their current tokens before wiring the output. The current reader
+bootstrap and local source action retain their attempt-1 guards.

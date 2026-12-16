@@ -10,7 +10,7 @@ from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -52,9 +52,9 @@ class MeteredAPI(API):
             return self.transform_page(response)
         return response
 
-    def post(self, suffix: str, data: dict[str, Any]) -> None:
+    def post(self, suffix: str, data: dict[str, Any]) -> object:
         self._charge_request()
-        super().post(suffix, data)
+        return super().post(suffix, data)
 
 
 class ScheduledScanTests(unittest.TestCase):
@@ -290,10 +290,11 @@ class ScheduledScanTests(unittest.TestCase):
         self.assertEqual(self.visited, [1000])
 
     def test_supported_ordinary_graphs_publish_after_evaluation_and_receipt_lookup(self) -> None:
-        self.set_pulls(17)
-        candidate = f"{17:040x}"
-        endpoint = f"commits/{candidate}/statuses?per_page=100"
-        for versions, delay in ((84, 0), (100, 0), (70, 2)):
+        for number, (versions, delay) in enumerate(((84, 0), (100, 0), (70, 2)), start=17):
+            # Each graph is an independent candidate with its own publication.
+            self.set_pulls(number)
+            candidate = f"{number:040x}"
+            endpoint = f"commits/{candidate}/statuses?per_page=100"
             with (
                 self.subTest(versions=versions, delay=delay),
                 self.policy({candidate: versions}, delay=delay),
@@ -303,7 +304,7 @@ class ScheduledScanTests(unittest.TestCase):
                 self.assertEqual(len(result["reports"][candidate]["results"]), versions)
                 self.assertEqual(result["reports"][candidate]["status"], "pass")
                 self.assertEqual(self.api.posted[0][1]["state"], "success")
-                self.assertIn(endpoint, [call.args[0] for call in items.call_args_list])
+                self.assertEqual(items.call_args_list.count(call(endpoint)), 4)
 
     def test_partial_policy_work_has_no_status_and_gets_a_full_ordinary_visit(self) -> None:
         self.set_pulls(17)

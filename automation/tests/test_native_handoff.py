@@ -30,7 +30,13 @@ class NativeHandoffTests(unittest.TestCase):
             json.dumps(self.api.timeline).replace(fixture.REPOSITORY, REPOSITORY)
         )
         self.api.responses = json.loads(
-            json.dumps(self.api.responses).replace(fixture.REPOSITORY, REPOSITORY)
+            json.dumps(
+                {
+                    key: value
+                    for key, value in self.api.responses.items()
+                    if not isinstance(value, bytes)
+                }
+            ).replace(fixture.REPOSITORY, REPOSITORY)
         )
         self.original = self.api.responses["actions/runs/50"]
         self.original["referenced_workflows"] = []
@@ -167,7 +173,6 @@ class NativeHandoffTests(unittest.TestCase):
             patch.object(core, "pr_candidate", return_value=self.candidate),
             patch.object(subject, "reader_closure"),
             patch.object(subject, "require_effect") as guard,
-            patch.object(subject, "historical_report") as historical,
             patch.object(core, "evaluate") as evaluate,
         ):
             subject.recover_run(
@@ -185,7 +190,6 @@ class NativeHandoffTests(unittest.TestCase):
                 now=fixture.NOW,
                 context=context,
             )
-            historical.assert_not_called()
             evaluate.assert_not_called()
             self.effect_guard_calls = guard.call_count
 

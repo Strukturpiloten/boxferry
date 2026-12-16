@@ -481,11 +481,12 @@ def main(argv: list[str] | None = None) -> int:
             verifier = verify_devcontainer_gate if args.devcontainer_validation else verify_gate
             expected_plan = _plan(args, policy)
             native_selected = _native_selection(args, policy, expected_plan)
-            needs = json.loads(args.needs_json)
+            delivered_needs = json.loads(args.needs_json)
+            needs = delivered_needs
             supplemental_diagnostics = partial(
                 supplemental_gate_diagnostics,
                 args.plan_json,
-                needs,
+                delivered_needs,
                 policy,
                 comparison,
                 expected_plan=expected_plan,
@@ -497,13 +498,35 @@ def main(argv: list[str] | None = None) -> int:
                 needs, native_result = verify_native_conformance(
                     needs, native_selected, comparison.tested_sha
                 )
-            results = verifier(
-                json.loads(args.plan_json),
-                needs,
-                policy,
-                comparison,
-                expected_plan=expected_plan,
-            )
+            supplied_plan = json.loads(args.plan_json)
+            try:
+                results = verifier(
+                    supplied_plan,
+                    needs,
+                    policy,
+                    comparison,
+                    expected_plan=expected_plan,
+                )
+            except GateFailure as error:
+                if (
+                    args.devcontainer_validation
+                    and os.environ.get("BOXFERRY_FRESH_GATE_EVIDENCE") == "1"
+                ):
+                    from boxferry_ci.fresh_retry import AGE_FAILURE, gate_marker
+
+                    if str(error) == AGE_FAILURE:
+                        marker = gate_marker(
+                            comparison,
+                            args.automation_sha,
+                            supplied_plan,
+                            delivered_needs,
+                            policy,
+                            expected_plan,
+                            native_selected,
+                        )
+                        if marker is not None:
+                            print(marker)
+                raise
             if native_result is not None:
                 results.append((NATIVE_JOB, native_result))
             gate_report: dict[str, object] = {"status": "success", "results": results}
