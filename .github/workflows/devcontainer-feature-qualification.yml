@@ -12,8 +12,8 @@ jobs:
       github.repository == 'Strukturpiloten/boxferry' &&
       github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
       github.event_name == 'workflow_dispatch'
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-devcontainer-updates.yml@d5be62e0844595ad1fd78dfcd8f671ce5197a6f5 # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-devcontainer-updates.yml@a2b0a4b79ef890076a7868a3eca30ed2cf5d7dff # automation-v1 interface v1
     with:
-      automation-sha: d5be62e0844595ad1fd78dfcd8f671ce5197a6f5
+      automation-sha: a2b0a4b79ef890076a7868a3eca30ed2cf5d7dff
     secrets:
       app-private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
