@@ -89,7 +89,7 @@ class QueueReceiptScopeTests(unittest.TestCase):
         self,
         *,
         event: str = "merge_group",
-        timeout: int = 120,
+        timeout: int | None = None,
         late_role: dict[str, Any] | None = None,
     ) -> tuple[int, str]:
         output = io.StringIO()
@@ -139,8 +139,7 @@ class QueueReceiptScopeTests(unittest.TestCase):
                         fixtures.IMPLEMENTATION,
                         "--expected-base-sha",
                         fixtures.BASE,
-                        "--timeout",
-                        str(timeout),
+                        *(["--timeout", str(timeout)] if timeout is not None else []),
                         "--summary",
                         str(summary),
                     ]

@@ -158,9 +158,9 @@ class QueueReceiptTimeline:
             raise AssertionError(f"unexpected receipt request: {resource}")
         return io.BytesIO(json.dumps(value).encode())
 
-    def run_reader(self, event: str, *options: str, hosted: bool = True) -> tuple[int, str]:
+    def run_reader(self, *options: str, hosted: bool = True) -> tuple[int, str]:
         output = io.StringIO()
-        environment = {"GH_TOKEN": "fixture", "GITHUB_EVENT_NAME": event}
+        environment = {"GH_TOKEN": "fixture", "GITHUB_EVENT_NAME": "merge_group"}
         if hosted:
             environment["GITHUB_ACTIONS"] = "true"
         with (
@@ -191,7 +191,7 @@ class QueueReceiptTimeline:
 class QueueReceiptTimingTests(unittest.TestCase):
     def test_completed_publisher_at_102_seconds_passes_inside_queue_window(self) -> None:
         timeline = QueueReceiptTimeline()
-        status, output = timeline.run_reader("merge_group")
+        status, output = timeline.run_reader()
         self.assertEqual(status, 0, output)
         self.assertEqual(timeline.polls, list(range(1, 106, 13)))
         self.assertIn(False, timeline.publisher_reads[:-1])
@@ -208,28 +208,31 @@ class QueueReceiptTimingTests(unittest.TestCase):
             ("verification over budget", QueueReceiptTimeline(download_seconds=6), True),
         ):
             with self.subTest(case=case):
-                status, output = timeline.run_reader("merge_group")
+                status, output = timeline.run_reader()
                 self.assertEqual(status, 1, output)
                 self.assertIn("No trusted exact-candidate receipt", output)
                 self.assertEqual(bool(timeline.downloads), fetched)
                 self.assertEqual(timeline.elapsed, 120)
 
     def test_cli_default_and_explicit_shorter_wait_are_unchanged(self) -> None:
-        for event, hosted, options, timeout in (
-            ("pull_request", True, (), 90),
-            ("merge_group", False, (), 90),
-            ("merge_group", True, ("--timeout", "35"), 35),
+        # test_ordinary_receipt_wait covers the hosted PR default and override
+        # through a PR event and an ordinary receipt.
+        for hosted, options, timeout in (
+            (False, (), 90),
+            (True, ("--timeout", "90"), 90),
+            (True, ("--timeout", "35"), 35),
         ):
-            with self.subTest(event=event, hosted=hosted, options=options):
+            with self.subTest(hosted=hosted, options=options):
                 timeline = QueueReceiptTimeline()
-                status, output = timeline.run_reader(event, *options, hosted=hosted)
+                status, output = timeline.run_reader(*options, hosted=hosted)
                 self.assertEqual(status, 1, output)
+                self.assertIn("No trusted exact-candidate receipt", output)
                 self.assertEqual(timeline.elapsed, timeout)
                 self.assertEqual(timeline.downloads, [])
 
     def test_exact_archive_buffered_after_outer_deadline_is_refused(self) -> None:
         timeline = QueueReceiptTimeline(download_seconds=11)
-        status, output = timeline.run_reader("merge_group")
+        status, output = timeline.run_reader()
         self.assertEqual(status, 1, output)
         self.assertEqual(timeline.downloads, [(110, 5)])
         self.assertEqual(timeline.elapsed, 121)
