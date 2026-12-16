@@ -24,6 +24,7 @@ from typing import Any, Never
 from . import eligibility as core
 from . import recovery
 from .admission import MANIFEST_PATH
+from .runner import append_job_summary
 
 CAPABILITY = "fresh-pr-base-v1"
 PLAN_PATH = "Strukturpiloten/boxferry/.github/workflows/shared-validation-plan.yml"
@@ -1227,6 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hint-output", type=Path)
     parser.add_argument("--source-only", action="store_true")
     options = parser.parse_args(argv)
+    summary_controls = (options.github_output, options.binding_output, options.hint_output)
     try:
         if (
             os.environ.get("GITHUB_EVENT_NAME") != "pull_request"
@@ -1281,6 +1283,8 @@ def main(argv: list[str] | None = None) -> int:
                 output.write(f"binding_mode={CAPABILITY}\n")
         if options.command == "wait":
             deadline = min(api.deadline, time.monotonic() + 90)
+            observation = core.ReceiptObservation()
+            summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
             try:
                 report = core.wait_for_candidate(
                     api,
@@ -1289,6 +1293,7 @@ def main(argv: list[str] | None = None) -> int:
                     expected_base_sha=binding.candidate.base,
                     expected_binding=binding.descriptor,
                     deadline=deadline,
+                    observation=observation if summary_path else None,
                 )
                 if report.get("status") == "pass":
                     with api.proof_window(deadline):
@@ -1317,10 +1322,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 rendered = core.summary(report)
             print(rendered, end="")
+            append_job_summary(
+                Path(summary_path) if summary_path else None,
+                lambda: core.wait_operator_summary(report, observation),
+                *summary_controls,
+            )
             return 0 if report.get("status") == "pass" else 1
         return 0
     except (ValueError, KeyError, OSError) as error:
         print(f"Fresh PR source binding refused: {error}", file=sys.stderr)
+        if options.command == "wait" and (target := os.environ.get("GITHUB_STEP_SUMMARY")):
+            append_job_summary(
+                Path(target),
+                lambda: (
+                    "\nFresh PR source binding unavailable. Inspect the waiter log for the "
+                    "proof failure. Dependency maturity and CI authority remain unestablished.\n"
+                ),
+                *summary_controls,
+            )
         return 2
 
 

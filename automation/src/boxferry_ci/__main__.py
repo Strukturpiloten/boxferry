@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from boxferry_ci.contracts import ContractError, exact_sha, object_value, relative_path
 from boxferry_ci.gate import (
+    GateDiagnostics,
     GateFailure,
+    supplemental_gate_diagnostics,
     verify_devcontainer_gate,
     verify_gate,
     verify_native_conformance,
@@ -22,7 +28,14 @@ from boxferry_ci.gate import (
 from boxferry_ci.planner import Comparison, git, git_text, make_plan, verify_policy_revision
 from boxferry_ci.podman_native import NATIVE_JOB, select_native_conformance
 from boxferry_ci.policy import DEFAULT_TASKS, Policy, Task, load_policy
-from boxferry_ci.runner import RunCancelled, RunResult, protected_values, redact, run
+from boxferry_ci.runner import (
+    RunCancelled,
+    RunResult,
+    append_job_summary,
+    protected_values,
+    redact,
+    run,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -250,34 +263,40 @@ def _write_report(args: argparse.Namespace, report: dict[str, object]) -> None:
     summary: Path | None = getattr(args, "summary", None)
     if summary is None and os.environ.get("GITHUB_STEP_SUMMARY"):
         summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
-    if summary is not None:
-        summary.parent.mkdir(parents=True, exist_ok=True)
-        with summary.open("a", encoding="utf-8") as stream:
-            stream.write(f"Validation: {report.get('status', 'unknown')}\n\n")
-            results = report.get("results", [])
-            if isinstance(results, list):
-                for result in results:
-                    if isinstance(result, dict) and isinstance(result.get("diagnostic"), dict):
-                        if isinstance(result.get("argv"), list):
-                            command = redact(
-                                json.dumps(result["argv"]), protected_values(os.environ)
-                            )
-                            stream.write(f"- argv: {command}\n")
-                        diagnostic = result["diagnostic"]
-                        for key in (
-                            "stage",
-                            "cause",
-                            "affected_input",
-                            "evidence_link",
-                            "next_action",
-                        ):
-                            text = redact(
-                                str(diagnostic.get(key, "")), protected_values(os.environ)
-                            )
-                            text = text.replace("\n", " ")
-                            stream.write(f"- {key}: {text}\n")
-            if "cause" in report:
-                stream.write(f"Cause: {report['cause']}\n")
+    append_job_summary(
+        summary, lambda: _render_report_summary(report), path, getattr(args, "github_output", None)
+    )
+
+
+def _render_report_summary(report: dict[str, object]) -> str:
+    stream = io.StringIO()
+    stream.write(f"Validation: {report.get('status', 'unknown')}\n\n")
+    results = report.get("results", [])
+    if isinstance(results, list):
+        for result in results:
+            if isinstance(result, dict) and isinstance(result.get("diagnostic"), dict):
+                if isinstance(result.get("argv"), list):
+                    command = redact(json.dumps(result["argv"]), protected_values(os.environ))
+                    stream.write(f"- argv: {command}\n")
+                diagnostic = result["diagnostic"]
+                for key in (
+                    "stage",
+                    "cause",
+                    "affected_input",
+                    "evidence_link",
+                    "next_action",
+                ):
+                    text = redact(str(diagnostic.get(key, "")), protected_values(os.environ))
+                    text = text.replace("\n", " ")
+                    if key == "next_action" and report.get("stage") == "gate":
+                        text = (
+                            "Inspect the exact Required CI inputs and any independent job "
+                            "failures before deciding how to obtain new CI."
+                        )
+                    stream.write(f"- {key}: {text}\n")
+    if "cause" in report:
+        stream.write(f"Cause: {report['cause']}\n")
+    return stream.getvalue()
 
 
 def _execute(args: argparse.Namespace, calls: tuple[tuple[str, ...], ...], timeout: int) -> int:
@@ -320,6 +339,80 @@ def _cancel(_signum: int, _frame: object) -> None:
     raise RunCancelled("workflow cancellation")
 
 
+def _write_gate_diagnostics(
+    error: Exception,
+    comparison: Comparison | None,
+    repository: str | None,
+    collect: Callable[[], GateDiagnostics] | None = None,
+    *,
+    report_path: Path | None = None,
+) -> None:
+    """The genuine aggregate has the exact selected needs without listener discovery."""
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if target is None:
+        return
+    run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    workflow_ref = os.environ.get("GITHUB_WORKFLOW_REF", "").partition("@")[0]
+    own_workflow = f"{repository}/.github/workflows/"
+    if (
+        repository is None
+        or comparison is None
+        or os.environ.get("GITHUB_REPOSITORY") != repository
+        or os.environ.get("GITHUB_SHA") != comparison.tested_sha
+        or os.environ.get("GITHUB_JOB") not in {"pr-gate", "check-gate"}
+        or workflow_ref not in {own_workflow + "ci.yml", own_workflow + "check.yml"}
+        or re.fullmatch(r"[1-9][0-9]{0,18}", run) is None
+        or re.fullmatch(r"[1-9][0-9]{0,18}", attempt) is None
+    ):
+        return
+    append_job_summary(
+        Path(target),
+        lambda: _render_gate_diagnostics(error, comparison, run, attempt, collect),
+        report_path,
+    )
+
+
+def _render_gate_diagnostics(
+    error: Exception,
+    comparison: Comparison,
+    run: str,
+    attempt: str,
+    collect: Callable[[], GateDiagnostics] | None,
+) -> str:
+    if collect is not None:
+        outcomes, complete = collect()
+    elif isinstance(error, GateFailure):
+        outcomes, complete = error.selected_outcomes, True
+    else:
+        outcomes, complete = (), False
+    lines = [
+        "\n### Required CI evidence",
+        f"Run `{run}/{attempt}` tested `{comparison.tested_sha}`.",
+        f"Compared base `{comparison.base_sha}` and source `{comparison.head_sha}`.",
+    ]
+    if outcomes:
+        ordered = sorted(outcomes, key=lambda row: row[1] == "success")
+        for name, result in ordered[:100]:
+            if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", name):
+                lines.append(f"- Selected `{name}`: {result}.")
+        if len(outcomes) > 100:
+            lines.append(f"- {len(outcomes) - 100} more selected outcomes in the gate log.")
+        failures = {name for name, result in outcomes if result != "success"}
+        if failures - {"lockfile-release-age"}:
+            lines.append("Resolve independent CI failures before seeking new protected CI.")
+        elif failures:
+            lines.append(
+                "Inspect the exact dependency waiter. A red aggregate supplies no retry authority."
+            )
+        else:
+            lines.append("Inspect the gate log for the aggregate failure.")
+    else:
+        lines.append("Selected independent job outcomes are unknown. Inspect the gate log.")
+    if outcomes and not complete:
+        lines.append("Other selected outcomes could not be established from the available inputs.")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "cargo-tools":
@@ -332,6 +425,9 @@ def main(argv: list[str] | None = None) -> int:
         return tools_main(arguments[1:])
     args = _parser().parse_args(arguments)
     previous = signal.signal(signal.SIGTERM, _cancel)
+    gate_comparison = None
+    gate_repository = None
+    supplemental_diagnostics = None
     try:
         if args.command == "dependencies":
             from boxferry_ci.dependencies import check_dependencies
@@ -381,10 +477,21 @@ def main(argv: list[str] | None = None) -> int:
                 exact_sha(args.head_sha or args.tested_sha, "head SHA"),
                 exact_sha(args.tested_sha, "tested SHA"),
             )
+            gate_comparison, gate_repository = comparison, policy.repository
             verifier = verify_devcontainer_gate if args.devcontainer_validation else verify_gate
             expected_plan = _plan(args, policy)
             native_selected = _native_selection(args, policy, expected_plan)
             needs = json.loads(args.needs_json)
+            supplemental_diagnostics = partial(
+                supplemental_gate_diagnostics,
+                args.plan_json,
+                needs,
+                policy,
+                comparison,
+                expected_plan=expected_plan,
+                native_selected=native_selected,
+                devcontainer=args.devcontainer_validation,
+            )
             native_result = None
             if native_selected is not None:
                 needs, native_result = verify_native_conformance(
@@ -446,6 +553,14 @@ def main(argv: list[str] | None = None) -> int:
         }
         _write_report(args, report)
         print(json.dumps(report, sort_keys=True), file=sys.stderr)
+        if args.command == "gate":
+            _write_gate_diagnostics(
+                error,
+                gate_comparison,
+                gate_repository,
+                supplemental_diagnostics,
+                report_path=args.report_json,
+            )
         return 1
     finally:
         signal.signal(signal.SIGTERM, previous)

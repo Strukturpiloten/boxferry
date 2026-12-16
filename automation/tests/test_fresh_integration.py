@@ -882,6 +882,7 @@ class FreshIntegration(unittest.TestCase):
         )
 
         prior_cursor = result["scan_cursor"]
+        self.assertFalse(result["scan_ordinary_next"])
         self.api.requests = 0
         self.api._fresh_closure = None
         evaluated.clear()
@@ -894,6 +895,7 @@ class FreshIntegration(unittest.TestCase):
             patch.object(recovery, "recover", side_effect=lambda *args, **kwargs: args[3]),
         ):
             resumed = self.service(event_name="schedule", number=101, context=self.context(result))
+        self.assertEqual(evaluated[0], queue)
         self.assertEqual(evaluated[1].number, prior_cursor + 1)
         self.assertGreater(resumed["scan_cursor"], prior_cursor)
         self.assertLessEqual(

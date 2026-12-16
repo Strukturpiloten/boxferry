@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 from boxferry_ci.contracts import ContractError, exact_sha, object_value, strings
@@ -10,9 +11,15 @@ from boxferry_ci.planner import PLAN_SCHEMA, Comparison
 from boxferry_ci.podman_native import NATIVE_JOB
 from boxferry_ci.policy import Policy
 
+type GateDiagnostics = tuple[tuple[tuple[str, str], ...], bool]
+
 
 class GateFailure(ContractError):
     """The contract is valid, but one or more required checks did not pass."""
+
+    def __init__(self, reason: str, *, selected_outcomes: tuple[tuple[str, str], ...] = ()) -> None:
+        super().__init__(reason)
+        self.selected_outcomes = selected_outcomes
 
 
 def verify_native_conformance(
@@ -26,7 +33,8 @@ def verify_native_conformance(
         raise ContractError(f"{NATIVE_JOB} has a missing or unknown result")
     if result != ("success" if selected else "skipped"):
         status = "selected" if selected else "unselected"
-        raise GateFailure(f"{status} {NATIVE_JOB} concluded {result}")
+        outcomes = ((NATIVE_JOB, result),) if selected else ()
+        raise GateFailure(f"{status} {NATIVE_JOB} concluded {result}", selected_outcomes=outcomes)
     if selected:
         outputs = object_value(outcome.get("outputs"), f"{NATIVE_JOB} outputs")
         candidate = exact_sha(outputs.get("candidate_sha"), "native conformance candidate receipt")
@@ -43,6 +51,41 @@ def verify_gate(
     *,
     expected_plan: dict[str, object] | None = None,
 ) -> list[tuple[str, str]]:
+    selected = _verify_selection(plan_value, policy, comparison, expected_plan)
+    needs = object_value(needs_value, "aggregate job dependencies")
+    if set(needs) != {"validation-plan", *policy.jobs}:
+        raise ContractError("aggregate job dependencies do not match policy")
+    results: list[tuple[str, str]] = []
+    failures: list[str] = []
+    selected_outcomes: list[tuple[str, str]] = []
+    for job in ("validation-plan", *policy.jobs):
+        result = _job_result(job, needs[job])
+        required = job == "validation-plan" or job in selected
+        if required and result != "success":
+            failures.append(f"selected {job} concluded {result}")
+            selected_outcomes.append((job, result))
+        elif not required and result not in {"success", "skipped"}:
+            failures.append(f"unselected {job} concluded {result}")
+        results.append((job, result))
+    if failures:
+        raise GateFailure("; ".join(failures), selected_outcomes=tuple(selected_outcomes))
+    return results
+
+
+def _job_result(job: str, value: object) -> str:
+    outcome = object_value(value, f"{job} outcome")
+    result = outcome.get("result")
+    if not isinstance(result, str) or result not in {"success", "failure", "cancelled", "skipped"}:
+        raise ContractError(f"{job} has a missing or unknown result")
+    return result
+
+
+def _verify_selection(
+    plan_value: object,
+    policy: Policy,
+    comparison: Comparison,
+    expected_plan: dict[str, object] | None,
+) -> set[str]:
     plan = object_value(plan_value, "validation plan")
     keys = {
         "schema",
@@ -98,30 +141,7 @@ def verify_gate(
         plan[key] != expected_plan[key] for key in ("profiles", "profile", "jobs")
     ):
         raise ContractError("plan selections differ from an independent exact-candidate comparison")
-    needs = object_value(needs_value, "aggregate job dependencies")
-    if set(needs) != {"validation-plan", *policy.jobs}:
-        raise ContractError("aggregate job dependencies do not match policy")
-    results: list[tuple[str, str]] = []
-    failures: list[str] = []
-    for job in ("validation-plan", *policy.jobs):
-        outcome = object_value(needs[job], f"{job} outcome")
-        result = outcome.get("result")
-        if not isinstance(result, str) or result not in {
-            "success",
-            "failure",
-            "cancelled",
-            "skipped",
-        }:
-            raise ContractError(f"{job} has a missing or unknown result")
-        required = job == "validation-plan" or jobs[job] is True
-        if required and result != "success":
-            failures.append(f"selected {job} concluded {result}")
-        elif not required and result not in {"success", "skipped"}:
-            failures.append(f"unselected {job} concluded {result}")
-        results.append((job, result))
-    if failures:
-        raise GateFailure("; ".join(failures))
-    return results
+    return selected
 
 
 def _devcontainer_receipt(outcome: dict[str, object], tested_sha: str) -> None:
@@ -129,7 +149,10 @@ def _devcontainer_receipt(outcome: dict[str, object], tested_sha: str) -> None:
     if not isinstance(result, str) or result not in {"success", "failure", "cancelled", "skipped"}:
         raise ContractError(f"{DEVCONTAINER_JOB} has a missing or unknown result")
     if result != "success":
-        raise GateFailure(f"selected {DEVCONTAINER_JOB} concluded {result}")
+        raise GateFailure(
+            f"selected {DEVCONTAINER_JOB} concluded {result}",
+            selected_outcomes=((DEVCONTAINER_JOB, result),),
+        )
     outputs = object_value(outcome.get("outputs"), f"{DEVCONTAINER_JOB} outputs")
     candidate = exact_sha(outputs.get("candidate_sha"), "Dev Container candidate receipt")
     if candidate != tested_sha:
@@ -164,3 +187,67 @@ def verify_devcontainer_gate(
     if seed:
         results.append((DEVCONTAINER_JOB, "success"))
     return results
+
+
+def supplemental_gate_diagnostics(
+    plan_json: str,
+    needs_value: object,
+    policy: Policy,
+    comparison: Comparison,
+    *,
+    expected_plan: dict[str, object],
+    native_selected: bool | None,
+    devcontainer: bool,
+) -> GateDiagnostics:
+    """Collect independently checked outcomes after the original gate decided its verdict."""
+    if not isinstance(needs_value, dict) or len(needs_value) > len(policy.jobs) + 3:
+        return (), False
+    seed = devcontainer and DEVCONTAINER_JOB not in policy.jobs
+    try:
+        selected = _verify_selection(json.loads(plan_json), policy, comparison, expected_plan)
+        if devcontainer:
+            require_devcontainer_policy(policy, seed=seed)
+    except (ContractError, json.JSONDecodeError):
+        return (), False
+
+    needs = dict(needs_value)
+    outcomes: list[tuple[str, str]] = []
+    complete = True
+    if native_selected is not None:
+        try:
+            _, result = verify_native_conformance(needs, native_selected, comparison.tested_sha)
+            if native_selected:
+                outcomes.append((NATIVE_JOB, result))
+        except GateFailure as error:
+            outcomes.extend(error.selected_outcomes)
+        except ContractError:
+            complete = False
+        needs.pop(NATIVE_JOB, None)
+
+    if seed:
+        try:
+            _devcontainer_receipt(
+                object_value(needs.pop(DEVCONTAINER_JOB, None), f"{DEVCONTAINER_JOB} outcome"),
+                comparison.tested_sha,
+            )
+            outcomes.append((DEVCONTAINER_JOB, "success"))
+        except GateFailure as error:
+            outcomes.extend(error.selected_outcomes)
+        except ContractError:
+            complete = False
+
+    if set(needs) != {"validation-plan", *policy.jobs}:
+        complete = False
+    for job in ("validation-plan", *policy.jobs):
+        try:
+            result = _job_result(job, needs.get(job))
+            if devcontainer and job == DEVCONTAINER_JOB and result == "success":
+                _devcontainer_receipt(
+                    object_value(needs[job], f"{job} outcome"), comparison.tested_sha
+                )
+        except ContractError:
+            complete = False
+            continue
+        if job == "validation-plan" or job in selected:
+            outcomes.append((job, result))
+    return tuple(outcomes), complete

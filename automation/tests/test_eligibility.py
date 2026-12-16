@@ -33,6 +33,57 @@ BASE, HEAD, SOURCE, IMPLEMENTATION, TREE = (letter * 40 for letter in "abcef")
 REPOSITORY = "Strukturpiloten/boxferry"
 
 
+def scheduled_page_fixture(
+    repository: str, data: dict[str, Any], rows: list[dict[str, Any]]
+) -> dict[str, Any]:
+    variables = data["variables"]
+    assert f"{variables['owner']}/{variables['name']}" == repository
+    assert "states:[OPEN]" in data["query"]
+    assert "orderBy:{field:CREATED_AT,direction:ASC}" in data["query"]
+    edges = [
+        {
+            "cursor": f"fixture-{pr['number']}",
+            "node": {
+                "number": pr["number"],
+                "state": "OPEN",
+                "headRefOid": pr.get("head", {}).get("sha", "0" * 40),
+                "repository": {"nameWithOwner": repository},
+            },
+        }
+        for pr in sorted(rows, key=lambda pr: pr["number"])
+    ]
+    after = variables["after"]
+    cursors = [edge["cursor"] for edge in edges]
+    if after is not None and after not in cursors:
+        return {
+            "data": {"repository": None},
+            "errors": [
+                {
+                    "type": "INVALID_CURSOR_ARGUMENTS",
+                    "path": ["repository", "pullRequests", "edges"],
+                }
+            ],
+        }
+    start = 0 if after is None else cursors.index(after) + 1
+    end = start + variables["first"]
+    page = edges[start:end]
+    return {
+        "data": {
+            "repository": {
+                "nameWithOwner": repository,
+                "pullRequests": {
+                    "totalCount": len(edges),
+                    "edges": page,
+                    "pageInfo": {
+                        "hasNextPage": end < len(edges),
+                        "endCursor": page[-1]["cursor"] if page else None,
+                    },
+                },
+            }
+        }
+    }
+
+
 class API(subject.GitHub):
     def __init__(self) -> None:
         super().__init__(REPOSITORY, "not-a-real-token")
@@ -75,6 +126,9 @@ class API(subject.GitHub):
             return deepcopy(value)
         if method != "POST" or path != "/graphql":
             raise AssertionError("unexpected request")
+        if data and "pullRequests(first:" in data["query"]:
+            rows = self.items("pulls?state=open&per_page=100&sort=updated&direction=desc")
+            return scheduled_page_fixture(self.repository, data, rows)
         return deepcopy(self.graph)
 
     def artifact(self, artifact_id: int) -> bytes:
@@ -525,7 +579,7 @@ class EligibilityTests(unittest.TestCase):
                 self.assertFalse(subject.trusted_run(self.api, run, IMPLEMENTATION, "main"))
 
     def test_prior_state_restoration_uses_only_verified_service_artifact(self) -> None:
-        self.install_artifact()
+        self.install_artifact(dict(state_payload(), scan_cursor=17, scan_after="fixture-17"))
         self.api.responses[
             "actions/workflows/dependency-eligibility.yml/runs?per_page=30&status=success"
         ] = {
@@ -535,6 +589,7 @@ class EligibilityTests(unittest.TestCase):
         self.assertIsNotNone(state)
         assert state is not None
         self.assertEqual(state["dependency_state"]["first_seen"]["f" * 64], "2026-10-30T12:00:00Z")
+        self.assertEqual((state["scan_cursor"], state["scan_after"]), (17, "fixture-17"))
         self.api.responses["actions/runs/10"]["event"] = "pull_request"
         self.assertIsNone(subject.previous_state(self.api, IMPLEMENTATION, "main", NOW))
 
@@ -543,6 +598,7 @@ class EligibilityTests(unittest.TestCase):
         value["implementation_revision"] = source
         value["reruns"] = {HEAD: 50}
         value["scan_cursor"] = 17
+        value["scan_after"] = "fixture-17"
         value["dependency_state"]["unrecognized_old_policy"] = "must not migrate"
         self.install_artifact(value)
         self.api.responses["actions/runs/10"] = run_metadata(implementation=source)
@@ -574,6 +630,7 @@ class EligibilityTests(unittest.TestCase):
         self.assertEqual(restored["reports"], {})
         self.assertEqual(restored["reruns"], {HEAD: 50})
         self.assertEqual(restored["scan_cursor"], 0)
+        self.assertNotIn("scan_after", restored)
         self.assertTrue(restored["observations_migrated"])
         self.assertEqual(restored["implementation_revision"], "d" * 40)
         self.assertEqual(original["reruns"], {HEAD: 50})
@@ -4829,7 +4886,7 @@ jobs_extra:
             "workflow_runs": []
         }
         previous = state_payload()
-        previous["scan_cursor"] = 18
+        previous.update(scan_cursor=18, scan_after="fixture-18")
         visited: list[int] = []
 
         def absent_candidate(api: subject.GitHub, number: int) -> subject.Candidate:
@@ -4853,7 +4910,7 @@ jobs_extra:
             )
             self.assertEqual(visited, [19, 20])
             self.assertEqual(payload["scan_cursor"], 20)
-            previous["scan_cursor"] = payload["scan_cursor"]
+            previous.update(payload)
             visited.clear()
             subject.service(
                 self.api,
@@ -4866,7 +4923,7 @@ jobs_extra:
             )
             self.assertEqual(visited, [17, 18])
 
-    def test_budget_exhaustion_retains_cursor_at_last_evaluated_pr(self) -> None:
+    def test_budget_exhaustion_advances_only_the_started_pr_cursor(self) -> None:
         self.api.responses["actions/runs/11"] = run_metadata(11)
         self.api.responses["pulls/18"] = pr_metadata(18, merge="d" * 40)
         self.bind_merge("d" * 40)
@@ -4909,6 +4966,7 @@ jobs_extra:
                 now=NOW,
             )
         self.assertEqual(payload["scan_cursor"], 17)
+        self.assertEqual(set(payload["reports"]), {HEAD})
 
     def test_registry_budget_reserves_time_and_api_capacity_to_persist_state(self) -> None:
         self.api.requests = 450

@@ -64,6 +64,9 @@ class Provider:
         self.subject = subject
         self.reads: list[tuple[str, str]] = []
 
+    def check_scheduled_work(self, *, state: dict[str, Any]) -> None:
+        """These direct evaluator fixtures run without a scheduled work scope."""
+
     def get(self, endpoint: str) -> dict[str, Any]:
         if endpoint.startswith("compare/"):
             return {

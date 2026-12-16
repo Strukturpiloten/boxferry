@@ -689,7 +689,7 @@ class RetainedOriginalTests(unittest.TestCase):
                 self.call(previous)  # Neither suspended nor consumed allowance resets.
                 self.assertEqual(len(self.effects()), 1 if kind == "live" else 0)
 
-    def test_retained_budget_stop_preserves_last_evaluated_scheduled_cursor(self) -> None:
+    def test_retained_budget_stop_keeps_a_shared_attempt_next_for_a_full_turn(self) -> None:
         self.api.responses[""] = {"default_branch": "main"}
         self.api.responses[f"compare/{B}...main"] = {"status": "ahead"}
         self.api.responses["actions/runs/100"] = {
@@ -734,8 +734,8 @@ class RetainedOriginalTests(unittest.TestCase):
             state, reports = args[0], args[3]
             assert isinstance(state, dict) and isinstance(reports, dict)
             if number == 18:
-                api.requests = 451
-                raise core.EligibilityError("authored request budget stop")
+                api.defer_scheduled_work()
+                raise core.ScheduledBudgetDeferred(state)
             reports[OLD_MERGE] = {
                 **passing(
                     core.Candidate(P, OLD_MERGE, 17, H, "renovate[bot]", "Bot", "pull_request")
@@ -761,6 +761,7 @@ class RetainedOriginalTests(unittest.TestCase):
                 now=NOW,
             )
         self.assertEqual(payload["scan_cursor"], 17)
+        self.assertEqual(payload["scan_after"], "fixture-17")
         self.assertEqual(set(payload["reports"]), {OLD_MERGE})
         self.assertEqual(self.effects(), [])
 

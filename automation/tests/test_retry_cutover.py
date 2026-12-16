@@ -1321,7 +1321,7 @@ class CutoverTests(unittest.TestCase):
                             original: Callable[[Request, float], io.BytesIO] = opened,
                         ) -> io.BytesIO:
                             nonlocal failures, queue_reads
-                            if request.full_url.endswith("/graphql"):
+                            if isinstance(request.data, bytes) and b"mergeQueue(" in request.data:
                                 queue_reads += 1
                             if (
                                 fail_archive
@@ -1385,7 +1385,7 @@ class CutoverTests(unittest.TestCase):
                     original: Callable[[Request, float], io.BytesIO] = opened,
                 ) -> io.BytesIO:
                     nonlocal reads
-                    if request.full_url.endswith("/graphql"):
+                    if isinstance(request.data, bytes) and b"mergeQueue(" in request.data:
                         reads += 1
                         if scenario == "unavailable":
                             raise HTTPError(

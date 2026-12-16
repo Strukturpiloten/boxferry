@@ -8,6 +8,7 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Mapping
@@ -27,6 +28,49 @@ _SENSITIVE_OPTION = re.compile(
 
 class RunCancelled(Exception):
     """The caller cancelled a run; its process group must be cleaned up."""
+
+
+def append_job_summary(
+    path: Path | None, render: Callable[[], str], *protected: Path | None
+) -> None:
+    """Keep optional human output outside the verdict and machine evidence."""
+    if path is None:
+        return
+    try:
+        controls = (
+            Path(value)
+            for name in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE")
+            if (value := os.environ.get(name))
+        )
+        destinations = [item for item in (*protected, *controls) if item is not None]
+        resolved = path.resolve()
+        if any(
+            os.path.abspath(item) == os.path.abspath(path) or item.resolve() == resolved
+            for item in destinations
+        ):
+            return
+        text = render()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags, 0o666), "a", encoding="utf-8") as output:
+            identity = os.fstat(output.fileno())
+            if not stat.S_ISREG(identity.st_mode):
+                return
+            # Compare the opened object immediately before writing, including hard links.
+            for item in destinations:
+                try:
+                    if os.path.samestat(identity, item.stat()):
+                        return
+                except FileNotFoundError:
+                    continue
+            if any(os.path.samestat(identity, os.fstat(fd)) for fd in (1, 2)):
+                return
+            output.write(text)
+    except RunCancelled:
+        raise
+    except Exception:
+        # Only presentation and its destination run inside this boundary.
+        pass
 
 
 @dataclass(frozen=True)

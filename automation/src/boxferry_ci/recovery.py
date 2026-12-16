@@ -3204,6 +3204,7 @@ def recover(
     branch: str,
     now: datetime,
     context: ServiceContext,
+    diagnostics: core.OperatorObservations | None = None,
 ) -> dict[str, Any]:
     """Prepare then consume one older-base recovery; equal-base retries stay separate."""
     if candidate.scope != "pull_request":
@@ -3224,6 +3225,8 @@ def recover(
         identifier = summary.get("id")
         if type(identifier) is not int or identifier < 1:
             raise RecoveryRefused("original CI identifier is malformed")
+        if diagnostics is not None:
+            diagnostics.record_run(identifier, summary)
         return recover_run(
             api,
             identifier,

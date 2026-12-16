@@ -59,6 +59,76 @@ class MetadataCoverage:
         return cls(since, through)
 
 
+def scheduled_cursor(value: object) -> str | None:
+    """Read an opaque scheduling hint without invalidating the trusted checkpoint."""
+    if isinstance(value, str) and re.fullmatch(r"[!-~]{1,512}", value):
+        return value
+    return None
+
+
+@dataclass
+class ScheduledScan:
+    """Keep optional scheduling hints separate from authenticated policy evidence."""
+
+    number: int
+    after: str | None
+    backup: tuple[str | None, int] = (None, 0)
+    refusals: int = 0
+    ordinary_next: bool = False
+
+    @classmethod
+    def restore(cls, state: dict[str, Any]) -> ScheduledScan:
+        number = state.get("scan_cursor", 0)
+        after = scheduled_cursor(state.get("scan_after")) if number else None
+        scan = cls(number, after, ordinary_next=state.get("scan_ordinary_next") is True)
+        saved = state.get("scan_recovery")
+        if after is None or not isinstance(saved, dict):
+            return scan
+        count = saved.get("refusals")
+        if type(count) is int and 0 <= count <= 2:
+            scan.refusals = count
+        backup_number, value = saved.get("number"), saved.get("after")
+        backup = scheduled_cursor(value)
+        if (
+            type(backup_number) is int
+            and 0 < backup_number < number
+            and backup is not None
+            and backup != after
+        ):
+            scan.backup = backup, backup_number
+        return scan
+
+    @property
+    def position(self) -> tuple[str | None, int]:
+        if self.refusals == 2:
+            return self.backup
+        return self.after, self.number if self.after else 0
+
+    def refused(self, *, invalid_cursor: bool = False) -> None:
+        if self.refusals == 2:
+            self.wrap()  # The overlap was unusable too. Start a new rotation.
+        elif self.after is not None:
+            self.refusals = 2 if invalid_cursor else self.refusals + 1
+
+    def advance(self, cursor: str, number: int, previous: tuple[str | None, int]) -> None:
+        self.after, self.number, self.backup, self.refusals = cursor, number, previous, 0
+
+    def wrap(self) -> None:
+        self.after, self.backup, self.refusals = None, (None, 0), 0
+
+    def checkpoint(self) -> dict[str, Any]:
+        return {
+            "scan_cursor": self.number,
+            "scan_after": self.after,
+            "scan_recovery": {
+                "after": self.backup[0],
+                "number": self.backup[1],
+                "refusals": self.refusals,
+            },
+            "scan_ordinary_next": self.ordinary_next,
+        }
+
+
 def ordinary_status_name(implementation: str, pull_request: int) -> str:
     return f"Dependency eligibility / ordinary {revision(implementation)} PR {pull_request}"
 
