@@ -17,16 +17,21 @@ Use separate logs for DockerLens's later native shell and KubernetesLens's indep
 | The aggregate shows a separate audit, integrity, API or native failure  | Resolve that failure. A passing age check cannot answer it.                                                                                                            |
 
 The protected base's `.github/automation.json` selects the immutable admission
-reader. That reader revision determines the default queue timeout and the receipt
-scope checks. Updating only the proposed workflow pin leaves the base-selected
-reader in use.
+reader. That reader revision determines the default timeout and receipt scope
+checks. Updating only the proposed workflow pin leaves the base-selected reader
+in use.
 
-The updated reader gives the hosted `merge_group` receipt step up to 120 seconds
-inside the shared workflow's five-minute job. This includes polling, artifact
-download and verification. Compare the receipt-step deadline with the publisher's
-completed-success time and artifact availability. A pass published after the
-deadline cannot repair that attempt. Ordinary PR and fresh binding waiters keep
-their own defaults.
+The updated reader defaults to 120 seconds for hosted event-bound `pull_request`
+and `merge_group` receipt waits inside the shared workflow's five-minute job.
+That deadline covers the initial scope and repository reads, polling, artifact
+download and verification. Nonhosted callers and other event types default to
+90 seconds. Fresh binding uses its separate 90-second receipt window. Explicit
+timeouts keep their existing bounds.
+
+Compare the receipt-step deadline with the time when the publisher's whole run
+was visible as completed and successful and the exact report was readable in its
+live artifact. A success status with an empty report archive supplies no receipt.
+A pass that becomes usable after the deadline cannot repair that attempt.
 
 The updated reader requires a completed, unmarked `merge_group` receipt for a
 hosted queue wait. A shared status that points to an ordinary or historical

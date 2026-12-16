@@ -5220,10 +5220,10 @@ def hosted_ordinary_context(api: GitHub, head: str, base: str, implementation: s
 
 
 def main(argv: list[str] | None = None) -> int:
-    hosted_queue = (
-        os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("GITHUB_EVENT_NAME") == "merge_group"
-    )
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    hosted_event = os.environ.get("GITHUB_EVENT_NAME")
+    hosted_queue = hosted and hosted_event == "merge_group"
+    hosted_receipt_wait = hosted and hosted_event in {"pull_request", "merge_group"}
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
     capability = subcommands.add_parser("reader-contract")
@@ -5242,7 +5242,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             child.add_argument("--candidate-sha", required=True)
             child.add_argument("--expected-base-sha", required=True)
-            child.add_argument("--timeout", type=int, default=120 if hosted_queue else 90)
+            child.add_argument("--timeout", type=int, default=120 if hosted_receipt_wait else 90)
     options = parser.parse_args(argv)
     try:
         if options.command == "reader-contract":
