@@ -306,6 +306,11 @@ class API(core.GitHub):
             return {"sha": C, "committer": {"date": "2026-11-03T12:00:00Z"}}
         if method != "POST" or path != "/graphql" or data is None:
             raise AssertionError("unexpected external request")
+        if "pullRequests(first:" in data["query"]:
+            from test_eligibility import scheduled_page_fixture
+
+            rows = self.items("pulls?state=open&per_page=100&sort=updated&direction=desc")
+            return scheduled_page_fixture(self.repository, data, rows)
         if "itemTypes:[LABELED_EVENT,UNLABELED_EVENT]" not in data["query"]:
             raise AssertionError("label history must exclude unrelated timeline events")
         return deepcopy(self.timeline)

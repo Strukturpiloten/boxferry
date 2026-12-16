@@ -532,7 +532,7 @@ class FreshReader(unittest.TestCase):
                 get: Callable[[str], dict] = get,
             ) -> dict:
                 if budget and suffix.startswith("actions/workflows/ci.yml/runs?head_sha="):
-                    api.requests = 450
+                    api.requests = api.request_limit
                     raise core.EligibilityError("metadata budget reserved for persistence")
                 return get(suffix)
 
@@ -552,5 +552,8 @@ class FreshReader(unittest.TestCase):
             self.assertEqual(result["scan_cursor"], 5 if budget else 17)
             self.assertEqual(result["reruns"], {})
             self.assertEqual(result["recoveries"], {})
-            self.assertIn("merge candidate unavailable", result["infrastructure_errors"][0])
+            self.assertIn(
+                "scheduled proof deferred" if budget else "merge candidate unavailable",
+                result["infrastructure_errors"][0],
+            )
             self.assertEqual([path for path, _ in api.posts], [f"statuses/{queue_sha}"])

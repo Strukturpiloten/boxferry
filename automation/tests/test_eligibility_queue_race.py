@@ -639,7 +639,11 @@ class QueueRaceTests(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(output.read_text())
             self.assertEqual(payload["reports"], {})
-            self.assertIn("Deferred PR", summary.read_text())
+            self.assertIn(
+                f"- PR #{NUMBER}, source `{H}`. "
+                "Candidate proof deferred. A callback or schedule can recheck.",
+                summary.read_text().splitlines(),
+            )
             self.assert_preserved(payload)
             evaluate.assert_not_called()
             self.assertEqual(self.api.posts, [])

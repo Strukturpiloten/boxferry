@@ -65,6 +65,9 @@ incomplete drainage or exceeded budgets fail validation.
 Diagnostics contain validated identities, stages and counts; unknowns are `null`.
 Four bounded records exclude raw API, environment and credential values and confer no authority.
 
+The [dependency CI runbook](development/dependency-ci-diagnostics.md) covers holds,
+receipt timeouts, stale CI, suspended recovery and independent required jobs.
+
 ## Read-only release inventory
 
 Credential-free [inventory preparation](../.github/workflows/shared-release-inventory.yml) requires

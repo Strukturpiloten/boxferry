@@ -626,7 +626,11 @@ class MergedQueueTests(unittest.TestCase):
                 )
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(output.read_text())["reports"], {})
-            self.assertIn("No action for PR #209", summary.read_text())
+            self.assertIn(
+                f"- PR #209, source `{FIXTURE['pr']['head']['sha']}`. "
+                "The exact callback closed without needing further evaluation.",
+                summary.read_text().splitlines(),
+            )
             self.assertEqual(self.api.posts, [])
 
     def test_later_ordinary_pr_keeps_receipt_access_without_authorized_record(self) -> None:
