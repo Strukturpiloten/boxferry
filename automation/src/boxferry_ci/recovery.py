@@ -22,12 +22,15 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
 
 from . import eligibility as core
 from .admission import MANIFEST_PATH, parse_manifest
 from .eligibility_state import validate_state
+
+if TYPE_CHECKING:
+    from .retry_routes import RequiredAccounting
 
 HINT_FILE = "dependency-candidate-hint.json"
 HINT_LIMIT = 16 * 1024
@@ -70,8 +73,10 @@ READER_CLOSURE = (
     "automation/src/boxferry_ci/operational.py",
     "automation/src/boxferry_ci/private_api_delta.py",
     "automation/src/boxferry_ci/queue_tree.py",
+    "automation/src/boxferry_ci/retry_accounting.py",
     "automation/src/boxferry_ci/retry_cutover.py",
     "automation/src/boxferry_ci/retry_evidence.py",
+    "automation/src/boxferry_ci/retry_routes.py",
     "automation/src/boxferry_ci/recovery.py",
     "automation/src/boxferry_ci/runner.py",
     "automation/pyproject.toml",
@@ -177,6 +182,10 @@ _DOCKER_REQUIRED_GATE = (
 
 class RecoveryRefused(ValueError):
     """Missing proof keeps the ordinary candidate policy in force."""
+
+
+class AccountingPreclaimDeferred(RecoveryRefused):
+    """The selected route deferred before there was any ledger claim."""
 
 
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -746,6 +755,7 @@ class ServiceContext:
     can_prepare: bool
     can_effect: bool
     checkpoint_run: dict[str, Any] | None = None
+    retry_accounting: RequiredAccounting | None = None
 
 
 def effect_floor(api: core.GitHub, implementation: str) -> datetime:
@@ -1787,7 +1797,7 @@ def observation_context(
 
 def require_effect(
     api: core.GitHub, context: ServiceContext, implementation: str, branch: str
-) -> None:
+) -> dict[str, Any]:
     """Fresh exact-attempt and monotonic checks immediately before either action path."""
     if not context.can_effect or context.checkpoint_run is None:
         raise RecoveryRefused("no completed clean same-C checkpoint authorizes this service effect")
@@ -1838,6 +1848,7 @@ def require_effect(
         context.can_effect = False
         context.can_prepare = False
         raise RecoveryRefused(str(context.frontier["fence"]))
+    return current
 
 
 def reader_reference(run: dict[str, Any], revision: str) -> None:
@@ -2288,6 +2299,13 @@ def consume(
         return
     identifier = run["id"]
     label_handoff = reservation["kind"] in {"handoff", "native-legacy-handoff"}
+    mode = context.retry_accounting
+    if mode is not None and (
+        label_handoff
+        or candidate.scope != "pull_request"
+        or reservation["kind"] not in {"retained-original", "retained-graph"}
+    ):
+        raise RecoveryRefused("protected accounting does not admit this recovery route")
     if retained is None:
         confirmed = original_run(
             api,
@@ -2297,7 +2315,7 @@ def consume(
             excluded_jobs=excluded_jobs,
             age_candidate=historical_candidate,
         )
-        protection(api, branch)
+        protection_proof = protection(api, branch)
         if label_handoff:
             require_live_rebase(api, candidate, branch, source_ref=source_ref)
         elif not core.still_current(api, candidate, branch, defer_on_deadline=True):
@@ -2306,7 +2324,7 @@ def consume(
         fresh = retained_proof(api, candidate.number, reservation["authority"], branch)
         if fresh != retained or reservation.get("original_identity_sha256") != fresh.identity:
             raise RecoveryRefused("retained original changed before consuming prepared recovery")
-        protection(api, branch)
+        protection_proof = protection(api, branch)
         if retained_pr(api, candidate.number, branch) != RetainedBinding(
             fresh.historical, fresh.target, fresh.identity
         ):
@@ -2338,7 +2356,7 @@ def consume(
         raise RecoveryRefused("original retry has no compatible immutable reader receipt")
     # The reader and strict protection checks can take time. Revalidate the
     # exact writer and retry budget immediately before recording the effect.
-    require_effect(api, context, reservation["authority"], branch)
+    actor = require_effect(api, context, reservation["authority"], branch)
     api.check_deadline()
     if label_handoff:
         require_live_rebase(api, candidate, branch, source_ref=source_ref)
@@ -2378,14 +2396,48 @@ def consume(
         ):
             raise RecoveryRefused("original attempt changed before the failed-jobs request")
     api.check_deadline()
-    reservation["phase"] = "attempted"
-    reservation["effect_service_run"] = service_run
+
+    def record_attempt() -> None:
+        reservation["phase"] = "attempted"
+        reservation["effect_service_run"] = service_run
+
+    def record_charge() -> None:
+        reservation["phase"] = "uncertain"
+        reservation["effect_service_run"] = service_run
+
     try:
-        if label_handoff:
+        if mode is not None:
+            from . import retry_routes
+
+            if historical_receipt is None:
+                raise RecoveryRefused("accounting retry lacks a historical receipt")
+            retry_routes.retained(
+                api,
+                mode,
+                context,
+                actor,
+                branch,
+                candidate,
+                confirmed,
+                reservation,
+                protection_proof,
+                historical_receipt,
+                retained,
+                historical_candidate,
+                current_receipt,
+                excluded_jobs,
+                record_charge,
+                record_attempt,
+            )
+        elif label_handoff:
+            record_attempt()
             api.post(f"issues/{candidate.number}/labels", {"labels": [REBASE_LABEL]})
         else:
+            record_attempt()
             api.post(f"actions/runs/{identifier}/rerun-failed-jobs", {})
     except ValueError:
+        if reservation["phase"] != "attempted":
+            raise
         reservation["phase"] = "uncertain"
         # Reconciliation only: a timeout can never trigger another POST.
         if label_handoff:
@@ -2839,6 +2891,8 @@ def native_handoff(
     now: datetime,
     context: ServiceContext,
 ) -> None:
+    if context.retry_accounting is not None:
+        return
     if spent_reservation(reservations, run["id"], candidate, label=True):
         return
     if not report_matches(report, candidate):
@@ -3097,6 +3151,8 @@ def recover_run(
         if label_handoff:
             return state
         raise
+    except AccountingPreclaimDeferred as error:
+        raise RecoveryProofDeferred(str(error), evaluated_state) from error
     except ValueError as error:
         if (
             isinstance(error, core.PROOF_TIMEOUTS)
@@ -3514,6 +3570,8 @@ def recover_retained(
                 historical_receipt=historical_receipt,
             )
         return state
+    except AccountingPreclaimDeferred as error:
+        raise RecoveryProofDeferred(str(error), state) from error
     except ValueError as error:
         if isinstance(error, core.PROOF_TIMEOUTS) and (
             reservation is None or reservation["phase"] == "prepared"

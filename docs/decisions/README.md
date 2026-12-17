@@ -8,6 +8,9 @@ active table; superseded records are history and are read only when that history
 
 ## Proposed decisions
 
+[ADR 0106](0106-durable-dependency-retry-accounting.md) proposes default-off same-job
+accounting for dependency PR retries, with durable charges and verified writer closure.
+
 [ADR 0104](0104-fresh-pr-tested-base-binding.md) adds explicit ordinary-PR source binding
 for stale event bases, with independent service graph evaluation and immutable-job SHA proof.
 

@@ -357,6 +357,7 @@ class FreshIntegration(unittest.TestCase):
                 "pending": [],
             },
             can_effect=True,
+            retry_accounting=None,
             ordinary_after=None,
         )
 
