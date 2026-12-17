@@ -1,10 +1,14 @@
 """Disconnected controls for accounting settlement in protected reconciliation."""
 
 import hashlib
+import json
+import tempfile
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import ANY, patch
 
@@ -17,6 +21,7 @@ from boxferry_ci import retry_accounting as ledger
 C = scenarios.C
 NOW = scenarios.NOW
 LINEAGE = "a" * 64
+GENERATION = "e" * 64
 OLD_TESTED = "a" * 40
 SECOND_TESTED = "b" * 40
 THIRD_TESTED = "1" * 40
@@ -75,8 +80,8 @@ class StatusWitness:
         observed = self.closed.get(close)
         if observed is None:
             return None
-        observed_cutover, digest = observed
-        return retry_cutover.StatusQuiescence(close, observed_cutover, digest, challenge)
+        proof_cutover, digest = observed
+        return retry_cutover.StatusQuiescence(close, proof_cutover, digest, challenge)
 
 
 class ScopedPredecessorTests(unittest.TestCase):
@@ -113,7 +118,7 @@ class ScopedPredecessorTests(unittest.TestCase):
         self.cutover = self.anchor["recovery_frontier"]["cutover"]
         self.witness = Witness()
         self.status_witness = StatusWitness()
-        self.actor = self.case.fixture.service_run(2004, NOW + timedelta(minutes=4))
+        self.actor: dict[str, Any] = self.case.fixture.service_run(2004, NOW + timedelta(minutes=4))
         self.actor.update(
             status="queued",
             conclusion=None,
@@ -128,9 +133,6 @@ class ScopedPredecessorTests(unittest.TestCase):
         self.assertFalse(pending["recovery_frontier"]["authority"])
         self.actor = {**self.actor, "status": "completed", "conclusion": "cancelled"}
         self.case.api.add(self.actor)
-        actor_id = self.actor["id"]
-        assert type(actor_id) is int
-        self.actor_id = actor_id
         scope = ledger.RunScope(
             self.case.api.repository,
             891,
@@ -138,18 +140,29 @@ class ScopedPredecessorTests(unittest.TestCase):
             scenarios.WORKFLOW,
             self.actor["head_sha"],
             C,
-            self.actor_id,
+            self.actor["id"],
             1,
         )
         self.close = ledger.CloseRecord(scope, checkpoint(20))
         self.minimum = checkpoint(25)
+        self.members = [scope]
+        self.results: list[retry_cutover.VerifiedPredecessorInterval] = []
+        self.restored: dict[str, Any] | None = None
 
     @property
     def pending_pair(self) -> dict[str, int]:
         return {"run_id": 2004, "run_attempt": 1}
 
     def charge(
-        self, sequence: int, original: int, pr: int, tested: str, *other_tested: str
+        self,
+        sequence: int,
+        original: int,
+        pr: int,
+        tested: str,
+        *other_tested: str,
+        writer: ledger.Writer | None = None,
+        generation: str = "3" * 64,
+        admitted_at: datetime = NOW,
     ) -> ledger.ChargeRecord:
         graph = ledger.Graph(pr, tested, tested, scenarios.B)
         live = ledger.Graph(pr, tested, other_tested[0], C) if other_tested else None
@@ -176,12 +189,12 @@ class ScopedPredecessorTests(unittest.TestCase):
             "9" * 64 if live else None,
         )
         admission = ledger.Admission(
-            ledger.Writer(self.close.scope, 8001),
+            writer if writer is not None else ledger.Writer(self.close.scope, 8001),
             "1" * 64,
             binding,
-            "3" * 64,
-            NOW + timedelta(minutes=5),
-            NOW + timedelta(minutes=6),
+            generation,
+            admitted_at + timedelta(minutes=5),
+            admitted_at + timedelta(minutes=6),
         )
         request = ledger.ClaimRequest(
             admission.writer,
@@ -206,19 +219,27 @@ class ScopedPredecessorTests(unittest.TestCase):
         *,
         closes: tuple[ledger.CloseRecord, ...] | None = None,
         history_gap: int | None = None,
+        with_proof: bool = True,
+        generation: str = GENERATION,
+        callback: bool = False,
     ) -> dict[str, Any]:
-        proof = retry_cutover.PredecessorAccounting(
-            self.minimum,
-            (self.close,) if closes is None else closes,
-            self.witness,
-            self.status_witness,
+        proof = (
+            retry_cutover.PredecessorAccounting(
+                self.minimum,
+                (self.close,) if closes is None else closes,
+                self.witness,
+                self.status_witness,
+                generation,
+            )
+            if with_proof
+            else None
         )
         real_context = retry_cutover.context
 
         def observe(
             api: core.GitHub,
-            current: dict[str, object],
-            previous: dict[str, object] | None,
+            current: dict[str, Any],
+            previous: dict[str, Any] | None,
             implementation: str,
             branch: str,
             now: datetime,
@@ -226,7 +247,24 @@ class ScopedPredecessorTests(unittest.TestCase):
             cutover: retry_cutover.Cutover,
             *,
             observations: core.ObservationHistory | None = None,
+            accounting_enrollment: retry_cutover.AccountingEnrollment | None = None,
+            accounting_proof: retry_cutover.PredecessorAccounting | None = None,
+            accounting_result: Callable[[retry_cutover.VerifiedPredecessorInterval], None]
+            | None = None,
         ) -> recovery.ServiceContext:
+            self.restored = previous
+            assert accounting_enrollment is None
+            assert accounting_proof is None
+            assert accounting_result is None
+            current_scope = replace(
+                self.members[0],
+                caller_sha=current["head_sha"],
+                run=current["id"],
+                attempt=current["run_attempt"],
+            )
+            enrollment = retry_cutover.AccountingEnrollment(
+                self.cutover, GENERATION, LINEAGE, (*self.members, current_scope)
+            )
             if history_gap is not None:
                 assert observations is not None
                 observations.retained_gaps.add(history_gap)
@@ -240,17 +278,18 @@ class ScopedPredecessorTests(unittest.TestCase):
                 floor,
                 cutover,
                 observations=observations,
+                accounting_enrollment=enrollment,
                 accounting_proof=proof,
+                accounting_result=self.results.append,
             )
             self.assertFalse(result.can_prepare)
             self.assertFalse(result.can_effect)
-            checkpoint_run = result.checkpoint_run
-            assert checkpoint_run is not None
-            self.assertEqual(checkpoint_run["id"], self.anchor["run_id"])
+            assert result.checkpoint_run is not None
+            self.assertEqual(result.checkpoint_run["id"], self.anchor["run_id"])
             return result
 
         with patch.object(retry_cutover, "context", side_effect=observe):
-            state = self.case.visit(sequence)
+            state = self.completed_callback(sequence) if callback else self.case.visit(sequence)
         self.assertTrue(state["recovery_frontier"]["observation_only"])
         self.assertFalse(state["recovery_frontier"]["authority"])
         self.assertEqual(state["reports"], {})
@@ -469,6 +508,7 @@ class ScopedPredecessorTests(unittest.TestCase):
         }
         self.case.api.add(new_actor)
         self.close = ledger.CloseRecord(replace(prior_close.scope, run=2006), checkpoint(21))
+        self.members.append(self.close.scope)
         self.publish_proof(self.charge(13, 51, 21, OLD_TESTED))
 
         state = self.visit(7, closes=(prior_close, self.close))
@@ -487,6 +527,266 @@ class ScopedPredecessorTests(unittest.TestCase):
             "scan_cursor",
         ):
             self.assertEqual(state[field], prior_state[field])
+
+    def completed_callback(self, sequence: int, *, now: datetime | None = None) -> dict[str, Any]:
+        caller_id = 2000 + sequence
+        source_id = 30000 + sequence
+        repository = {"id": 891, "full_name": self.case.api.repository}
+        caller = self.case.fixture.service_run(caller_id, NOW + timedelta(minutes=sequence))
+        caller.update(
+            event="workflow_run",
+            workflow_id=scenarios.WORKFLOW,
+            run_number=sequence,
+            head_sha=self.case.target,
+            status="in_progress",
+            conclusion=None,
+            repository=repository,
+        )
+        self.case.api.add(caller)
+        self.case.api.responses[f"actions/runs/{source_id}"] = {
+            "id": source_id,
+            "run_attempt": 1,
+            "event": "pull_request",
+            "status": "completed",
+            "name": "CI",
+            "path": core.workflow_file(self.case.api.repository),
+            "repository": repository,
+            "head_repository": repository,
+            "head_sha": scenarios.H,
+            "pull_requests": [{"number": 17}],
+        }
+        self.case.api.responses[f"actions/runs/{source_id}/artifacts?per_page=100"] = {
+            "total_count": 0,
+            "artifacts": [],
+        }
+        self.case.api.responses["pulls/17"] = {
+            "number": 17,
+            "state": "closed",
+            "mergeable": None,
+            "base": {"ref": "main", "repo": repository},
+            "head": {"sha": scenarios.H, "repo": repository},
+            "user": {"login": "renovate[bot]", "type": "Bot"},
+        }
+        client = core.GitHub(self.case.api.repository, "fixture-token")
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(core, "build_opener", return_value=self.case.api),
+        ):
+            output = Path(temporary) / core.STATE_FILE
+            payload = core.service(
+                client,
+                event_name="workflow_run",
+                event={"action": "completed", "workflow_run": {"id": source_id}},
+                implementation=C,
+                run_id=caller_id,
+                output=output,
+                now=now if now is not None else NOW + timedelta(hours=2, seconds=sequence),
+            )
+            self.assertEqual(json.loads(output.read_bytes()), payload)
+        self.assertEqual(payload["no_action_candidates"][0]["source_run_id"], source_id)
+        self.case.api.add({**caller, "status": "completed", "conclusion": "success"})
+        self.save_frontier(payload)
+        self.case.previous = payload
+        return payload
+
+    def save_frontier(self, state: dict[str, Any], **fields: object) -> None:
+        identifier = state["run_id"]
+        state["recovery_frontier"].update(fields)
+        self.case.api.add(self.case.api.runs[identifier], state)
+        archive = self.case.api.archives[identifier + 10000]
+        inventory = self.case.api.responses[f"actions/runs/{identifier}/artifacts?per_page=100"]
+        inventory["artifacts"][0]["digest"] = "sha256:" + hashlib.sha256(archive).hexdigest()
+
+    def test_enrolled_b_c_d_reconcile_through_archives_after_proofless_callback(self) -> None:
+        self.publish_proof(self.charge(13, 4101, 21, OLD_TESTED))
+        b = self.visit(6, callback=True)
+        self.assertEqual(b["recovery_frontier"]["pending"], [])
+        self.assertEqual([result.writer.run for result in self.results], [2006])
+
+        c = self.visit(7, history_gap=self.anchor["run_id"], with_proof=False, callback=True)
+        assert self.restored is not None
+        self.assertEqual(self.restored["run_id"], b["run_id"])
+        self.assertEqual(c["recovery_frontier"]["pending"], [self.pending_pair])
+        self.assertFalse(c["recovery_frontier"]["cutover_terminal"])
+        self.assertEqual(c["reruns"], b["reruns"])
+        self.assertEqual([result.writer.run for result in self.results], [2006])
+
+        d = self.visit(8, callback=True)
+        assert self.restored is not None
+        self.assertEqual(self.restored["run_id"], c["run_id"])
+        self.assertNotIn("legacy_fence", self.restored["recovery_frontier"])
+        self.assertNotIn("legacy_fence", d["recovery_frontier"])
+        self.assertNotIn("observation_gaps", d["recovery_frontier"])
+        self.assertFalse(d["recovery_frontier"]["cutover_terminal"])
+        self.assertEqual(d["recovery_frontier"]["pending"], [])
+        self.assertEqual(d["reruns"], b["reruns"])
+        self.assertEqual(d["ordinary_subjects"], b["ordinary_subjects"])
+        self.assertEqual([result.writer.run for result in self.results], [2006, 2008])
+        result = self.results[-1]
+        self.assertEqual(result.writer.attempt, 1)
+        self.assertEqual(result.writer.implementation, C)
+        self.assertEqual(result.checkpoint.run, self.anchor["run_id"])
+        self.assertEqual(result.checkpoint.attempt, 1)
+        self.assertEqual(result.checkpoint_run_number, 3)
+        self.assertEqual(result.interval.since, NOW + timedelta(minutes=3))
+        self.assertEqual(result.interval.through, NOW + timedelta(minutes=8))
+        self.assertEqual(
+            (result.cutover, result.generation, result.lineage), (self.cutover, GENERATION, LINEAGE)
+        )
+        self.assertNotIn("accounting_result", d["recovery_frontier"])
+
+    def test_other_images_and_later_closes_cannot_attest_a_successful_writers_debit(self) -> None:
+        self.assert_intersecting_later_close(generation=GENERATION)
+
+    def test_mixed_generation_close_does_not_settle_either_writer(self) -> None:
+        self.assert_intersecting_later_close(generation="3" * 64)
+
+    def test_disjoint_close_cannot_explain_an_unproved_inherited_alias(self) -> None:
+        self.assert_intersecting_later_close(generation=GENERATION, disjoint=True)
+
+    def assert_intersecting_later_close(self, *, generation: str, disjoint: bool = False) -> None:
+        self.minimum = checkpoint(50)
+        self.publish_proof()
+        earlier_image = self.visit(6, callback=True)
+        subject = recovery.ordinary_subject(21, OLD_TESTED)
+        earlier_image["reruns"][OLD_TESTED] = 4101
+        earlier_image["ordinary_subjects"][subject] = 4101
+        self.save_frontier(earlier_image)
+
+        writer = self.visit(7, callback=True)
+        self.assertEqual(writer["reruns"][OLD_TESTED], 4101)
+        pair = {"run_id": 2007, "run_attempt": 1}
+        self.save_frontier(writer, pending=[pair])
+        scope = replace(self.members[0], run=2007)
+        self.members.append(scope)
+        empty = ledger.CloseRecord(scope, checkpoint(30))
+        self.witness.closes[scope] = CloseSnapshot(empty, self.minimum, ())
+        self.status_witness.closed[empty] = self.cutover, "0" * 64
+        self.results.clear()
+
+        # The earlier observer image had a valid archive, but cannot attest
+        # this debit. The verified empty close does not reconcile the mirror.
+        following = self.visit(8, closes=(self.close, empty), callback=True)
+        self.assertEqual(following["recovery_frontier"]["pending"], [pair])
+        self.assertIn(
+            "successful observer spend disagrees", following["recovery_frontier"]["fence"]
+        )
+        self.assertEqual(self.results, [])
+
+        later_pair = {"run_id": 2008, "run_attempt": 1}
+        later_scope = replace(scope, run=2008)
+        self.members.append(later_scope)
+        overlapping = ledger.CloseRecord(later_scope, checkpoint(40))
+        debit_original, debit_pr, debit_head = (
+            (4102, 22, "2" * 40) if disjoint else (4101, 21, OLD_TESTED)
+        )
+        debit_subject = recovery.ordinary_subject(debit_pr, debit_head)
+        admitted_at = core.utc(self.case.api.runs[later_scope.run]["created_at"])
+        debit = self.charge(
+            35,
+            debit_original,
+            debit_pr,
+            debit_head,
+            writer=ledger.Writer(later_scope, 8002),
+            generation=generation,
+            admitted_at=admitted_at,
+        )
+        self.assertLess(admitted_at, debit.request.deadline)
+        self.assertLess(empty.entry.sequence, debit.entry.sequence)
+        self.assertLess(debit.entry.sequence, overlapping.entry.sequence)
+        self.assertEqual(debit.request.writer.scope, overlapping.scope)
+        self.assertEqual(
+            following["recovery_frontier"]["accounting_observer"]["generation"], GENERATION
+        )
+        following["reruns"][debit_head] = debit_original
+        following["ordinary_subjects"][debit_subject] = debit_original
+        self.save_frontier(following, pending=[pair, later_pair])
+        self.witness.closes[later_scope] = CloseSnapshot(overlapping, self.minimum, (debit,))
+        self.status_witness.closed[overlapping] = self.cutover, "0" * 64
+        expected_pending = [pair, later_pair] if disjoint or generation != GENERATION else [pair]
+
+        # A same-generation debit can explain the later writer's own mirror.
+        # It never settles the older empty scope. An additional unproved alias
+        # or a mismatched charge generation keeps the later writer pending too.
+        for sequence, order in (
+            (9, (self.close, empty, overlapping)),
+            (10, (overlapping, empty, self.close)),
+        ):
+            reads = len(self.witness.reads)
+            observed = self.visit(sequence, closes=order, callback=True)
+            self.assertEqual(
+                [close.scope.run for close, _, _ in self.witness.reads[reads:]], [2004, 2007, 2008]
+            )
+            self.assertEqual(observed["recovery_frontier"]["pending"], expected_pending)
+            self.assertEqual(
+                observed["reruns"],
+                {**self.anchor["reruns"], OLD_TESTED: 4101, debit_head: debit_original},
+            )
+            self.assertEqual(
+                observed["ordinary_subjects"],
+                {**self.anchor["ordinary_subjects"], subject: 4101, debit_subject: debit_original},
+            )
+            self.assertTrue(observed["recovery_frontier"]["observation_only"])
+            self.assertFalse(observed["recovery_frontier"]["authority"])
+            self.assertEqual(observed["recoveries"], self.anchor["recoveries"])
+            self.assertEqual(observed["dependency_state"], self.anchor["dependency_state"])
+            self.assertEqual(self.results, [])
+
+    def test_real_archived_legacy_denial_survives_enrolled_cancellation_reproof(self) -> None:
+        self.publish_proof()
+        b = self.visit(6, callback=True)
+        reason = "independent inherited legacy denial"
+        self.save_frontier(b, legacy_fence=reason)
+        self.results.clear()
+        c = self.visit(7, history_gap=self.anchor["run_id"], with_proof=False, callback=True)
+        self.assertTrue(c["recovery_frontier"]["cutover_terminal"])
+        self.assertEqual(c["recovery_frontier"]["legacy_fence"], reason)
+        d = self.visit(8, callback=True)
+        self.assertTrue(d["recovery_frontier"]["cutover_terminal"])
+        self.assertEqual(d["recovery_frontier"]["legacy_fence"], reason)
+        self.assertEqual(d["recovery_frontier"]["pending"], [])
+        self.assertEqual(self.results, [])
+
+    def test_archive_pending_union_overflow_remains_serializable_and_sticky(self) -> None:
+        prior = self.case.previous
+        assert prior is not None
+        unresolved = [{"run_id": run, "run_attempt": 1} for run in range(4000, 4100)]
+        self.save_frontier(prior, pending=unresolved)
+        self.publish_proof(self.charge(13, 4101, 21, OLD_TESTED))
+
+        first = self.visit(6, with_proof=False)
+        frontier = first["recovery_frontier"]
+        self.assertEqual(frontier["pending"], [self.pending_pair, *unresolved[:-1]])
+        self.assertIn(4099, frontier["observation_gaps"])
+        self.assertTrue(frontier["observation_gap_overflow"])
+        self.assertTrue(frontier["cutover_terminal"])
+        self.assertEqual(frontier["pending_overflow"]["count"], 101)
+        self.assertEqual(first["reruns"], self.anchor["reruns"])
+        self.assertEqual(first["recoveries"], self.anchor["recoveries"])
+
+        later = self.visit(7)
+        assert self.restored is not None
+        self.assertEqual(self.restored["run_id"], first["run_id"])
+        saved = later["recovery_frontier"]
+        self.assertEqual(saved["pending_overflow"], frontier["pending_overflow"])
+        self.assertTrue(saved["cutover_terminal"])
+        self.assertTrue(saved["observation_gap_overflow"])
+        self.assertIn(4099, saved["observation_gaps"])
+        self.assertEqual(later["reruns"], {**self.anchor["reruns"], OLD_TESTED: 4101})
+        self.assertEqual(later["recoveries"], self.anchor["recoveries"])
+        self.assertEqual(self.results, [])
+
+    def test_stale_generation_cannot_supply_a_close_for_a_valid_enrollment(self) -> None:
+        self.publish_proof(self.charge(13, 4101, 21, OLD_TESTED))
+        stale = self.visit(6, generation="9" * 64)
+        self.assertEqual(stale["recovery_frontier"]["pending"], [self.pending_pair])
+        self.assertFalse(stale["recovery_frontier"]["cutover_terminal"])
+        self.assertEqual(stale["reruns"], self.anchor["reruns"])
+        self.assertEqual(self.witness.reads, [])
+        self.assertEqual(self.results, [])
+        fresh = self.visit(7)
+        self.assertEqual(fresh["recovery_frontier"]["pending"], [])
+        self.assertEqual(fresh["reruns"], {**self.anchor["reruns"], OLD_TESTED: 4101})
 
     def test_existing_terminal_fence_cannot_be_forgiven_by_a_new_close(self) -> None:
         terminal = self.case.visit(6)
@@ -538,9 +838,9 @@ class ScopedPredecessorTests(unittest.TestCase):
 
     def test_exact_accounting_does_not_close_a_separate_observation_gap(self) -> None:
         self.publish_proof()
-        frontier = self.visit(6, history_gap=self.actor_id)["recovery_frontier"]
+        frontier = self.visit(6, history_gap=self.actor["id"])["recovery_frontier"]
         self.assertEqual(frontier["pending"], [])
-        self.assertEqual(frontier["observation_gaps"], [self.actor_id])
+        self.assertEqual(frontier["observation_gaps"], [self.actor["id"]])
         self.assertIn("observation history", frontier["fence"])
 
     def test_default_caller_still_fences_a_cancelled_predecessor(self) -> None:

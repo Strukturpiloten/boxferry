@@ -801,6 +801,7 @@ class FreshBinding(unittest.TestCase):
 
         context = SimpleNamespace(
             previous=None,
+            retry_accounting=None,
             frontier={
                 "protocol": 1,
                 "authority": False,
@@ -881,6 +882,7 @@ class FreshBinding(unittest.TestCase):
         self.api.responses[f"compare/{B}...main"] = {"status": "identical"}
         context = SimpleNamespace(
             previous=None,
+            retry_accounting=None,
             frontier={
                 "protocol": 1,
                 "authority": False,

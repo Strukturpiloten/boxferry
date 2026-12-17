@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from typing import Any
 
 WORKFLOW_PATH = ".github/workflows/dependency-eligibility.yml"
 MAX_OBSERVATION_GAPS = 100
+MAX_PENDING = 100
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -127,6 +129,32 @@ class ScheduledScan:
             },
             "scan_ordinary_next": self.ordinary_next,
         }
+
+
+def accounting_digest(value: object) -> bool:
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def bound_accounting_pending(frontier: dict[str, Any], pending: set[tuple[int, int]]) -> None:
+    """Keep exact pairs within the state cap and retain a denial for any omitted pairs."""
+    pairs = sorted(pending)
+    frontier["pending"] = [
+        {"run_id": run, "run_attempt": attempt} for run, attempt in pairs[:MAX_PENDING]
+    ]
+    if len(pairs) <= MAX_PENDING:
+        return
+    inventory = "\n".join(f"{run}/{attempt}" for run, attempt in pairs).encode()
+    frontier.setdefault(
+        "pending_overflow",
+        {"count": len(pairs), "sha256": hashlib.sha256(inventory).hexdigest()},
+    )
+    omitted = {run for run, _ in pairs[MAX_PENDING:]}
+    gaps = set(frontier.get("observation_gaps", []))
+    frontier["observation_gaps"] = (sorted(omitted) + sorted(gaps - omitted))[:MAX_OBSERVATION_GAPS]
+    frontier["observation_gap_overflow"] = True
+    frontier["cutover_terminal"] = True
+    frontier["authority"] = False
+    frontier["observation_only"] = True
 
 
 def ordinary_status_name(implementation: str, pull_request: int) -> str:
@@ -279,7 +307,7 @@ def validate_state(
             or not (frontier.get("fence") is None or isinstance(frontier["fence"], str))
             or len(frontier.get("fence") or "") > 2000
             or not isinstance(frontier.get("pending", []), list)
-            or len(frontier.get("pending", [])) > 100
+            or len(frontier.get("pending", [])) > MAX_PENDING
         ):
             raise EligibilityError("trusted recovery frontier is malformed")
         utc(frontier.get("service_created_at"))
@@ -319,6 +347,29 @@ def validate_state(
             not isinstance(proof, str) or re.fullmatch(r"[a-f0-9]{64}", proof) is None
         ):
             raise EligibilityError("trusted recovery frontier has a malformed cutover digest")
+        observer = frontier.get("accounting_observer")
+        if "accounting_observer" in frontier and (
+            type(observer) is not dict
+            or set(observer) != {"generation", "lineage"}
+            or any(not accounting_digest(value) for value in observer.values())
+            or not accounting_digest(proof)
+            or frontier.get("observation_only") is not True
+            or frontier["authority"] is not False
+        ):
+            raise EligibilityError("trusted enrolled observation provenance is malformed")
+        overflow = frontier.get("pending_overflow")
+        if "pending_overflow" in frontier and (
+            type(overflow) is not dict
+            or set(overflow) != {"count", "sha256"}
+            or type(overflow["count"]) is not int
+            or not MAX_PENDING < overflow["count"] <= 10_000
+            or not accounting_digest(overflow["sha256"])
+            or frontier.get("observation_gap_overflow") is not True
+            or frontier.get("cutover_terminal") is not True
+            or frontier.get("observation_only") is not True
+            or frontier["authority"] is not False
+        ):
+            raise EligibilityError("trusted pending overflow denial is malformed")
         legacy_fence = frontier.get("legacy_fence")
         if legacy_fence is not None and (
             not isinstance(legacy_fence, str) or len(legacy_fence) > 2000
