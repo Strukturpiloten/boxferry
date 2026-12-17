@@ -233,6 +233,7 @@ class PodmanFreshContract(unittest.TestCase):
         self.api.responses[f"compare/{B}...main"] = {"status": "identical"}
         context = SimpleNamespace(
             previous=None,
+            retry_accounting=None,
             can_effect=False,
             frontier={
                 "protocol": 1,

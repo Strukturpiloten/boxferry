@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 from . import eligibility as core
 from .admission import MANIFEST_PATH, parse_manifest
-from .eligibility_state import validate_state
+from .eligibility_state import bound_accounting_pending, validate_state
 
 if TYPE_CHECKING:
     from .retry_routes import RequiredAccounting
@@ -77,6 +77,7 @@ READER_CLOSURE = (
     "automation/src/boxferry_ci/retry_cutover.py",
     "automation/src/boxferry_ci/retry_evidence.py",
     "automation/src/boxferry_ci/retry_routes.py",
+    "automation/src/boxferry_ci/retry_selection.py",
     "automation/src/boxferry_ci/recovery.py",
     "automation/src/boxferry_ci/runner.py",
     "automation/pyproject.toml",
@@ -988,6 +989,7 @@ def checkpoint_payload(
             require_explicit_live_artifact=True,
             expected_digest=expected_digest,
             require_digest=True,
+            accounting_owner_run=run,
         ),
         repository=api.repository,
         run_id=identifier,
@@ -1059,12 +1061,25 @@ def merge_observation_evidence(selected: dict[str, Any], other: dict[str, Any]) 
     combined = merge_budgets(selected, [other])
     inherited = other.get("recovery_frontier") or {}
     frontier = combined.get("recovery_frontier") or {}
+    inherited_observer = inherited.get("accounting_observer")
+    selected_observer = frontier.get("accounting_observer")
+    cutover = frontier.get("cutover")
+    same_record = cutover is not None and cutover == inherited.get("cutover")
+    enrolled_temporary = (
+        same_record
+        and inherited_observer is not None
+        and inherited.get("cutover_terminal") is not True
+        and inherited.get("cutover_refused") is not True
+        and selected_observer is not None
+        and selected_observer["lineage"] == inherited_observer["lineage"]
+    )
     for key in ("cutover", "predecessor_run_id", "fence", "legacy_fence"):
         if frontier.get(key) is None and inherited.get(key) is not None:
             frontier[key] = inherited[key]
-    if frontier.get("legacy_fence") is None and inherited.get("fence") not in (
-        None,
-        frontier.get("fence"),
+    if (
+        not enrolled_temporary
+        and frontier.get("legacy_fence") is None
+        and inherited.get("fence") not in (None, frontier.get("fence"))
     ):
         frontier["legacy_fence"] = inherited["fence"]
     for key in ("cutover_refused", "cutover_terminal"):
@@ -1075,8 +1090,27 @@ def merge_observation_evidence(selected: dict[str, Any], other: dict[str, Any]) 
         for state in (frontier, inherited)
         for item in state.get("pending", [])
     }
+    if "pending_overflow" in inherited or "pending_overflow" in frontier:
+        if "pending_overflow" in inherited:
+            frontier.setdefault("pending_overflow", inherited["pending_overflow"])
+        frontier["observation_gap_overflow"] = True
+        inherited_gaps = set(inherited.get("observation_gaps", []))
+        gaps = set(frontier.get("observation_gaps", []))
+        frontier["observation_gaps"] = (sorted(inherited_gaps) + sorted(gaps - inherited_gaps))[
+            : core.MAX_OBSERVATION_GAPS
+        ]
+        frontier["cutover_terminal"] = True
+        frontier["authority"] = False
+        frontier["observation_only"] = True
     if pending:
-        frontier["pending"] = list(pending.values())
+        if (
+            selected_observer is not None
+            or inherited_observer is not None
+            or "pending_overflow" in frontier
+        ):
+            bound_accounting_pending(frontier, set(pending))
+        else:
+            frontier["pending"] = list(pending.values())
     if frontier:
         combined["recovery_frontier"] = frontier
     return combined
@@ -1220,6 +1254,9 @@ def service_context(
     observations: core.ObservationHistory | None = None,
 ) -> ServiceContext:
     """Advance a bounded same-C checkpoint, preserving every uncertainty and budget."""
+    from . import retry_selection
+
+    accounted_source = retry_selection.uses_accounted_routes(api.repository)
     identifier, attempt = current["id"], current["run_attempt"]
     created = core.utc(current.get("created_at"))
     floor: datetime | None = None
@@ -1240,7 +1277,8 @@ def service_context(
         cutover = retry_cutover.load(api, current, branch)
         if cutover is not None:
             cutover_refused = True
-            return retry_cutover.context(
+            reconcile = retry_selection.select if accounted_source else retry_cutover.context
+            return reconcile(
                 api,
                 current,
                 previous,
@@ -1257,9 +1295,10 @@ def service_context(
             )
             prior = (previous or {}).get("recovery_frontier") or {}
         if observe_without_record and observations is not None:
-            return observation_context(
+            context = observation_context(
                 api, current, previous, implementation, branch, created, floor, now, observations
             )
+            return retry_selection.disabled(context) if accounted_source else context
         if previous is not None:
             evidence.append(previous)
             if previous.get("observations_migrated"):
@@ -1405,7 +1444,7 @@ def service_context(
         )
     elif not active:
         frontier["refusal"] = "current service predates the immutable C effect floor"
-    return ServiceContext(
+    context = ServiceContext(
         selected,
         frontier,
         created,
@@ -1416,6 +1455,7 @@ def service_context(
         not observe_without_record and (authority and fence is None and attempt == 1),
         checkpoint,
     )
+    return retry_selection.disabled(context) if accounted_source else context
 
 
 def observation_row_agreement(row: dict[str, Any], run: dict[str, Any]) -> bool | None:
@@ -1783,7 +1823,13 @@ def observation_context(
         "cutover_refused": prior.get("cutover_refused") is True,
     }
     if prior.get("cutover") is not None:
-        for name in ("cutover", "cutover_terminal", "predecessor_run_id"):
+        for name in (
+            "cutover",
+            "cutover_terminal",
+            "predecessor_run_id",
+            "accounting_observer",
+            "pending_overflow",
+        ):
             if name in prior:
                 frontier[name] = prior[name]
     legacy_fence = prior.get("legacy_fence") or prior.get("fence")
@@ -2295,11 +2341,17 @@ def consume(
     source_ref: str | None = None,
     excluded_jobs: frozenset[str] = frozenset(),
 ) -> None:
+    from .retry_selection import uses_accounted_routes
+
+    mode = context.retry_accounting
+    if uses_accounted_routes(api.repository) and (
+        mode is None or not callable(mode.independent_admission)
+    ):
+        raise RecoveryRefused("BoxFerry recovery requires the selected accounting mode")
     if not 0 < reservation["prepared_service_run"] < service_run:
         return
     identifier = run["id"]
     label_handoff = reservation["kind"] in {"handoff", "native-legacy-handoff"}
-    mode = context.retry_accounting
     if mode is not None and (
         label_handoff
         or candidate.scope != "pull_request"
@@ -2891,7 +2943,9 @@ def native_handoff(
     now: datetime,
     context: ServiceContext,
 ) -> None:
-    if context.retry_accounting is not None:
+    from .retry_selection import uses_accounted_routes
+
+    if uses_accounted_routes(api.repository) or context.retry_accounting is not None:
         return
     if spent_reservation(reservations, run["id"], candidate, label=True):
         return
@@ -2968,6 +3022,13 @@ def recover_run(
     context: ServiceContext,
     current_receipt: core.VerifiedCandidateReceipt | None = None,
 ) -> dict[str, Any]:
+    from .retry_selection import uses_accounted_routes
+
+    mode = context.retry_accounting
+    if uses_accounted_routes(api.repository) and (
+        mode is None or not callable(mode.independent_admission)
+    ):
+        return state
     if not context.can_prepare:
         return state
     if spent_reservation(reservations, identifier, candidate):
@@ -2992,6 +3053,8 @@ def recover_run(
         run = original_run_identity(api, identifier, candidate, None)
         artifact = hint_artifact(api, run)
         if artifact is None:
+            if mode is not None:
+                return state
             original_attempt_jobs(api, run, frozenset())
             native_handoff(
                 api,
@@ -3014,8 +3077,10 @@ def recover_run(
         historical, kind, reader_revision, excluded_jobs = graph_proof(
             api, run, candidate, implementation, hint=hint
         )
-        original_attempt_jobs(api, run, excluded_jobs)
         label_handoff = kind == "handoff"
+        if label_handoff and mode is not None:
+            return state
+        original_attempt_jobs(api, run, excluded_jobs)
         if label_handoff:
             if spent_reservation(reservations, identifier, candidate, label=True):
                 return state

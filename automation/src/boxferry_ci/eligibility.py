@@ -550,6 +550,10 @@ class ServiceUnavailable(EligibilityError):
     """GitHub transiently declined a metadata read."""
 
 
+class UnboundAccountingArchive(EligibilityError):
+    """The observer archive cannot authenticate its own provider execution."""
+
+
 class ProofDeadline(EligibilityError):
     """Evidence arrived outside the client's proof window."""
 
@@ -1112,6 +1116,7 @@ def run_artifact(
     expected_digest: str | None = None,
     require_digest: bool = False,
     verify_reported_digest: bool = False,
+    accounting_owner_run: dict[str, Any] | None = None,
     inventory: dict[str, Any] | None = None,
     observation: ReceiptObservation | None = None,
     observe_verified_metadata: Callable[[dict[str, Any]], None] | None = None,
@@ -1129,6 +1134,7 @@ def run_artifact(
     if observe_verified_metadata is not None and item["size_in_bytes"] <= 0:
         raise EligibilityError("authenticated archive metadata requires a positive size")
     raw = api.artifact(item["id"])
+    digest = None
     if (
         require_digest
         or observe_verified_metadata is not None
@@ -1145,6 +1151,23 @@ def run_artifact(
     if observe_verified_metadata is not None:
         observe_verified_metadata(item)
     state = decode_artifact(raw)
+    frontier = state.get("recovery_frontier")
+    if (
+        accounting_owner_run is not None
+        and isinstance(frontier, dict)
+        and "accounting_observer" in frontier
+    ):
+        if not require_explicit_live_artifact:
+            complete_artifact_inventory(artifacts)
+        digest = digest or hashlib.sha256(raw).hexdigest()
+        if (
+            item.get("expired") is not False
+            or item.get("digest") != f"sha256:{digest}"
+            or not observation_archive_owner(accounting_owner_run, item)
+        ):
+            raise UnboundAccountingArchive(
+                "enrolled observation lacks its exact authenticated archive owner"
+            )
     api.check_deadline()
     return state
 
@@ -1162,6 +1185,7 @@ class ObservationHistory:
     carried_gaps: set[int] = field(default_factory=set)
     completed: dict[int, dict[str, Any]] = field(default_factory=dict)
     deferred_successes: set[int] = field(default_factory=set)
+    unbound_accounting: set[int] = field(default_factory=set)
     prior_expected: bool = False
     overflow: bool = False
     metadata_since: datetime | None = None
@@ -1242,10 +1266,11 @@ class ObservationHistory:
             frontier["observation_gap_overflow"] = True
 
 
-def observation_archive_owner(run: dict[str, Any], inventory: dict[str, Any]) -> bool:
+def observation_archive_owner(run: dict[str, Any], artifact: dict[str, Any]) -> bool:
     """Bind the unique validated archive's provider owner to the exact run."""
+    repository = run.get("repository")
     head_repository = run.get("head_repository")
-    repository_id = run["repository"].get("id")
+    repository_id = repository.get("id") if isinstance(repository, dict) else None
     if (
         type(repository_id) is not int
         or repository_id < 1
@@ -1254,7 +1279,6 @@ def observation_archive_owner(run: dict[str, Any], inventory: dict[str, Any]) ->
         or head_repository["id"] != repository_id
     ):
         return False
-    artifact = next(item for item in inventory["artifacts"] if item.get("name") == ARTIFACT_NAME)
     owner = artifact.get("workflow_run")
     return (
         isinstance(owner, dict)
@@ -1302,6 +1326,7 @@ def previous_run_state(
             run_id,
             require_explicit_live_artifact=require_exact_history,
             verify_reported_digest=require_exact_history,
+            accounting_owner_run=run,
             inventory=inventory,
         ),
         repository=api.repository,
@@ -1310,7 +1335,9 @@ def previous_run_state(
         now=now,
     )
     api.check_deadline()
-    if require_exact_history and run.get("created_at") is not None:
+    if (
+        require_exact_history or "accounting_observer" in (state.get("recovery_frontier") or {})
+    ) and run.get("created_at") is not None:
         state["run_created_at"] = utc(run["created_at"]).isoformat()
     exact_attempt = (
         type(run.get("run_attempt")) is int and run["run_attempt"] == state.get("run_attempt") == 1
@@ -1318,14 +1345,28 @@ def previous_run_state(
     if history is not None and exact_attempt and "run_created_at" in state:
         history.writers[run_id] = run
     frontier = state.get("recovery_frontier") or {}
+    if "accounting_observer" in frontier and (
+        not exact_attempt
+        or "run_created_at" not in state
+        or frontier.get("service_created_at") != state["run_created_at"]
+    ):
+        raise UnboundAccountingArchive(
+            "enrolled observation does not bind its exact attempt and creation"
+        )
     if (
         history is not None
         and exact_attempt
         and "run_created_at" in state
         and frontier.get("service_created_at") == state["run_created_at"]
         and run_id not in frontier.get("observation_gaps", [])
+        and not (
+            "accounting_observer" in frontier
+            and {"run_id": run_id, "run_attempt": 1} in frontier.get("pending", [])
+        )
         and inventory is not None
-        and observation_archive_owner(run, inventory)
+        and observation_archive_owner(
+            run, state_artifact_entry(inventory, require_explicit_live_artifact=True)
+        )
     ):
         history.completed[run_id] = run
     if require_exact_history and (
@@ -1349,6 +1390,8 @@ def previous_run_state(
             "predecessor_run_id",
             "cutover_terminal",
             "cutover_refused",
+            "accounting_observer",
+            "pending_overflow",
             "observation_gaps",
             "observation_gap_overflow",
             "observation_metadata_since",
@@ -1461,6 +1504,8 @@ def previous_state(
         except EligibilityError as error:
             if history is not None:
                 unread.add(run_id)
+                if isinstance(error, UnboundAccountingArchive):
+                    history.unbound_accounting.add(run_id)
                 if isinstance(error, ServiceUnavailable):
                     history.unavailable = str(error)
             continue
@@ -1476,6 +1521,9 @@ def previous_state(
         else:
             try:
                 selected = merge_observation_evidence(selected, state)
+                history.overflow |= (selected.get("recovery_frontier") or {}).get(
+                    "pending_overflow"
+                ) is not None
             except RecoveryRefused:
                 history.completed.pop(run_id, None)
                 unread.add(run_id)
@@ -3037,8 +3085,13 @@ def rerun_ready(
 ) -> None:
     """After age eligibility changes, rerun once; never repair or expand a workflow."""
     from .recovery import ordinary_subject, spent_reservation
+    from .retry_selection import uses_accounted_routes
 
     mode = None if effect_context is None else effect_context.retry_accounting
+    if uses_accounted_routes(api.repository) and (
+        mode is None or not callable(mode.independent_admission)
+    ):
+        return
     if mode is not None and candidate.scope != "pull_request":
         return
     subject = ordinary_subject(candidate.number, candidate.source_head)
@@ -3452,6 +3505,8 @@ def _service_after_identity(
     default_branch: str,
     phase: _CallbackPhase,
 ) -> dict[str, Any]:
+    from .retry_selection import observer_frontier
+
     run_number = current_run.get("run_number")
     history = ObservationHistory(prior_expected=type(run_number) is int and run_number > 1)
     with phase("history_restore"), api.observation_budget():
@@ -4161,7 +4216,7 @@ def _service_after_identity(
         "reruns": ledger,
         "ordinary_subjects": ordinary_subjects,
         "recoveries": recoveries,
-        "recovery_frontier": effect_context.frontier,
+        "recovery_frontier": observer_frontier(effect_context),
         **scan.checkpoint(),
         "reports": reports,
         "state_source": (

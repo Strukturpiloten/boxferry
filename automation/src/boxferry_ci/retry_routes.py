@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from math import ceil
+from math import ceil, inf
 from typing import Any
 
 from . import eligibility as core
@@ -62,6 +62,60 @@ class RequestMeter:
 
     charge: Callable[[], float]
     check_deadline: Callable[[], None]
+    require_headroom: Callable[[accounting.Cost], None] | None = None
+
+
+def request_meter(api: core.GitHub, *, authorization_deadline: float | None = None) -> RequestMeter:
+    """Meter one route against service, scheduled and optional authorization limits."""
+    if authorization_deadline is not None and (
+        type(authorization_deadline) not in (int, float) or not -inf < authorization_deadline < inf
+    ):
+        raise recovery.RecoveryRefused("invalid monotonic accounting authorization deadline")
+    service_limit, service_deadline = api._receipt_service_budget or (
+        api.request_limit,
+        api.deadline,
+    )
+
+    def deadline() -> float:
+        end = min(api.deadline, service_deadline - core.RECEIPT_SERVICE_SECONDS)
+        if api._scheduled_work is not None:
+            end = min(end, api._scheduled_work.deadline)
+        return end if authorization_deadline is None else min(end, authorization_deadline)
+
+    def request_ceiling() -> int:
+        return min(api.request_limit, service_limit - core.RECEIPT_SERVICE_REQUESTS)
+
+    def check_hop() -> None:
+        api.check_scheduled_work()
+        api.check_deadline()
+        if core.time.monotonic() >= deadline():
+            raise recovery.AccountingPreclaimDeferred("accounting metering window expired")
+
+    def require_headroom(cost: accounting.Cost) -> None:
+        _require(type(cost) is accounting.Cost, "invalid accounting headroom cost")
+        api.check_scheduled_work(
+            reserve_requests=cost.requests - 1, reserve_seconds=ceil(cost.seconds)
+        )
+        if (
+            api.requests + cost.requests > request_ceiling()
+            or core.time.monotonic() + cost.seconds >= deadline()
+        ):
+            raise recovery.AccountingPreclaimDeferred("accounting cannot leave required headroom")
+
+    def charge_hop() -> float:
+        check_hop()
+        if api.requests >= request_ceiling():
+            raise recovery.AccountingPreclaimDeferred("accounting metering request limit reached")
+        remaining = min(api._timeout(), deadline() - core.time.monotonic())
+        if remaining <= 0:
+            raise recovery.AccountingPreclaimDeferred("accounting metering window expired")
+        api._charge_request()
+        remaining = min(remaining, deadline() - core.time.monotonic())
+        if remaining <= 0:
+            raise recovery.AccountingPreclaimDeferred("accounting metering window expired")
+        return remaining
+
+    return RequestMeter(charge_hop, check_hop, require_headroom)
 
 
 @dataclass(frozen=True)
@@ -255,19 +309,11 @@ def dispatch(
     if admit is None:
         raise recovery.AccountingPreclaimDeferred("independent retry admission is unavailable")
 
-    def check_hop() -> None:
-        api.check_scheduled_work()
-        api.check_deadline()
-
-    def charge_hop() -> float:
-        check_hop()
-        api._charge_request()
-        return api._timeout()
-
     try:
-        check_hop()
-        qualified = admit(initial, RequestMeter(charge_hop, check_hop))
-        check_hop()
+        meter = request_meter(api)
+        meter.check_deadline()
+        qualified = admit(initial, meter)
+        meter.check_deadline()
     except (core.ServiceUnavailable, *core.PROOF_TIMEOUTS, core.ScheduledBudgetDeferred) as error:
         raise recovery.AccountingPreclaimDeferred(
             "independent retry admission is unavailable"
