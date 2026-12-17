@@ -2204,6 +2204,9 @@ class RecoveryTests(unittest.TestCase):
 
         root = Path(subject.__file__).resolve().parents[3]
         closure = set(subject.READER_CLOSURE)
+        scoped = set(subject.SCOPED_READER_CLOSURE)
+        self.assertEqual((len(closure), len(scoped)), (28, 10))
+        self.assertTrue(closure.isdisjoint(scoped))
         self.assertTrue(
             {
                 "automation/src/boxferry_ci/dependencies.py",
@@ -2224,11 +2227,54 @@ class RecoveryTests(unittest.TestCase):
         hold_import = ast.parse("from .fresh_retry import hold_marker").body[0]
         # Walk imports inside function bodies too: dependency and Cargo-tool
         # parsing is lazy, but its imported reader bytes still require custody.
-        for path in sorted(closure):
+        for path in sorted(closure | scoped):
             if not path.endswith(".py"):
                 continue
             tree = ast.parse((root / path).read_text())
             separate_import = None
+            scoped_imports: list[ast.stmt] = []
+            if path == prefix + "eligibility.py":
+                service = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "service"
+                )
+                condition = ast.parse("scoped_retry is not None", mode="eval").body
+                gates = [
+                    node
+                    for node in service.body
+                    if isinstance(node, ast.If) and ast.dump(node.test) == ast.dump(condition)
+                ]
+                self.assertEqual(len(gates), 1)
+                self.assertEqual(
+                    [ast.dump(stmt) for stmt in gates[0].body[:5]],
+                    [
+                        ast.dump(stmt)
+                        for stmt in ast.parse(
+                            "from .recovery import scoped_reader_closure\n"
+                            "from .retry_selection import ProducerPolicy, source_policy\n"
+                            "if source_policy(api.repository) "
+                            "is not ProducerPolicy.SINGLE_ORIGINAL:\n"
+                            '    raise EligibilityError("scoped selection requires '
+                            'the protected source policy")\n'
+                            "scoped_reader_closure(api, implementation)\n"
+                            "from .scoped_retry import ScopedRetry\n"
+                        ).body
+                    ],
+                )
+                guarded = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.If)
+                    and isinstance(node.test, ast.Name)
+                    and node.test.id == "TYPE_CHECKING"
+                )
+                type_only = ast.parse("from .scoped_retry import ScopedRetry").body[0]
+                scoped_imports = [
+                    stmt for stmt in guarded.body if ast.dump(stmt) == ast.dump(type_only)
+                ]
+                self.assertEqual(len(scoped_imports), 1)
+                scoped_imports.append(gates[0].body[4])
             if path == fresh_binding:
                 # The fresh wait entry point alone uses this separately authenticated helper.
                 mains = [
@@ -2266,7 +2312,10 @@ class RecoveryTests(unittest.TestCase):
                     ]
                 for name in names:
                     with self.subTest(reader=path, imported=name):
-                        self.assertIn(prefix + name.replace(".", "/") + ".py", closure)
+                        allowed = closure | scoped if path in scoped else closure
+                        if node in scoped_imports:
+                            allowed = scoped
+                        self.assertIn(prefix + name.replace(".", "/") + ".py", allowed)
 
     def test_source_aware_inventory_lazy_import_has_authenticated_module_custody(self) -> None:
         root = Path(subject.__file__).resolve().parents[3]

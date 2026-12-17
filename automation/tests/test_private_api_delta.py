@@ -7,7 +7,7 @@ import hashlib
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 from boxferry_ci import eligibility
@@ -46,7 +46,7 @@ def blob(raw: bytes) -> str:
     return hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
 
 
-class Provider:
+class Provider(eligibility.GitHub):
     def __init__(
         self,
         before: bytes | None,
@@ -57,24 +57,21 @@ class Provider:
         flaw: str = "",
         subject: str = TESTED,
     ) -> None:
-        self.repository = repository
+        super().__init__(repository, "fixture-token")
         self.trees = {BASE: before, TESTED: after}
         self.changed = changed
         self.flaw = flaw
         self.subject = subject
         self.reads: list[tuple[str, str]] = []
 
-    def check_scheduled_work(self, *, state: dict[str, Any]) -> None:
-        """These direct evaluator fixtures run without a scheduled work scope."""
-
-    def get(self, endpoint: str) -> dict[str, Any]:
-        if endpoint.startswith("compare/"):
+    def get(self, suffix: str) -> dict[str, Any]:
+        if suffix.startswith("compare/"):
             return {
                 "merge_base_commit": {"sha": BASE},
                 "files": [{"filename": PATH}] if self.changed else [],
             }
-        if endpoint.startswith("git/trees/"):
-            revision = endpoint.split("/")[2].split("?")[0]
+        if suffix.startswith("git/trees/"):
+            revision = suffix.split("/")[2].split("?")[0]
             contents = self.trees[revision]
             flaw = self.flaw if revision == self.subject else ""
             entries = []
@@ -92,7 +89,7 @@ class Provider:
             if flaw == "duplicate":
                 entries *= 2
             return {"truncated": flaw == "truncated", "tree": entries}
-        path, revision = endpoint.removeprefix("contents/").split("?ref=")
+        path, revision = suffix.removeprefix("contents/").split("?ref=")
         if path != PATH:
             raise eligibility.MissingResource("unrelated fixture content")
         self.reads.append((revision, path))
@@ -148,14 +145,13 @@ class PrivateDeltaTests(unittest.TestCase):
             patch.object(delta, "LOCK_PATCH_SHA", hashlib.sha256(RAW).hexdigest()),
             patch.object(eligibility, "registry_fetch", side_effect=registry),
         ):
-            api = cast("eligibility.GitHub", provider)
             state = {"schema_version": 1, "first_seen": {}}
             if acquisition_fails:
                 with self.assertRaises(eligibility.EligibilityError):
-                    eligibility.evaluate(api, candidate, state, now)
+                    eligibility.evaluate(provider, candidate, state, now)
                 self.assertEqual(calls, [])
                 return {}, calls
-            return eligibility.evaluate(api, candidate, state, now), calls
+            return eligibility.evaluate(provider, candidate, state, now), calls
 
     def test_exact_prior_base_receipt_for_pr_and_queue_at_72_hours(self) -> None:
         for scope in ("pull_request", "merge_group"):

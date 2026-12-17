@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from math import ceil, inf
@@ -118,12 +119,41 @@ def request_meter(api: core.GitHub, *, authorization_deadline: float | None = No
     return RequestMeter(charge_hop, check_hop, require_headroom)
 
 
+def _scoped_bounds(api: core.GitHub, deadline: float) -> tuple[int, float]:
+    service_limit, service_deadline = api._receipt_service_budget or (
+        api.request_limit,
+        api.deadline,
+    )
+    requests = min(api.request_limit, service_limit - core.RECEIPT_SERVICE_REQUESTS)
+    end = min(api.deadline, deadline, service_deadline - core.RECEIPT_SERVICE_SECONDS)
+    if api._scheduled_work is not None:
+        requests = min(requests, api._scheduled_work.request_limit)
+        end = min(end, api._scheduled_work.deadline)
+    return requests, end
+
+
+@contextmanager
+def scoped_proof_window(api: core.GitHub, deadline: float) -> Generator[None]:
+    """Enforce the accounting reserve for direct provider requests as well as storage hops."""
+    ceiling, end = _scoped_bounds(api, deadline)
+    previous = api.request_limit
+    # Capture the outer service budget before reducing either live cap. A
+    # nested receipt recognizes that outer budget and reserves it only once.
+    with api.accounting_proof_window(end):
+        api.request_limit = ceiling
+        try:
+            yield
+        finally:
+            api.request_limit = previous
+
+
 @dataclass(frozen=True)
 class RouteProof:
     scope: accounting.RunScope
     binding: accounting.Binding
     cutover: str
     original_attempt_digest: str
+    retained_archive_expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -309,17 +339,68 @@ def dispatch(
     record_charge: Callable[[], None],
     record_attempt: Callable[[], None],
 ) -> None:
-    """Use only the original live winning session and a fixed failed-jobs request."""
-    admit = mode.independent_admission
     _require(mode.cutover == initial.cutover, "accounting cutover changed before admission")
+    admit = mode.independent_admission
     if admit is None:
         raise recovery.AccountingPreclaimDeferred("independent retry admission is unavailable")
+    _dispatch(api, admit, initial, final, record_charge, record_attempt)
+
+
+def _dispatch(
+    api: core.GitHub,
+    admit: Callable[[RouteProof, RequestMeter], QualifiedAdmission | None],
+    initial: RouteProof,
+    final: Callable[[], RouteProof],
+    record_charge: Callable[[], None],
+    record_attempt: Callable[[], None],
+    *,
+    authorization_deadline: float | None = None,
+    consume_initiation: Callable[[RouteProof], None] | None = None,
+    initiation_deadline: Callable[[], float] | None = None,
+) -> None:
+    """Use only the original live winning session and a fixed failed-jobs request."""
+    service_deadline = api.deadline
+    if authorization_deadline is not None:
+        _require(
+            callable(consume_initiation)
+            and callable(initiation_deadline)
+            and callable(api.scoped_retry_post),
+            "scoped dispatch requires exact local initiation",
+        )
+        _require(
+            type(authorization_deadline) is float
+            and -inf < authorization_deadline < inf
+            and core.time.monotonic() < authorization_deadline,
+            "scoped authorization deadline is invalid or expired",
+        )
+    else:
+        _require(
+            consume_initiation is None and initiation_deadline is None,
+            "local initiation applies only to scoped dispatch",
+        )
+
+    retained_expiry = initial.retained_archive_expires_at
+    if (
+        authorization_deadline is not None
+        and initial.binding.route is accounting.Route.RETAINED_ORIGINAL
+    ):
+        _require(
+            type(retained_expiry) is datetime and retained_expiry.tzinfo is core.UTC,
+            "scoped retained route lacks an exact UTC archive expiry",
+        )
+    else:
+        _require(retained_expiry is None, "archive expiry applies only to scoped retained dispatch")
 
     try:
-        meter = request_meter(api)
-        meter.check_deadline()
-        qualified = admit(initial, meter)
-        meter.check_deadline()
+        with (
+            nullcontext()
+            if authorization_deadline is None
+            else scoped_proof_window(api, authorization_deadline)
+        ):
+            meter = request_meter(api, authorization_deadline=authorization_deadline)
+            meter.check_deadline()
+            qualified = admit(initial, meter)
+            meter.check_deadline()
     except (core.ServiceUnavailable, *core.PROOF_TIMEOUTS, core.ScheduledBudgetDeferred) as error:
         raise recovery.AccountingPreclaimDeferred(
             "independent retry admission is unavailable"
@@ -348,18 +429,31 @@ def dispatch(
         return core.datetime.now(core.UTC)
 
     expiry = min(admission.deadline, admission.leaf_expires_at)
-    service_deadline = api.deadline
     deadline = min(service_deadline, core.time.monotonic() + (expiry - utc_now()).total_seconds())
+    request_ceiling = api.request_limit
+    if authorization_deadline is not None:
+        assert initiation_deadline is not None
+        original_cap = initiation_deadline()
+        _require(
+            type(original_cap) is float
+            and core.time.monotonic() < original_cap <= authorization_deadline,
+            "scoped initiation lacks its earlier absolute deadline",
+        )
+        request_ceiling, deadline = _scoped_bounds(api, min(deadline, original_cap))
 
     def remaining() -> int:
-        return api.request_limit - api.requests
+        return min(api.request_limit, request_ceiling) - api.requests
+
+    final_proof: RouteProof | None = None
 
     def reprove() -> accounting.Binding:
+        nonlocal final_proof
         refreshed = final()
         _require(
             type(refreshed) is RouteProof and refreshed == initial,
             "protected retry route changed after durable claim",
         )
+        final_proof = refreshed
         return refreshed.binding
 
     budget = accounting.Budget(deadline, core.time.monotonic, utc_now, remaining)
@@ -367,11 +461,17 @@ def dispatch(
     # debit. Service capacity is separate from the live authorization lease.
     try:
         cost = limits.before_claim
-        if (
-            remaining() < cost.requests + core.RECEIPT_SERVICE_REQUESTS
-            or service_deadline - core.time.monotonic()
-            <= cost.seconds + core.RECEIPT_SERVICE_SECONDS
-        ):
+        if authorization_deadline is None:
+            insufficient = (
+                remaining() < cost.requests + core.RECEIPT_SERVICE_REQUESTS
+                or service_deadline - core.time.monotonic()
+                <= cost.seconds + core.RECEIPT_SERVICE_SECONDS
+            )
+        else:
+            insufficient = (
+                remaining() < cost.requests or deadline - core.time.monotonic() <= cost.seconds
+            )
+        if insufficient:
             raise accounting.Refused("accounting cannot leave the receipt service reserve")
         api.check_scheduled_work(
             reserve_requests=cost.requests - 1, reserve_seconds=ceil(cost.seconds)
@@ -380,7 +480,11 @@ def dispatch(
     except (accounting.Refused, core.ScheduledBudgetDeferred) as error:
         raise recovery.AccountingPreclaimDeferred(str(error)) from error
 
-    with api.accounting_proof_window(deadline):
+    with (
+        api.accounting_proof_window(deadline)
+        if authorization_deadline is None
+        else scoped_proof_window(api, deadline)
+    ):
         session = accounting.ClaimSession(
             qualified.ledger,
             qualified.witness,
@@ -413,7 +517,38 @@ def dispatch(
         api.check_deadline()
         api.check_scheduled_work()
         record_attempt()
-        api.post(f"actions/runs/{identifier}/rerun-failed-jobs", {})
+        if authorization_deadline is not None:
+            api.check_deadline()
+            api.check_scheduled_work()
+            now = utc_now()
+            _require(now < expiry, "accounting lease expired at the request boundary")
+            _require(
+                retained_expiry is None or now < retained_expiry,
+                "scoped historical receipt archive expired at the request boundary",
+            )
+        if authorization_deadline is None:
+            api.post(f"actions/runs/{identifier}/rerun-failed-jobs", {})
+            return
+        initiate, proved = consume_initiation, final_proof
+        if initiate is None or proved is None:
+            raise recovery.RecoveryRefused("scoped request lacks its final exact initiation proof")
+        before_post = api.requests
+
+        def authorize_precharged() -> None:
+            window = core._RETAINED_RETRY_WINDOW.get()
+            _require(
+                window is not None
+                and window.client is api
+                and callable(window.authorize)
+                and window.path
+                == f"/repos/{api.repository}/actions/runs/{identifier}/rerun-failed-jobs"
+                and api.requests == before_post + 1,
+                "scoped initiation requires the precharged exact POST",
+            )
+            initiate(proved)
+
+        post = api.scoped_retry_post(identifier, authorize_precharged)
+        post(min(expiry, retained_expiry) if retained_expiry is not None else expiry)
 
 
 def ordinary(

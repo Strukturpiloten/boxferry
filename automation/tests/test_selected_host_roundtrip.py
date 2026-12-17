@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -291,8 +292,12 @@ class SelectedHostRoundtrip(unittest.TestCase):
                 service_run: int,
                 before: tuple[core.StatusIdentity, ...],
                 receipt: core.VerifiedCandidateReceipt | None,
+                *,
+                stage: Callable[[tuple[core.StatusIdentity, ...]], None] | None = None,
             ) -> tuple[bool, core.VerifiedCandidateReceipt | None]:
-                publish, ready = original_confirm(api, report, service_run, before, receipt)
+                publish, ready = original_confirm(
+                    api, report, service_run, before, receipt, stage=stage
+                )
                 self.assertEqual(service_run, 2011)
                 # The actual selected service restored these maps before it
                 # evaluated this candidate and reached the outer spent guard.
