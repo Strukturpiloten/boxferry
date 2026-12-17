@@ -1,5 +1,6 @@
 """Inert service visits with metered scheduling and exact checkpoint readback."""
 
+import base64
 import json
 import tempfile
 import unittest
@@ -29,6 +30,7 @@ from test_eligibility import (
 
 from boxferry_ci import dependencies, fresh_binding, recovery
 from boxferry_ci import eligibility as core
+from boxferry_ci.admission_job import CALLER
 
 OPEN_ROWS = "pulls?state=open&per_page=100&sort=updated&direction=desc"
 QUEUE_RUNS = "actions/workflows/ci.yml/runs?event=merge_group&per_page=20"
@@ -38,14 +40,17 @@ class MeteredAPI(API):
     def __init__(self) -> None:
         super().__init__()
         self.page_reads: list[str | None] = []
+        self.request_log: list[tuple[str, str]] = []
         self.transform_page: Callable[[object], object] = lambda response: response
 
     def get(self, suffix: str) -> dict[str, Any]:
         self._charge_request()
+        self.request_log.append(("GET", suffix))
         return super().get(suffix)
 
     def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
         self._charge_request()
+        self.request_log.append((method, path))
         response = super().request(method, path, data)
         if data and "pullRequests(first:" in data["query"]:
             self.page_reads.append(data["variables"]["after"])
@@ -54,6 +59,7 @@ class MeteredAPI(API):
 
     def post(self, suffix: str, data: dict[str, Any]) -> object:
         self._charge_request()
+        self.request_log.append(("POST", suffix))
         return super().post(suffix, data)
 
 
@@ -124,6 +130,8 @@ class ScheduledScanTests(unittest.TestCase):
             self.assertIsInstance(request.data, bytes)
             assert isinstance(request.data, bytes)
             body = json.loads(request.data)
+            self.assertEqual(body["query"], core._SCHEDULED_OPEN_PR_QUERY)
+            self.api.request_log.append((request.get_method(), "/graphql"))
             after = body["variables"]["after"]
             self.api.page_reads.append(after)
             fault(request, after)
@@ -177,6 +185,7 @@ class ScheduledScanTests(unittest.TestCase):
         self.visited.clear()
         self.api.posted.clear()
         self.api.page_reads.clear()
+        self.api.request_log.clear()
         self.api.requests = spent
         self.api.deadline = self.now + 480
         identifier = previous["run_id"] + 1
@@ -305,6 +314,25 @@ class ScheduledScanTests(unittest.TestCase):
                 self.assertEqual(result["reports"][candidate]["status"], "pass")
                 self.assertEqual(self.api.posted[0][1]["state"], "success")
                 self.assertEqual(items.call_args_list.count(call(endpoint)), 4)
+
+    def test_unmarked_protected_caller_probe_is_shared_by_pr_and_queue(self) -> None:
+        self.set_pulls(17)
+        self.set_queue()
+        caller = (Path(__file__).resolve().parents[2] / CALLER).read_bytes()
+        path = f"contents/{CALLER}?ref={BASE}"
+        self.api.responses[path] = {
+            "type": "file",
+            "encoding": "base64",
+            "size": len(caller),
+            "content": base64.b64encode(caller).decode(),
+        }
+        result = self.visit(state_payload(), spent=175)
+        self.assertEqual(self.visited, [self.queue.number, 17])
+        self.assertEqual(set(result["reports"]), {self.queue.head, f"{17:040x}"})
+        self.assertEqual(self.api.read_paths.count(path), 1)
+        self.assertEqual(
+            [status["context"] for _, status in self.api.posted], [core.STATUS_CONTEXT] * 2
+        )
 
     def test_partial_policy_work_has_no_status_and_gets_a_full_ordinary_visit(self) -> None:
         self.set_pulls(17)
@@ -472,22 +500,66 @@ class ScheduledScanTests(unittest.TestCase):
     def test_http_denials_and_socket_drops_keep_the_primary_cursor(self) -> None:
         self.set_pulls(17, 18)
         self.set_queue()
-        previous = dict(state_payload(), scan_cursor=17, scan_after="fixture-17")
+        responses = self.api.responses
+        caller = f"contents/{CALLER}?ref={BASE}"
+        queue_status = f"statuses/{self.queue.head}"
         for status in (401, 403, 429, 500, None):
+            self.api = MeteredAPI()
+            self.api.responses = deepcopy(responses)
+            previous = dict(state_payload(), scan_cursor=17, scan_after="fixture-17")
 
             def refuse(request: Request, _after: str | None, code: int | None = status) -> None:
                 if code is None:
                     raise URLError(ConnectionResetError("inert socket drop"))
                 raise HTTPError(request.full_url, code, "inert HTTP error", Message(), None)
 
-            with self.subTest(status=status), self.page_transport(refuse):
-                previous = self.visit(previous)
-                self.assertEqual(self.api.page_reads, ["fixture-17"])
-                self.assertEqual(self.api.requests, 6)
-                self.assertEqual(self.visited, [1000])
-                self.assertEqual(set(previous["reports"]), {self.queue.head})
-                self.assertEqual(previous["scan_after"], "fixture-17")
-                self.assertEqual(previous["scan_recovery"]["refusals"], 0)
+            with self.page_transport(refuse):
+                for cold in (True, False):
+                    with self.subTest(status=status, cold=cold):
+                        predecessor = previous["run_id"]
+                        assert isinstance(predecessor, int)
+                        run = predecessor + 1
+                        expected = [
+                            ("GET", ""),
+                            ("GET", f"actions/runs/{run}"),
+                            ("GET", f"compare/{BASE}...main"),
+                            ("GET", QUEUE_RUNS),
+                        ]
+                        if cold:
+                            expected.append(("GET", caller))
+                        expected.extend([("POST", queue_status), ("POST", "/graphql")])
+
+                        previous = self.visit(previous)
+                        self.assertEqual(self.api.request_log, expected)
+                        self.assertEqual(self.api.requests, len(expected))
+                        self.assertEqual(self.api.page_reads, ["fixture-17"])
+                        self.assertEqual(self.visited, [1000])
+                        self.assertEqual(set(previous["reports"]), {self.queue.head})
+                        self.assertEqual(previous["reports"][self.queue.head]["status"], "pass")
+                        self.assertEqual(previous["scan_cursor"], 17)
+                        self.assertEqual(previous["scan_after"], "fixture-17")
+                        self.assertEqual(
+                            previous["scan_recovery"], {"after": None, "number": 0, "refusals": 0}
+                        )
+                        self.assertFalse(previous["scan_ordinary_next"])
+                        [(path, published)] = self.api.posted
+                        self.assertEqual(path, queue_status)
+                        self.assertEqual(published["state"], "success")
+                        self.assertEqual(published["context"], core.STATUS_CONTEXT)
+                        receipt_run = run if cold else predecessor
+                        self.assertEqual(
+                            published["target_url"],
+                            f"https://github.com/{self.api.repository}/actions/runs/{receipt_run}",
+                        )
+                        reason = (
+                            f"GitHub metadata request failed with HTTP {status}"
+                            if status is not None
+                            else "GitHub metadata transport failed: URLError"
+                        )
+                        self.assertEqual(
+                            previous["infrastructure_errors"][-1],
+                            f"Scheduled open PR discovery deferred: {reason}",
+                        )
 
     def test_unrelated_graphql_and_effect_posts_do_not_classify_http_503_as_transient(self) -> None:
         for path, body in (

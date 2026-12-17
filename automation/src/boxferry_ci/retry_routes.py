@@ -153,7 +153,13 @@ class RequiredAccounting:
 def scope(
     api: core.GitHub, context: recovery.ServiceContext, actor: dict[str, Any], implementation: str
 ) -> accounting.RunScope:
+    from .retry_selection import allows_generic_retry
+
     frontier, mode = context.frontier, context.retry_accounting
+    _require(
+        allows_generic_retry(api.repository, mode),
+        "source does not authorize generic retry effects",
+    )
     _require(
         mode is not None
         and context.can_effect

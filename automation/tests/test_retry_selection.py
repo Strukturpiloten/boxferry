@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+import test_retry_accounting as model
 import test_retry_cutover as fixture
 import test_retry_routes as routes
 
@@ -103,7 +104,13 @@ class ProtectedSelectionTests(unittest.TestCase):
 
     def boxferry_lane(self, *, selected: bool = True) -> fixture.CutoverTests:
         if selected:
-            self.enterContext(patch.object(retry_selection, "_ENROLLED_SOURCE", True))
+            self.enterContext(
+                patch.object(
+                    retry_selection,
+                    "_PRODUCER_POLICY",
+                    retry_selection.ProducerPolicy.CLEAN_ENROLLMENT,
+                )
+            )
         # The borrowed checkpoint fixture models ComposeLens unless all of its
         # service metadata suppliers agree on this exact repository.
         self.enterContext(patch.object(fixture, "REPOSITORY", retry_selection.REPOSITORY))
@@ -436,7 +443,10 @@ class ProtectedSelectionTests(unittest.TestCase):
 
     def test_default_boxferry_preserves_the_legacy_route_with_an_accounting_sidecar(self) -> None:
         lane = self.boxferry_lane(selected=False)
-        self.assertFalse(retry_selection.uses_accounted_routes(lane.api.repository))
+        self.assertIs(
+            retry_selection.source_policy(lane.api.repository),
+            retry_selection.ProducerPolicy.LEGACY,
+        )
         install = lane.visit
         controller = ControllerFixture()
 
@@ -466,10 +476,15 @@ class ProtectedSelectionTests(unittest.TestCase):
         self.addCleanup(lane.doCleanups)
         self.assertEqual(lane.api.repository, "Strukturpiloten/compose-lens")
         with (
-            patch.object(retry_selection, "_ENROLLED_SOURCE", True),
+            patch.object(
+                retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.CLEAN_ENROLLMENT
+            ),
             patch.object(retry_selection, "_controller") as controller,
         ):
-            self.assertFalse(retry_selection.uses_accounted_routes(lane.api.repository))
+            self.assertIs(
+                retry_selection.source_policy(lane.api.repository),
+                retry_selection.ProducerPolicy.LEGACY,
+            )
             lane.ordinary_trace(cancel_pending=False)
         controller.assert_not_called()
         self.assertEqual(
@@ -491,7 +506,11 @@ class ProtectedSelectionTests(unittest.TestCase):
         self.assertFalse(controller.backend.ledger.charges)
 
     def test_direct_boxferry_without_mode_cannot_discover_or_send_an_effect(self) -> None:
-        self.enterContext(patch.object(retry_selection, "_ENROLLED_SOURCE", True))
+        self.enterContext(
+            patch.object(
+                retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.CLEAN_ENROLLMENT
+            )
+        )
         api = core.GitHub(retry_selection.REPOSITORY, "fixture")
         candidate = core.Candidate(
             fixture.B, fixture.N, 17, fixture.H, "renovate[bot]", "Bot", "pull_request"
@@ -577,6 +596,160 @@ class ProtectedSelectionTests(unittest.TestCase):
                 ):
                     recovery.reader_closure(canonical, fixture.C)
 
+    def fixture_observer(self, frontier: dict[str, Any]) -> retry_selection._ClaimObserver:
+        return retry_selection._ClaimObserver(
+            model.SCOPE, "a" * 64, "b" * 64, "c" * 64, datetime.now(UTC), frontier
+        )
+
+    def test_scoped_policy_stays_observation_only_with_clean_enrollment(self) -> None:
+        lane = self.boxferry_lane(selected=False)
+        controller = ControllerFixture()
+        lane.enable()
+        seeded = lane.visit(2)
+        self.assertTrue(seeded["recovery_frontier"]["authority"])
+        original = retry_selection.select
+        restored: list[recovery.ServiceContext] = []
+
+        def observe(
+            api: core.GitHub,
+            current: dict[str, Any],
+            previous: dict[str, Any] | None,
+            implementation: str,
+            branch: str,
+            now: datetime,
+            floor: datetime,
+            cutover: retry_cutover.Cutover,
+            *,
+            observations: core.ObservationHistory | None,
+        ) -> recovery.ServiceContext:
+            context = original(
+                api,
+                current,
+                previous,
+                implementation,
+                branch,
+                now,
+                floor,
+                cutover,
+                observations=observations,
+            )
+            self.assertFalse(context.can_prepare)
+            self.assertFalse(context.can_effect)
+            self.assertIsNone(context.retry_accounting)
+            restored.append(context)
+            if current["id"] == 2005:
+                self.assert_scoped_stage(context, controller)
+            return context
+
+        with (
+            patch.object(
+                retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.SINGLE_ORIGINAL
+            ),
+            patch.object(retry_selection, "_controller", return_value=controller),
+            patch.object(retry_selection, "select", side_effect=observe),
+        ):
+            absent = lane.visit(3)
+            self.assertIsNone(restored[-1].claim_observer)
+            self.assertFalse(absent["recovery_frontier"]["authority"])
+            self.install_record(lane, controller)
+            with patch.object(retry_selection, "_controller", return_value=None):
+                no_adapter = lane.visit(4)
+            self.assertIsNone(restored[-1].claim_observer)
+            self.assertFalse(no_adapter["recovery_frontier"]["authority"])
+            archived = lane.visit(5)
+            self.assertIsNotNone(restored[-1].claim_observer)
+            self.assertFalse(archived["recovery_frontier"]["authority"])
+            self.assertTrue(archived["recovery_frontier"]["observation_only"])
+            pending = [{"run_id": 2005, "run_attempt": 1}]
+            self.assertEqual(archived["recovery_frontier"]["pending"], pending)
+            self.assertEqual(lane.visit(6)["recovery_frontier"]["pending"], pending)
+        self.assertEqual(controller.backend.call_count, 0)
+        self.assertEqual(lane.api.posts, [])
+
+    def assert_scoped_stage(
+        self, context: recovery.ServiceContext, controller: ControllerFixture
+    ) -> None:
+        observer = context.claim_observer
+        assert observer is not None
+        record = "1" * 64
+        binding = model.binding()
+        binding = replace(
+            binding,
+            receipts=tuple(
+                replace(receipt, reader=observer.writer.implementation)
+                for receipt in binding.receipts
+            ),
+        )
+        route = retry_routes.RouteProof(observer.writer, binding, record, binding.failure_proof)
+        admitted = accounting.Admission(
+            accounting.Writer(observer.writer, 4012),
+            "2" * 64,
+            binding,
+            observer.generation,
+            observer.deadline,
+            observer.deadline,
+        )
+        qualified = retry_routes.QualifiedAdmission(
+            admitted,
+            controller.backend.ledger.head,
+            routes.LIMITS,
+            controller.backend.ledger,
+            controller.backend.witness,
+        )
+        for field in ("enrollment_cutover", "subject_record", "subject_lineage"):
+            identities = {
+                "enrollment_cutover": observer.cutover,
+                "subject_record": record,
+                "subject_lineage": observer.lineage,
+            }
+            identities[field] = "3" * 64
+            with self.subTest(field=field), self.assertRaises(recovery.RecoveryRefused):
+                retry_selection.bind_scoped_claim(context, route, qualified, **identities)
+        stage = retry_selection.bind_scoped_claim(
+            context,
+            route,
+            qualified,
+            enrollment_cutover=observer.cutover,
+            subject_record=record,
+            subject_lineage=observer.lineage,
+        )
+        request = accounting.ClaimRequest(
+            admitted.writer,
+            admitted.invocation,
+            "4" * 64,
+            binding.digest,
+            binding.allowance_keys,
+            admitted.deadline,
+            admitted.generation,
+        )
+        self.assertEqual(retry_selection.observer_frontier(context)["pending"], [])
+        with self.assertRaises(recovery.RecoveryRefused):
+            stage(replace(request, generation="5" * 64))
+        self.assertEqual(retry_selection.observer_frontier(context)["pending"], [])
+        stage(request)
+
+    def test_scoped_and_invalid_source_choices_refuse_generic_credentials(self) -> None:
+        api = core.GitHub(retry_selection.REPOSITORY, "fixture")
+        candidate = core.Candidate(
+            fixture.B, fixture.N, 17, fixture.H, "renovate[bot]", "Bot", "pull_request"
+        )
+        ledger: dict[str, int] = {}
+        context = recovery.ServiceContext(None, {}, fixture.NOW, 2008, 1, True, True)
+        mode = retry_routes.RequiredAccounting("fixture", Mock())
+        context.retry_accounting = mode
+        for policy in (retry_selection.ProducerPolicy.SINGLE_ORIGINAL, "invalid"):
+            with (
+                self.subTest(policy=policy),
+                patch.object(retry_selection, "_PRODUCER_POLICY", policy),
+                patch.object(api, "get", side_effect=AssertionError("unexpected provider read")),
+                patch.object(api, "post", side_effect=AssertionError("unexpected provider send")),
+            ):
+                self.assertFalse(retry_selection.allows_generic_retry(api.repository, mode))
+                core.rerun_ready(api, candidate, ledger, "main", effect_context=context)
+                with self.assertRaises(recovery.RecoveryRefused):
+                    recovery.require_effect(api, context, fixture.C, "main")
+        self.assertEqual(ledger, {})
+
     def test_archive_refuses_malformed_pending_in_either_frontier_view(self) -> None:
         for index in (0, 1):
             for bad in (
@@ -595,9 +768,7 @@ class ProtectedSelectionTests(unittest.TestCase):
                 context = recovery.ServiceContext(
                     None, frontiers[0], fixture.NOW, 2008, 1, True, True
                 )
-                context.retry_accounting = retry_selection._ActiveAccounting(
-                    "a" * 64, None, frontiers[1]
-                )
+                context.claim_observer = self.fixture_observer(frontiers[1])
                 with (
                     self.subTest(index=index, pending=bad),
                     self.assertRaises(recovery.RecoveryRefused),
@@ -613,9 +784,7 @@ class ProtectedSelectionTests(unittest.TestCase):
             ]
             frontiers[index]["pending_overflow"] = overflow
             context = recovery.ServiceContext(None, frontiers[0], fixture.NOW, 2008, 1, True, True)
-            context.retry_accounting = retry_selection._ActiveAccounting(
-                "a" * 64, None, frontiers[1]
-            )
+            context.claim_observer = self.fixture_observer(frontiers[1])
             archived = retry_selection.observer_frontier(context)
             with self.subTest(index=index):
                 self.assertEqual(

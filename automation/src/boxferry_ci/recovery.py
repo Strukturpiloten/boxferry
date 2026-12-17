@@ -27,10 +27,12 @@ from urllib.parse import quote
 
 from . import eligibility as core
 from .admission import MANIFEST_PATH, parse_manifest
+from .eligibility_state import HISTORICAL_REPORT as HISTORICAL_REPORT
 from .eligibility_state import bound_accounting_pending, validate_state
 
 if TYPE_CHECKING:
     from .retry_routes import RequiredAccounting
+    from .retry_selection import _ClaimObserver
 
 HINT_FILE = "dependency-candidate-hint.json"
 HINT_LIMIT = 16 * 1024
@@ -60,6 +62,7 @@ READER_CLOSURE = (
     ".github/actions/shared-python/action.yml",
     "automation/src/boxferry_ci/__init__.py",
     "automation/src/boxferry_ci/admission.py",
+    "automation/src/boxferry_ci/admission_job.py",
     "automation/src/boxferry_ci/bootstrap.py",
     "automation/src/boxferry_ci/caller_transition.py",
     "automation/src/boxferry_ci/cargo_tools.py",
@@ -757,6 +760,7 @@ class ServiceContext:
     can_effect: bool
     checkpoint_run: dict[str, Any] | None = None
     retry_accounting: RequiredAccounting | None = None
+    claim_observer: _ClaimObserver | None = None
 
 
 def effect_floor(api: core.GitHub, implementation: str) -> datetime:
@@ -1256,7 +1260,8 @@ def service_context(
     """Advance a bounded same-C checkpoint, preserving every uncertainty and budget."""
     from . import retry_selection
 
-    accounted_source = retry_selection.uses_accounted_routes(api.repository)
+    policy = retry_selection.source_policy(api.repository)
+    accounted_source = policy is not retry_selection.ProducerPolicy.LEGACY
     identifier, attempt = current["id"], current["run_attempt"]
     created = core.utc(current.get("created_at"))
     floor: datetime | None = None
@@ -1294,11 +1299,13 @@ def service_context(
                 api, previous, implementation, branch, now, observations
             )
             prior = (previous or {}).get("recovery_frontier") or {}
-        if observe_without_record and observations is not None:
+        if accounted_source and observations is None:
+            observations = core.ObservationHistory()
+        if (observe_without_record or accounted_source) and observations is not None:
             context = observation_context(
                 api, current, previous, implementation, branch, created, floor, now, observations
             )
-            return retry_selection.disabled(context) if accounted_source else context
+            return retry_selection.disabled(context, policy) if accounted_source else context
         if previous is not None:
             evidence.append(previous)
             if previous.get("observations_migrated"):
@@ -1450,12 +1457,15 @@ def service_context(
         created,
         identifier,
         attempt,
-        not observe_without_record
+        not accounted_source
+        and not observe_without_record
         and (active and ordered and fence is None and attempt == 1 and not incomplete),
-        not observe_without_record and (authority and fence is None and attempt == 1),
+        not accounted_source
+        and not observe_without_record
+        and (authority and fence is None and attempt == 1),
         checkpoint,
     )
-    return retry_selection.disabled(context) if accounted_source else context
+    return retry_selection.disabled(context, policy) if accounted_source else context
 
 
 def observation_row_agreement(row: dict[str, Any], run: dict[str, Any]) -> bool | None:
@@ -1845,6 +1855,10 @@ def require_effect(
     api: core.GitHub, context: ServiceContext, implementation: str, branch: str
 ) -> dict[str, Any]:
     """Fresh exact-attempt and monotonic checks immediately before either action path."""
+    from .retry_selection import allows_generic_retry
+
+    if not allows_generic_retry(api.repository, context.retry_accounting):
+        raise RecoveryRefused("source does not authorize generic retry effects")
     if not context.can_effect or context.checkpoint_run is None:
         raise RecoveryRefused("no completed clean same-C checkpoint authorizes this service effect")
     current = api.get(f"actions/runs/{context.run_id}")
@@ -2099,9 +2113,6 @@ def label_unused(
             )
 
 
-HISTORICAL_REPORT = "independently-evaluated-historical-hint"
-
-
 def historical_status_run(
     api: core.GitHub,
     candidate: core.Candidate,
@@ -2114,6 +2125,7 @@ def historical_status_run(
     *,
     protected_queue_required: bool,
     before: core.ReceiptStatusSnapshot,
+    boxferry_admission: bool = False,
 ) -> tuple[int | None, core.VerifiedCandidateReceipt | None]:
     """Select a historical status URL and separately return any completed proof."""
     report["evidence_kind"] = HISTORICAL_REPORT
@@ -2123,9 +2135,27 @@ def historical_status_run(
         # An authority handoff can retain independently evaluated metadata.
         # Publishing it as the original reader's receipt would shadow A.
         return None, None
-    scope = core.ordinary_receipt_context(api, candidate.base, reader_revision, candidate.number)
-    if scope is not None:
-        report["ordinary_receipt_context"] = scope
+    scope = admission_context = None
+    if boxferry_admission:
+        from .admission_job import enrolled_receipt_base
+
+        if (
+            candidate.scope != "pull_request"
+            or not protected_queue_required
+            or not report_matches(report, candidate, frozenset({"pass", "waiting", "failure"}))
+            or not enrolled_receipt_base(api, candidate.base, reader_revision)
+        ):
+            raise RecoveryRefused("retained receipt lacks exact protected BoxFerry PR admission")
+        admission_context = core.admission_status_name(
+            reader_revision, "pull_request", candidate.number
+        )
+        report[core.ADMISSION_RECEIPT_CONTEXT] = admission_context
+    else:
+        scope = core.ordinary_receipt_context(
+            api, candidate.base, reader_revision, candidate.number
+        )
+        if scope is not None:
+            report["ordinary_receipt_context"] = scope
     if report_matches(report, candidate):
         if isinstance(before, core.PROOF_TIMEOUTS):
             raise before
@@ -2143,6 +2173,10 @@ def historical_status_run(
                     require_explicit_live_artifact=True,
                     require_exact_attempt=True,
                     ordinary_context=scope,
+                    admission_context=admission_context,
+                    admission_source=(candidate.number, candidate.source_head)
+                    if admission_context is not None
+                    else None,
                     allow_incomplete_pass_fallback=True,
                     strict_discovery=True,
                     publication_run_id=service_run,
@@ -2178,6 +2212,7 @@ def publish_historical_report(
     *,
     protected_queue_required: bool,
     before: core.ReceiptStatusSnapshot,
+    boxferry_admission: bool = False,
 ) -> tuple[bool, core.VerifiedCandidateReceipt | None]:
     status_run, receipt = historical_status_run(
         api,
@@ -2190,12 +2225,21 @@ def publish_historical_report(
         branch,
         protected_queue_required=protected_queue_required,
         before=before,
+        boxferry_admission=boxferry_admission,
     )
     if status_run is None:
         return False, None
     if report["status"] == "pass" and isinstance(before, tuple):
         try:
             return core.confirm_or_publish_candidate_pass(api, report, service_run, before, receipt)
+        except core.PROOF_TIMEOUTS:
+            raise
+        except core.EligibilityError:
+            return False, None
+    if boxferry_admission:
+        context = core.report_status_context(report)
+        try:
+            core.require_unchanged_admission_status(api, candidate.head, context, before)
         except core.PROOF_TIMEOUTS:
             raise
         except core.EligibilityError:
@@ -2341,12 +2385,10 @@ def consume(
     source_ref: str | None = None,
     excluded_jobs: frozenset[str] = frozenset(),
 ) -> None:
-    from .retry_selection import uses_accounted_routes
+    from .retry_selection import allows_generic_retry
 
     mode = context.retry_accounting
-    if uses_accounted_routes(api.repository) and (
-        mode is None or not callable(mode.independent_admission)
-    ):
+    if not allows_generic_retry(api.repository, mode):
         raise RecoveryRefused("BoxFerry recovery requires the selected accounting mode")
     if not 0 < reservation["prepared_service_run"] < service_run:
         return
@@ -2943,9 +2985,12 @@ def native_handoff(
     now: datetime,
     context: ServiceContext,
 ) -> None:
-    from .retry_selection import uses_accounted_routes
+    from .retry_selection import ProducerPolicy, source_policy
 
-    if uses_accounted_routes(api.repository) or context.retry_accounting is not None:
+    if (
+        source_policy(api.repository) is not ProducerPolicy.LEGACY
+        or context.retry_accounting is not None
+    ):
         return
     if spent_reservation(reservations, run["id"], candidate, label=True):
         return
@@ -3022,12 +3067,10 @@ def recover_run(
     context: ServiceContext,
     current_receipt: core.VerifiedCandidateReceipt | None = None,
 ) -> dict[str, Any]:
-    from .retry_selection import uses_accounted_routes
+    from .retry_selection import allows_generic_retry
 
     mode = context.retry_accounting
-    if uses_accounted_routes(api.repository) and (
-        mode is None or not callable(mode.independent_admission)
-    ):
+    if not allows_generic_retry(api.repository, mode):
         return state
     if not context.can_prepare:
         return state
@@ -3516,7 +3559,11 @@ def recover_retained(
     original_run_id: int | None = None,
 ) -> dict[str, Any]:
     """Recheck only O/P and retry its existing waiter; fresh protected Q remains mandatory."""
-    if not context.can_prepare:
+    from .retry_selection import allows_generic_retry
+
+    if not context.can_prepare or not allows_generic_retry(
+        api.repository, context.retry_accounting
+    ):
         return state
     observed = retained_pr(api, number, branch)
     historical = observed.historical
@@ -3666,7 +3713,11 @@ def recover(
     current_receipt: core.VerifiedCandidateReceipt | None = None,
 ) -> dict[str, Any]:
     """Prepare then consume one older-base recovery; equal-base retries stay separate."""
-    if candidate.scope != "pull_request":
+    from .retry_selection import allows_generic_retry
+
+    if candidate.scope != "pull_request" or not allows_generic_retry(
+        api.repository, context.retry_accounting
+    ):
         return state
     file_name = core.workflow_file(api.repository).rsplit("/", 1)[1]
     listing = api.get(

@@ -1,0 +1,633 @@
+"""The new job is independently authenticated without granting any effect."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import unittest
+from copy import deepcopy
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import test_eligibility_merged_queue as merged
+import test_recovery as authored
+from test_admission import GitFixture
+from test_eligibility import install_ordinary_provider
+from test_retry_cutover import CutoverAPI
+
+from boxferry_ci import admission, fresh_binding, recovery, retry_evidence
+from boxferry_ci import admission_job as subject
+from boxferry_ci import eligibility as core
+
+ROOT = Path(__file__).resolve().parents[2]
+A = "85dd6ff7d1ae46ff002d16ffa7e689141df58218"
+B, H, N, C = authored.B, authored.H, authored.N, authored.C
+NOW = authored.NOW
+RUN = 50
+REPO_ID, WORKFLOW_ID = fresh_binding.IDENTITIES[subject.REPOSITORY]
+SIDE = {"full_name": subject.REPOSITORY, "id": REPO_ID}
+CREATED = "2026-11-04T12:00:00Z"
+END = "2026-11-04T12:04:00Z"
+
+
+def complete_enrolled_publisher(api: authored.API, run_id: int) -> None:
+    run = api.responses[f"actions/runs/{run_id}"]
+    (artifact,) = api.responses[f"actions/runs/{run_id}/artifacts?per_page=100"]["artifacts"]
+    payload = core.decode_artifact(api.archives[artifact["id"]])
+    created = core.utc(payload["observed_at"]).replace(microsecond=0)
+    opened = core.utc(run["created_at"])
+    started = core.utc(run.get("run_started_at", run["created_at"]))
+    completed = core.utc(run["updated_at"])
+    assert opened <= started <= created <= completed, run_id
+    run.update(
+        name=subject.LISTENER_NAME,
+        workflow_id=subject.LISTENER_ID,
+        repository=SIDE,
+        head_repository=SIDE,
+        check_suite_id=run.get("check_suite_id", run_id + 1),
+        run_number=run.get("run_number", run_id),
+        created_at=opened.isoformat(),
+        run_started_at=started.isoformat(),
+        updated_at=completed.isoformat(),
+    )
+    api.responses[f"actions/workflows/{subject.LISTENER_ID}"] = {
+        "id": subject.LISTENER_ID,
+        "name": subject.LISTENER_NAME,
+        "state": "active",
+        "path": core.WORKFLOW_PATH,
+    }
+    api.responses[f"actions/runs/{run_id}/attempts/{run['run_attempt']}"] = deepcopy(run)
+    artifact.update(
+        created_at=created.isoformat(),
+        updated_at=created.isoformat(),
+        expires_at="2099-12-01T00:00:00Z",
+        workflow_run={
+            "id": run_id,
+            "repository_id": REPO_ID,
+            "head_repository_id": REPO_ID,
+            "head_branch": run["head_branch"],
+            "head_sha": run["head_sha"],
+        },
+    )
+    api.responses[f"actions/artifacts/{artifact['id']}"] = deepcopy(artifact)
+
+
+def projected_caller(raw: bytes) -> bytes:
+    renamed = raw.replace(
+        b"  lockfile-release-age:\n    name: Dependency eligibility\n",
+        b"  lockfile-release-age:\n"
+        b"    name: ${{ (github.event_name == 'pull_request' "
+        b"|| github.event_name == 'merge_group') "
+        b"&& 'BoxFerry dependency admission v2' || 'Dependency eligibility' }}\n",
+    )
+    return renamed.replace(
+        b"\n  devcontainer-validation:\n",
+        b"      boxferry_admission_v2: true\n\n  devcontainer-validation:\n",
+    ).replace(b"\n\n      boxferry_admission_v2", b"\n      boxferry_admission_v2")
+
+
+def enrolled_files(authority: str) -> dict[str, bytes]:
+    paths = [
+        *(ROOT / ".github/workflows").iterdir(),
+        ROOT / admission.MANIFEST_PATH,
+        ROOT / subject.POLICY,
+    ]
+    files = {
+        path.relative_to(ROOT).as_posix(): path.read_bytes().replace(A.encode(), authority.encode())
+        for path in paths
+    }
+    files[subject.CALLER] = projected_caller(files[subject.CALLER])
+    return files
+
+
+class AdmissionJobTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.api = CutoverAPI()
+        self.api.repository = subject.REPOSITORY
+        self.api.responses[""] = {
+            **SIDE,
+            "owner": {"id": fresh_binding.OWNER_ID},
+            "default_branch": "main",
+        }
+        self.api.responses["branches/main"] = {"name": "main", "protected": True}
+        self.api.responses[f"actions/workflows/{WORKFLOW_ID}"] = {
+            "id": WORKFLOW_ID,
+            "state": "active",
+            "name": "CI",
+            "path": subject.CALLER,
+        }
+        self.api.responses[f"compare/{B}...main"] = {"status": "identical"}
+        self.candidate = core.Candidate(B, N, 17, H, "renovate[bot]", "Bot", "pull_request")
+        self.original_run: dict[str, Any] = {
+            "id": RUN,
+            "run_attempt": 1,
+            "workflow_id": WORKFLOW_ID,
+            "name": "CI",
+            "path": subject.CALLER,
+            "event": "pull_request",
+            "repository": SIDE,
+            "head_repository": SIDE,
+            "head_sha": H,
+            "head_branch": "renovate/lock-file-maintenance",
+            "created_at": CREATED,
+            "updated_at": END,
+            "check_suite_id": 750,
+            "pull_requests": [
+                {"number": 17, "head": {"sha": H, "repo": SIDE}, "base": {"sha": B, "repo": SIDE}},
+            ],
+            "referenced_workflows": [{"path": f"{recovery.READER_PATH}@{C}", "sha": C}],
+            "status": "completed",
+            "conclusion": "failure",
+        }
+        install_ordinary_provider(self.api, self.original_run, self.candidate)
+        self.api.responses[f"actions/runs/{RUN}/attempts/1"] = deepcopy(self.original_run)
+        self.listing = self.api.responses[f"actions/runs/{RUN}/attempts/1/jobs?per_page=100"]
+        self.waiter = self.listing["jobs"][0]
+        self.waiter["name"] = subject.WAITER
+        old_plan = self.listing["jobs"][2]
+        old_plan["name"] = "Validation plan"
+        clocks = {
+            "Validation plan": ("12:00:01", "12:01:00"),
+            subject.WAITER: ("12:01:01", "12:03:00"),
+            "Required CI": ("12:03:01", "12:04:00"),
+        }
+        for job in self.listing["jobs"]:
+            start, end = [f"2026-11-04T{stamp}Z" for stamp in clocks[job["name"]]]
+            job.update(started_at=start, completed_at=end)
+            fields = self.api.responses[f"check-runs/{job['id']}"]
+            fields.update(
+                name=job["name"],
+                started_at=start,
+                completed_at=end,
+                head_sha=self.original_run["head_sha"],
+            )
+            if job["name"] in (subject.WAITER, "Required CI"):
+                job["steps"][-1]["completed_at"] = end
+                route = f"actions/jobs/{job['id']}/steps/12/logs"
+                _stamp, body = self.api.responses[route].split(b" ", 1)
+                self.api.responses[route] = end.encode() + b" " + body
+        route = f"actions/jobs/{self.waiter['id']}/steps/12/logs"
+        marker = json.loads(self.api.responses[route].split(retry_evidence.HOLD_MARKER.encode())[1])
+        publisher = self.api.responses[f"actions/runs/{marker['service_run_id']}"]
+        observed = core.utc(publisher["updated_at"])
+        publisher.update(
+            created_at=(observed - timedelta(seconds=2)).isoformat(),
+            run_started_at=(observed - timedelta(seconds=1)).isoformat(),
+            updated_at=(observed + timedelta(seconds=1)).isoformat(),
+        )
+        canonical = {path: (ROOT / path).read_bytes() for path in recovery.READER_CLOSURE}
+        self.api.files(C, canonical)
+        self.original = (ROOT / subject.CALLER).read_bytes()
+        files = enrolled_files(C)
+        self.adopted = files[subject.CALLER]
+        for sha in (B, N):
+            self.api.files(sha, files)
+        self.enterContext(patch.object(core, "build_opener", return_value=self.api))
+        # Isolate the already independently tested live PR or queue/tree resolver.
+        # The provider job, catalog, receipt and source closure checks run as written.
+        self.current = self.enterContext(patch.object(core, "still_current", return_value=True))
+
+    def prove(self) -> tuple[dict, list[dict]]:
+        return subject.prove_failed_attempt(self.api, self.candidate, RUN, C)
+
+    def install_admission_wait(self, *, historical: bool = False) -> None:
+        route = f"actions/jobs/{self.waiter['id']}/steps/12/logs"
+        stamp, marker = self.api.responses[route].split(retry_evidence.HOLD_MARKER.encode())
+        marker = json.loads(marker)
+        (artifact,) = self.api.responses[
+            f"actions/runs/{marker['service_run_id']}/artifacts?per_page=100"
+        ]["artifacts"]
+        unscoped = self.api.archives[artifact["id"]]
+        payload = core.decode_artifact(unscoped)
+        report = payload["reports"][N]
+        report[core.ADMISSION_RECEIPT_CONTEXT] = core.admission_status_name(C, "pull_request", 17)
+        if historical:
+            report["evidence_kind"] = recovery.HISTORICAL_REPORT
+            report["protected_queue_required"] = True
+        else:
+            report.pop("evidence_kind", None)
+            report.pop("protected_queue_required", None)
+        raw = authored.archive(payload, core.STATE_FILE)
+        self.api.archives[artifact["id"]] = raw
+        artifact.update(size_in_bytes=len(raw), digest=f"sha256:{hashlib.sha256(raw).hexdigest()}")
+        marker["digest"] = retry_evidence.report_digest(report)
+        complete_enrolled_publisher(self.api, marker["service_run_id"])
+        self.api.responses[route] = (
+            stamp + retry_evidence.HOLD_MARKER.encode() + json.dumps(marker).encode() + b"\n"
+        )
+
+    def test_original_wait_charges_exact_owner_reads_and_refuses_owner_drift(self) -> None:
+        self.install_admission_wait()
+        _stamp, raw_marker = self.api.responses[
+            f"actions/jobs/{self.waiter['id']}/steps/12/logs"
+        ].split(retry_evidence.HOLD_MARKER.encode())
+        run_id = json.loads(raw_marker)["service_run_id"]
+        end = core.utc("2026-11-04T12:03:00Z")
+        context = core.admission_status_name(C, "pull_request", 17)
+        client = core.GitHub(self.api.repository, "fixture")
+
+        def verify() -> dict:
+            with client.receipt_budget():
+                return retry_evidence.matching_wait(
+                    client, self.candidate, C, run_id, end, 1, admission_context=context
+                )
+
+        with patch.object(self.api, "open", wraps=self.api.open) as wire:
+            self.assertEqual(verify()["status"], "waiting")
+            self.assertEqual((client.requests, wire.call_count), (8, 8))
+            self.assertIn("boxferry-test.invalid/archive/", wire.call_args.args[0].full_url)
+        print("cold original wait receipt=8")
+        (entry,) = self.api.responses[f"actions/runs/{run_id}/artifacts?per_page=100"]["artifacts"]
+        detail = self.api.responses[f"actions/artifacts/{entry['id']}"]
+        detail["workflow_run"]["head_repository_id"] += 1
+        signed_before = self.api.redirects
+        with self.assertRaisesRegex(core.EligibilityError, "archive detail or owner"):
+            verify()
+        self.assertEqual(self.api.redirects, signed_before)
+        detail["workflow_run"]["head_repository_id"] -= 1
+        exact = self.api.responses[f"actions/runs/{run_id}/attempts/1"]
+        exact["workflow_id"] += 1
+        with self.assertRaisesRegex(core.EligibilityError, "wrong publisher registration"):
+            verify()
+        self.assertEqual(self.api.redirects, signed_before)
+        exact["workflow_id"] -= 1
+        self.api.responses[f"actions/runs/{run_id}"]["updated_at"] = end.isoformat()
+        exact["updated_at"] = end.isoformat()
+        with self.assertRaisesRegex(core.EligibilityError, "did not precede the failure"):
+            verify()
+        self.assertEqual(self.api.redirects, signed_before)
+        self.assertEqual(self.api.posts, [])
+
+    def test_exact_pr_and_authentic_age_cause(self) -> None:
+        self.prove()
+        route = f"actions/jobs/{self.waiter['id']}/steps/12/logs"
+        _stamp, marker = self.api.responses[route].split(retry_evidence.HOLD_MARKER.encode())
+        marker = json.loads(marker)
+        listing = self.api.responses[
+            f"actions/runs/{marker['service_run_id']}/artifacts?per_page=100"
+        ]
+        (artifact,) = listing["artifacts"]
+        unscoped = self.api.archives[artifact["id"]]
+        artifact["digest"] = f"sha256:{hashlib.sha256(unscoped).hexdigest()}"
+        complete_enrolled_publisher(self.api, marker["service_run_id"])
+        with self.assertRaisesRegex(core.EligibilityError, "exact age-only graph"):
+            retry_evidence.prove_boxferry_age_failure(self.api, self.candidate, RUN, C)
+        self.install_admission_wait()
+        retry_evidence.prove_boxferry_age_failure(self.api, self.candidate, RUN, C)
+        with self.assertRaises(core.EligibilityError):
+            retry_evidence.prove_age_failure(
+                self.api, self.original_run, self.candidate, self.listing["jobs"], C
+            )
+        with self.assertRaisesRegex(recovery.RecoveryRefused, "outside dependency admission"):
+            recovery.original_attempt_jobs(self.api, self.original_run, frozenset())
+        with self.assertRaisesRegex(recovery.RecoveryRefused, "native admission failure lacks"):
+            recovery.native_age_failure(self.api, self.original_run)
+        self.api.responses[f"actions/jobs/{self.waiter['id']}/steps/12/logs"] = (
+            b"2026-11-04T12:03:00Z No trusted exact-candidate receipt was returned before timeout\n"
+        )
+        with self.assertRaisesRegex(core.EligibilityError, "no exact age-only receipt marker"):
+            retry_evidence.prove_boxferry_age_failure(self.api, self.candidate, RUN, C)
+        self.assertEqual(self.api.posts, [])
+
+    def test_new_waiter_proves_exact_stale_original_and_refuses_moved_graph(self) -> None:
+        target = "7" * 40
+        later = "8" * 40
+        self.api.responses["pulls/17"] = {
+            "number": 17,
+            "state": "open",
+            "draft": False,
+            "title": "Lock file maintenance",
+            "base": {"ref": "main", "repo": SIDE},
+            "head": {"ref": self.original_run["head_branch"], "sha": H, "repo": SIDE},
+            "user": {"login": "renovate[bot]", "type": "Bot"},
+            "mergeable": True,
+            "merge_commit_sha": N,
+        }
+        live_commit = {"type": "commit", "sha": target}
+        self.api.responses["git/ref/heads/main"] = {"ref": "refs/heads/main", "object": live_commit}
+        commit = {"sha": N, "parents": [{"sha": B}, {"sha": H}]}
+        self.api.responses[f"git/commits/{N}"] = commit
+        for tip in (target, later):
+            self.api.responses[f"compare/{B}...{tip}"] = {
+                "status": "ahead",
+                "merge_base_commit": {"sha": B},
+            }
+            self.api.responses[f"compare/{tip}...{N}"] = {
+                "status": "diverged",
+                "merge_base_commit": {"sha": B},
+            }
+        self.install_admission_wait()
+        observed = recovery.retained_pr(self.api, 17, "main")
+        self.assertEqual((observed.historical, observed.target), (self.candidate, target))
+        self.current.side_effect = AssertionError(
+            "an original recheck asked for a current PR graph"
+        )
+        self.assertEqual(
+            retry_evidence.prove_boxferry_age_failure(
+                self.api, self.candidate, RUN, C, retained=observed
+            ),
+            self.original_run,
+        )
+        self.current.assert_not_called()
+        self.install_admission_wait(historical=True)
+        with self.assertRaisesRegex(core.EligibilityError, "exact age-only graph"):
+            retry_evidence.prove_boxferry_age_failure(
+                self.api, self.candidate, RUN, C, retained=observed
+            )
+        self.install_admission_wait()
+        pr = self.api.responses["pulls/17"]
+        pr["number"] = 18
+        with self.assertRaisesRegex(core.EligibilityError, "PR is closed, foreign or malformed"):
+            retry_evidence.prove_boxferry_age_failure(
+                self.api, self.candidate, RUN, C, retained=observed
+            )
+        pr["number"] = 17
+        skipped = {**self.waiter, "id": 1001, "name": "Unproved skip", "conclusion": "skipped"}
+        self.listing["jobs"].append(skipped)
+        self.listing["total_count"] += 1
+        with self.assertRaisesRegex(core.EligibilityError, "unproved skipped job"):
+            retry_evidence.prove_boxferry_age_failure(
+                self.api, self.candidate, RUN, C, retained=observed
+            )
+        self.listing["jobs"].remove(skipped)
+        self.listing["total_count"] -= 1
+        commit["parents"].reverse()
+        with self.assertRaisesRegex(recovery.RecoveryRefused, "direct parents"):
+            retry_evidence.prove_boxferry_age_failure(
+                self.api, self.candidate, RUN, C, retained=observed
+            )
+        commit["parents"].reverse()
+
+        log = self.api.step_log
+
+        def moved(job_id: int, step: int) -> bytes:
+            data = log(job_id, step)
+            live_commit["sha"] = later
+            return data
+
+        with (
+            patch.object(self.api, "step_log", side_effect=moved),
+            self.assertRaisesRegex(core.EligibilityError, "graph or original attempt moved"),
+        ):
+            retry_evidence.prove_boxferry_age_failure(
+                self.api, self.candidate, RUN, C, retained=observed
+            )
+        self.assertEqual(self.api.posts, [])
+
+    def test_queue_has_distinct_job_and_no_pr_age_authority(self) -> None:
+        self.candidate = core.Candidate(B, N, 17, H, "renovate[bot]", "Bot", "merge_group")
+        self.original_run.update(
+            event="merge_group",
+            head_sha=N,
+            head_branch=f"gh-readonly-queue/main/pr-17-{B}",
+            pull_requests=[],
+        )
+        self.api.responses[f"actions/runs/{RUN}/attempts/1"] = deepcopy(self.original_run)
+        for job in self.listing["jobs"]:
+            job["head_sha"] = N
+            self.api.responses[f"check-runs/{job['id']}"]["head_sha"] = N
+        self.prove()
+        with self.assertRaisesRegex(core.EligibilityError, "no PR age-only failure contract"):
+            retry_evidence.prove_boxferry_age_failure(self.api, self.candidate, RUN, C)
+        self.assertEqual(self.api.posts, [])
+
+    def test_legacy_or_fallback_name_or_unrelated_failure_refuses(self) -> None:
+        for name in (
+            *sorted(subject.LEGACY_NAMES),
+            "BoxFerry dependency admission v2",
+            "Exact dependency receipt v2",
+            "check",
+        ):
+            with self.subTest(name=name):
+                self.waiter["name"] = name
+                with self.assertRaises(core.EligibilityError):
+                    self.prove()
+        self.waiter["name"] = subject.WAITER
+        self.listing["jobs"].append({**self.waiter, "id": 1001, "name": "Rust quality"})
+        self.listing["total_count"] += 1
+        with self.assertRaises(core.EligibilityError):
+            self.prove()
+
+    def test_duplicate_waiter_and_wrong_provider_links_refuse(self) -> None:
+        self.listing["jobs"].append({**self.waiter, "id": 1001, "conclusion": "success"})
+        self.listing["total_count"] += 1
+        with self.assertRaises(core.EligibilityError):
+            self.prove()
+        self.listing["jobs"].pop()
+        self.listing["total_count"] -= 1
+        check = self.api.responses[f"check-runs/{self.waiter['id']}"]
+        for field, value in (
+            ("app", {"id": 1, "slug": "github-actions"}),
+            ("check_suite", {"id": 749}),
+            ("id", 1001),
+            ("name", retry_evidence.AGE_JOB),
+            ("head_sha", N),
+        ):
+            with self.subTest(field=field):
+                old = check[field]
+                check[field] = value
+                with self.assertRaises(core.EligibilityError):
+                    self.prove()
+                check[field] = old
+
+    def test_wrong_attempt_reader_old_plan_or_stale_token_refuses(self) -> None:
+        route = f"actions/runs/{RUN}/attempts/1"
+        exact = self.api.responses[route]
+        changes = (
+            {"run_attempt": 2},
+            {"referenced_workflows": [{"path": f"{recovery.READER_PATH}@{A}", "sha": A}]},
+            {
+                "referenced_workflows": [
+                    *exact["referenced_workflows"],
+                    {"path": f"{fresh_binding.PLAN_PATH}@{A}", "sha": A},
+                ]
+            },
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                self.api.responses[route] = {**exact, **change}
+                with self.assertRaises(ValueError):
+                    self.prove()
+        self.api.responses[route] = exact
+        get = self.api.get
+
+        def unauthorized(path: str) -> dict:
+            if path == route:
+                raise core.EligibilityError("GitHub metadata returned HTTP Error 401")
+            return get(path)
+
+        with patch.object(self.api, "get", side_effect=unauthorized):
+            with self.assertRaisesRegex(core.EligibilityError, "401"):
+                self.prove()
+
+    def test_stale_graph_and_catalog_changes_refuse(self) -> None:
+        self.current.side_effect = [True, False]
+        with self.assertRaisesRegex(core.EligibilityError, "changed during"):
+            self.prove()
+        self.current.side_effect = None
+        for sha in (N, B):
+            self.api.responses[f"git/trees/{sha}?recursive=1"]["tree"].append(
+                {
+                    "path": ".github/workflows/duplicate.yml",
+                    "type": "blob",
+                    "mode": "100644",
+                    "sha": "1" * 40,
+                }
+            )
+            with self.assertRaises(core.EligibilityError):
+                self.prove()
+
+    def test_transition_uses_old_base_authority_without_qualifying_new_job(self) -> None:
+        self.assertFalse(subject.reviewed_caller(self.original, A))
+        self.assertTrue(subject.reviewed_caller(self.adopted, C))
+        self.assertFalse(
+            subject.reviewed_caller(
+                self.adopted.replace(b"contents: read", b"contents: write", 1), C
+            )
+        )
+        manifest = (ROOT / admission.MANIFEST_PATH).read_bytes()
+        self.assertEqual(admission.parse_manifest(manifest), (A, subject.POLICY))
+        self.assertEqual(
+            admission.parse_manifest(manifest.replace(A.encode(), C.encode())), (C, subject.POLICY)
+        )
+        proposed, protected = Path("/fixtures/proposed"), Path("/fixtures/protected")
+        git = GitFixture(proposed, protected)
+        git.heads = {proposed: C, protected: B}
+        git.files[protected] = {
+            admission.MANIFEST_PATH: (b"100644", manifest),
+            subject.POLICY: (b"100644", (ROOT / subject.POLICY).read_bytes()),
+        }
+        for mode in ("pull_request", "merge_group"):
+            with self.subTest(mode=mode):
+                ctx = admission.AdmissionContext(mode, subject.REPOSITORY, N, C, B, N, B, B)
+                selection = admission.resolve_admission(ctx, proposed, protected, reader=git)
+                self.assertEqual(selection.policy_automation_sha, A)
+                self.assertEqual(selection.proposed_automation_sha, C)
+                self.assertEqual(selection.candidate_sha, N)
+                self.assertEqual(selection.policy_sha, B)
+        self.assertTrue(recovery.reader_shape(self.original, A) is None)
+        with self.assertRaises(recovery.RecoveryRefused):
+            recovery.reader_shape(self.adopted, C)
+
+    def test_completed_older_authority_cannot_supply_new_receipt(self) -> None:
+        report = authored.passing(self.candidate)
+        payload = authored.complete_receipt(self.api, {N: report}, 99)
+        self.api.post(
+            f"statuses/{N}",
+            {
+                "context": core.STATUS_CONTEXT,
+                "state": "success",
+                "target_url": f"https://github.com/{subject.REPOSITORY}/actions/runs/99",
+            },
+        )
+        run = self.api.responses["actions/runs/99"]
+        run["referenced_workflows"] = [{"path": f"{core.SHARED_WORKFLOW_PATH}@{A}", "sha": A}]
+        original = self.api.archives[99]
+        old_payload = {**payload, "implementation_revision": A}
+        raw = authored.archive(old_payload, core.STATE_FILE)
+        self.api.archives[99] = raw
+        artifacts = self.api.responses["actions/runs/99/artifacts?per_page=100"]["artifacts"]
+        artifacts[0].update(
+            size_in_bytes=len(raw), digest="sha256:" + hashlib.sha256(raw).hexdigest()
+        )
+        self.assertIsNotNone(
+            core.verified_candidate_receipt(
+                self.api,
+                N,
+                A,
+                "main",
+                NOW,
+                expected_base_sha=B,
+                require_explicit_live_artifact=True,
+                require_exact_attempt=True,
+            )
+        )
+        self.assertIsNone(
+            core.verified_candidate_receipt(
+                self.api,
+                N,
+                C,
+                "main",
+                NOW,
+                expected_base_sha=B,
+                require_explicit_live_artifact=True,
+                require_exact_attempt=True,
+            )
+        )
+        run["referenced_workflows"] = [{"path": f"{core.SHARED_WORKFLOW_PATH}@{C}", "sha": C}]
+        self.api.archives[99] = original
+        artifacts[0].update(
+            size_in_bytes=len(original), digest="sha256:" + hashlib.sha256(original).hexdigest()
+        )
+        self.assertIsNotNone(
+            core.verified_candidate_receipt(
+                self.api,
+                N,
+                C,
+                "main",
+                NOW,
+                expected_base_sha=B,
+                require_explicit_live_artifact=True,
+                require_exact_attempt=True,
+            )
+        )
+        self.assertIsNone(
+            core.verified_candidate_receipt(
+                self.api, N, C, "main", NOW, expected_base_sha=B, require_queue_scope=True
+            )
+        )
+
+    def test_exact_new_caller_preserves_queue_no_action_after_adoption(self) -> None:
+        api = merged.MergedAPI()
+        old_repo = api.repository
+        api.repository = subject.REPOSITORY
+        api.responses[""] = {
+            **SIDE,
+            "owner": {"id": fresh_binding.OWNER_ID},
+            "default_branch": "main",
+        }
+        api.responses["branches/main"] = {"name": "main", "protected": True}
+        api.responses[f"compare/{merged.B}...{merged.N}"] = {
+            "status": "ahead",
+            "merge_base_commit": {"sha": merged.B},
+        }
+        source = api.source
+        source.update(repository=SIDE, head_repository=SIDE, pull_requests=[])
+        pr = api.responses["pulls/209"]
+        pr["head"]["repo"] = SIDE
+        pr["base"]["repo"] = SIDE
+        status = api.responses[f"commits/{merged.N}/statuses?per_page=100"][0]
+        status["target_url"] = status["target_url"].replace(old_repo, subject.REPOSITORY)
+        status["created_at"] = "2026-11-23T07:51:23Z"
+        publisher: dict[str, Any] = {**merged.FIXTURE["receipt_run"], "repository": SIDE}
+        payload: dict[str, Any] = {
+            **deepcopy(merged.FIXTURE["receipt_state"]),
+            "repository": subject.REPOSITORY,
+        }
+        files = enrolled_files(merged.C)
+        for sha in (merged.B, merged.N):
+            api.files(sha, files)
+        absent = core.QueueGroupAbsent(api.rules)
+        api.add(publisher, payload)
+        with self.assertRaisesRegex(
+            core.EligibilityError, "lacks a passing exact-source queue receipt"
+        ):
+            core.merged_queue_completion(api, source, merged.C, "main", merged.NOW, absent)
+        context = core.admission_status_name(merged.C, "merge_group")
+        status["context"] = context
+        payload["reports"][merged.N][core.ADMISSION_RECEIPT_CONTEXT] = context
+        api.add(publisher, payload)
+        complete_enrolled_publisher(api, publisher["id"])
+        closure = core.merged_queue_completion(api, source, merged.C, "main", merged.NOW, absent)
+        self.assertEqual((closure["pull_request"], closure["source_run_id"]), (209, source["id"]))
+        self.assertEqual(api.posts, [])
+        files[subject.CALLER] = files[subject.CALLER].replace(
+            b"BoxFerry dependency admission v2", b"Another job"
+        )
+        for sha in (merged.B, merged.N):
+            api.files(sha, files)
+        api._admission_receipt_bases.clear()
+        with self.assertRaisesRegex(core.EligibilityError, "not the reviewed caller"):
+            core.merged_queue_completion(api, source, merged.C, "main", merged.NOW, absent)

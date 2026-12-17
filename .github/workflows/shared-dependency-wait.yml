@@ -20,6 +20,10 @@ on:
         description: Explicit fresh-pr-base-v1 capability; legacy event binding by default.
         default: event
         type: string
+      boxferry_admission_v2:
+        description: Use the reviewed BoxFerry PR and merge-group admission job name.
+        default: false
+        type: boolean
     outputs:
       candidate_sha:
         description: Exact candidate whose admission stage succeeded.
@@ -44,7 +48,7 @@ permissions:
 
 jobs:
   check:
-    name: Dependency eligibility
+    name: ${{ inputs.boxferry_admission_v2 && github.repository == 'Strukturpiloten/boxferry' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'Exact dependency receipt v2' || 'Dependency eligibility' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

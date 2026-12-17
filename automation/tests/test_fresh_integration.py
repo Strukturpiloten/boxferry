@@ -358,6 +358,7 @@ class FreshIntegration(unittest.TestCase):
             },
             can_effect=True,
             retry_accounting=None,
+            claim_observer=None,
             ordinary_after=None,
         )
 

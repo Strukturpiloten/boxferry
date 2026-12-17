@@ -6,10 +6,13 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 
 from . import eligibility as core
+
+if TYPE_CHECKING:
+    from .recovery import RetainedBinding
 
 AGE_STEP = "Read the exact candidate receipt under A's policy"
 AGE_JOB = "Dependency eligibility / Dependency eligibility"
@@ -160,6 +163,7 @@ def matching_wait(
     attempt: int | None,
     *,
     historical_queue: bool | None = None,
+    admission_context: str | None = None,
 ) -> dict[str, Any]:
     from .recovery import HISTORICAL_REPORT
 
@@ -172,20 +176,44 @@ def matching_wait(
         or core.utc(run.get("updated_at")) > waited_before
     ):
         raise core.EligibilityError("original reader has no exact completed waiting artifact")
+    inventory = authenticated_archive = None
+    if admission_context is not None:
+        from . import admission_job
+
+        admission_job.exact_receipt_publisher(api, run)
+        inventory = api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
+        artifact = core.state_artifact_entry(inventory, require_explicit_live_artifact=True)
+        if core.utc(run.get("updated_at")) >= waited_before:
+            raise core.EligibilityError(
+                "BoxFerry original waiting archive did not precede the failure"
+            )
+        authenticated_archive = admission_job.exact_receipt_archive(
+            api, run, artifact, datetime.now(UTC)
+        )
     payload = core.validate_state(
         core.run_artifact(
-            api, run_id, require_explicit_live_artifact=True, verify_reported_digest=True
+            api,
+            run_id,
+            inventory=inventory,
+            require_explicit_live_artifact=True,
+            verify_reported_digest=True,
+            require_digest=admission_context is not None,
         ),
         repository=api.repository,
         run_id=run_id,
         implementation=authority,
         now=waited_before,
     )
+    if authenticated_archive is not None:
+        admission_job.check_receipt_observation(
+            authenticated_archive, core.utc(payload["observed_at"])
+        )
     report = payload["reports"].get(candidate.head)
     historical = isinstance(report, dict) and "evidence_kind" in report
     if (
         payload.get("run_attempt") != run["run_attempt"]
         or not isinstance(report, dict)
+        or core.admission_report_context(report) != admission_context
         or any(
             report.get(key) != value
             for key, value in (
@@ -265,12 +293,49 @@ def prove_age_failure(
     *,
     historical_queue: bool | None = None,
 ) -> None:
+    _prove_age_failure(api, run, candidate, jobs, authority, AGE_JOB, historical_queue)
+
+
+def prove_boxferry_age_failure(
+    api: core.GitHub,
+    candidate: core.Candidate,
+    run_id: int,
+    authority: str,
+    *,
+    retained: RetainedBinding | None = None,
+) -> dict[str, Any]:
+    """Prove O/P/H's failed first PR attempt within the owner's existing proof window."""
+    from .admission_job import WAITER, attempt_graph_current, prove_failed_attempt
+
+    if candidate.scope != "pull_request":
+        raise core.EligibilityError("BoxFerry queue waiter has no PR age-only failure contract")
+    run, jobs = prove_failed_attempt(api, candidate, run_id, authority, retained=retained)
+    # This marker was written by the ordinary waiter at the original PR graph.
+    _prove_age_failure(api, run, candidate, jobs, authority, WAITER, None)
+    if (
+        not attempt_graph_current(api, candidate, retained)
+        or api.get(f"actions/runs/{run_id}") != run
+    ):
+        raise core.EligibilityError("BoxFerry age proof graph or original attempt moved")
+    api.check_deadline()
+    return run
+
+
+def _prove_age_failure(
+    api: core.GitHub,
+    run: dict[str, Any],
+    candidate: core.Candidate,
+    jobs: list[dict[str, Any]],
+    authority: str,
+    waiter: str,
+    historical_queue: bool | None,
+) -> None:
     from .fresh_binding import job_provider
 
     failures = [job.get("name") for job in jobs if job.get("conclusion") == "failure"]
-    if len(failures) != 2 or AGE_JOB not in failures or "Required CI" not in failures:
+    if len(failures) != 2 or waiter not in failures or "Required CI" not in failures:
         raise core.EligibilityError("original ordinary attempt has other failed jobs")
-    reader = job_provider(api, run, completed=True, name=AGE_JOB, conclusion="failure", jobs=jobs)
+    reader = job_provider(api, run, completed=True, name=waiter, conclusion="failure", jobs=jobs)
     step = failed_step(reader, (AGE_STEP,))
     for required in HINT_STEPS:
         prerequisite = [item for item in reader["steps"] if item.get("name") == required]
@@ -286,6 +351,10 @@ def prove_age_failure(
     waited_before = core.utc(step.get("completed_at"))
     markers = log_json(lines, HOLD_MARKER.encode())
     if not markers:
+        if waiter != AGE_JOB:
+            raise core.EligibilityError(
+                "BoxFerry admission waiter has no exact age-only receipt marker"
+            )
         legacy_wait(
             api, candidate, authority, lines, waited_before, historical_queue=historical_queue
         )
@@ -322,6 +391,11 @@ def prove_age_failure(
                 waited_before,
                 marker["service_run_attempt"],
                 historical_queue=historical_queue,
+                admission_context=(
+                    core.admission_status_name(authority, "pull_request", candidate.number)
+                    if waiter != AGE_JOB
+                    else None
+                ),
             )
         if report_digest(report) != marker.get("digest"):
             raise core.EligibilityError(

@@ -234,6 +234,7 @@ class PodmanFreshContract(unittest.TestCase):
         context = SimpleNamespace(
             previous=None,
             retry_accounting=None,
+            claim_observer=None,
             can_effect=False,
             frontier={
                 "protocol": 1,
