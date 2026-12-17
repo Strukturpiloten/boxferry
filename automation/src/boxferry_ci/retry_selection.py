@@ -6,6 +6,7 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any, Final, Protocol
 
 from . import eligibility as core
@@ -15,12 +16,31 @@ from .eligibility_state import MAX_PENDING, accounting_digest, bound_accounting_
 
 REPOSITORY = core.PRODUCER_REPOSITORY
 PATH = ".github/dependency-retry-accounting.json"
-_ENROLLED_SOURCE: Final[bool] = False
 
 
-def uses_accounted_routes(repository: str) -> bool:
-    """Select the immutable producer policy before inspecting enrollment evidence."""
-    return _ENROLLED_SOURCE and repository == REPOSITORY
+class ProducerPolicy(Enum):
+    LEGACY = "legacy"
+    CLEAN_ENROLLMENT = "clean-enrollment"
+    SINGLE_ORIGINAL = "single-original"
+
+
+_PRODUCER_POLICY: Final[ProducerPolicy] = ProducerPolicy.LEGACY
+
+
+def source_policy(repository: str) -> ProducerPolicy | None:
+    """Resolve the immutable source policy. An invalid BoxFerry choice denies effects."""
+    if repository != REPOSITORY:
+        return ProducerPolicy.LEGACY
+    return _PRODUCER_POLICY if type(_PRODUCER_POLICY) is ProducerPolicy else None
+
+
+def allows_generic_retry(repository: str, mode: retry_routes.RequiredAccounting | None) -> bool:
+    policy = source_policy(repository)
+    return policy is ProducerPolicy.LEGACY or (
+        policy is ProducerPolicy.CLEAN_ENROLLMENT
+        and mode is not None
+        and callable(mode.independent_admission)
+    )
 
 
 @dataclass(frozen=True)
@@ -64,8 +84,108 @@ def _controller() -> Controller | None:
 
 
 @dataclass(frozen=True)
-class _ActiveAccounting(retry_routes.RequiredAccounting):
-    observation: dict[str, Any]
+class _ClaimObserver:
+    """Process-local receiver state, with no authority to admit or send."""
+
+    writer: accounting.RunScope
+    cutover: str
+    generation: str
+    lineage: str
+    deadline: datetime
+    frontier: dict[str, Any]
+
+    def stage(self, request: accounting.ClaimRequest, admitted: accounting.Admission) -> None:
+        owner = self.frontier.get("accounting_observer")
+        if (
+            not _now_before(self.deadline)
+            or not _now_before(admitted.deadline)
+            or admitted.deadline > self.deadline
+            or self.frontier.get("cutover") != self.cutover
+            or type(owner) is not dict
+            or owner != {"generation": self.generation, "lineage": self.lineage}
+            or type(request) is not accounting.ClaimRequest
+            or request.writer.scope != self.writer
+            or request.generation != self.generation
+            or not accounting.matches_admission(request, admitted)
+        ):
+            raise recovery.RecoveryRefused("cannot bind the claim to its archived enrollment")
+        bound_accounting_pending(
+            self.frontier,
+            _pending_pairs(self.frontier) | {(self.writer.run, self.writer.attempt)},
+        )
+        if self.frontier.get("pending_overflow"):
+            raise recovery.RecoveryRefused("cannot retain exact claim uncertainty in history")
+
+
+def bind_scoped_claim(
+    context: recovery.ServiceContext,
+    route: retry_routes.RouteProof,
+    qualified: retry_routes.QualifiedAdmission,
+    *,
+    enrollment_cutover: str,
+    subject_record: str,
+    subject_lineage: str,
+) -> Callable[[accounting.ClaimRequest], None]:
+    """Join independently verified subject facts to enrollment, without authorizing the claim."""
+    observer = context.claim_observer
+    if (
+        type(observer) is not _ClaimObserver
+        or type(route) is not retry_routes.RouteProof
+        or type(route.binding) is not accounting.Binding
+        or type(qualified) is not retry_routes.QualifiedAdmission
+        or type(qualified.admission) is not accounting.Admission
+        or type(qualified.admission.writer) is not accounting.Writer
+        or type(qualified.checkpoint) is not accounting.Checkpoint
+        or not all(
+            accounting_digest(item)
+            for item in (enrollment_cutover, subject_record, subject_lineage)
+        )
+        or enrollment_cutover != observer.cutover
+        or subject_lineage != observer.lineage
+        or route.cutover != subject_record
+        or type(route.scope) is not accounting.RunScope
+        or not _canonical_scope(route.scope)
+        or route.scope != observer.writer
+        or type(route.binding.route) is not accounting.Route
+        or route.binding.route
+        not in (accounting.Route.ORDINARY, accounting.Route.RETAINED_ORIGINAL)
+        or type(qualified.admission.writer.scope) is not accounting.RunScope
+        or not _canonical_scope(qualified.admission.writer.scope)
+        or qualified.admission.writer.scope != observer.writer
+        or type(qualified.admission.writer.job) is not int
+        or qualified.admission.writer.job <= 0
+        or not accounting_digest(qualified.admission.invocation)
+        or not accounting_digest(qualified.admission.generation)
+        or not accounting_digest(qualified.checkpoint.lineage)
+        or qualified.admission.binding != route.binding
+        or qualified.admission.generation != observer.generation
+        or qualified.checkpoint.lineage != observer.lineage
+        or not _now_before(observer.deadline)
+        or not _now_before(qualified.admission.deadline)
+        or qualified.admission.deadline > observer.deadline
+    ):
+        raise recovery.RecoveryRefused("scoped claim lacks exact observation enrollment")
+
+    def require_scoped_context() -> None:
+        if (
+            source_policy(observer.writer.repository) is not ProducerPolicy.SINGLE_ORIGINAL
+            or context.claim_observer is not observer
+            or (context.run_id, context.attempt) != (observer.writer.run, observer.writer.attempt)
+            or context.can_effect is not False
+            or context.can_prepare is not False
+            or context.retry_accounting is not None
+            or context.frontier.get("authority") is not False
+            or context.frontier.get("observation_only") is not True
+        ):
+            raise recovery.RecoveryRefused("scoped claim requires an observation-only receiver")
+
+    require_scoped_context()
+
+    def stage(request: accounting.ClaimRequest) -> None:
+        require_scoped_context()
+        observer.stage(request, qualified.admission)
+
+    return stage
 
 
 @dataclass(frozen=True)
@@ -81,33 +201,44 @@ class _ObservedLedger:
         return self.ledger.close_writer(scope)
 
 
+def _pending_pairs(state: dict[str, Any]) -> set[tuple[int, int]]:
+    rows: object = state.get("pending")
+    if type(rows) is not list:
+        raise recovery.RecoveryRefused("cannot archive malformed claim obligations")
+    pairs: set[tuple[int, int]] = set()
+    for row in rows:
+        if type(row) is not dict:
+            raise recovery.RecoveryRefused("cannot archive malformed claim obligations")
+        fields = dict(row.items())
+        run_id, attempt = fields.get("run_id"), fields.get("run_attempt")
+        if (
+            fields.keys() != {"run_id", "run_attempt"}
+            or type(run_id) is not int
+            or run_id <= 0
+            or type(attempt) is not int
+            or attempt <= 0
+        ):
+            raise recovery.RecoveryRefused("cannot archive malformed claim obligations")
+        pairs.add((run_id, attempt))
+    return pairs
+
+
 def observer_frontier(context: recovery.ServiceContext) -> dict[str, Any]:
     """Serialize reconciliation facts and any new refusal, without the live grant."""
-    mode = context.retry_accounting
-    if isinstance(mode, _ActiveAccounting):
+    observer = context.claim_observer
+    if observer is not None:
         result: dict[str, Any] = {**context.frontier, "authority": False, "observation_only": True}
         if result.get("fence") is None:
-            result["fence"] = mode.observation.get("fence")
+            result["fence"] = observer.frontier.get("fence")
+        if result.get("legacy_fence") is None and observer.frontier.get("legacy_fence") is not None:
+            result["legacy_fence"] = observer.frontier["legacy_fence"]
+        for key in ("cutover_refused", "cutover_terminal"):
+            if observer.frontier.get(key) is True:
+                result[key] = True
         pairs: set[tuple[int, int]] = set()
         overflow: dict[object, object] | None = None
-        for state in (mode.observation, result):
-            rows: object = state.get("pending")
-            if type(rows) is not list:
-                raise recovery.RecoveryRefused("cannot archive malformed claim obligations")
-            for row in rows:
-                if type(row) is not dict:
-                    raise recovery.RecoveryRefused("cannot archive malformed claim obligations")
-                fields = dict(row.items())
-                run_id, attempt = fields.get("run_id"), fields.get("run_attempt")
-                if (
-                    fields.keys() != {"run_id", "run_attempt"}
-                    or type(run_id) is not int
-                    or run_id <= 0
-                    or type(attempt) is not int
-                    or attempt <= 0
-                ):
-                    raise recovery.RecoveryRefused("cannot archive malformed claim obligations")
-                pairs.add((run_id, attempt))
+        for state in (observer.frontier, result):
+            pairs.update(_pending_pairs(state))
             if "pending_overflow" in state:
                 raw: object = state["pending_overflow"]
                 if type(raw) is not dict:
@@ -129,7 +260,7 @@ def observer_frontier(context: recovery.ServiceContext) -> dict[str, Any]:
             history = core.ObservationHistory(overflow=True)
             history.record_gaps(
                 set(result.get("observation_gaps", ()))
-                | set(mode.observation.get("observation_gaps", ())),
+                | set(observer.frontier.get("observation_gaps", ())),
                 incomplete=True,
             )
             history.write_gaps(result)
@@ -315,9 +446,18 @@ def _qualified_interval(
     return interval
 
 
-def disabled(context: recovery.ServiceContext, cutover: str = "") -> recovery.ServiceContext:
+def disabled(
+    context: recovery.ServiceContext, policy: ProducerPolicy | None, cutover: str = ""
+) -> recovery.ServiceContext:
     """Keep this source in accounted mode even when its selection is unavailable."""
-    context.retry_accounting = retry_routes.RequiredAccounting(cutover, None)
+    context.retry_accounting = (
+        retry_routes.RequiredAccounting(cutover, None)
+        if policy is ProducerPolicy.CLEAN_ENROLLMENT
+        else None
+    )
+    context.claim_observer = None
+    context.frontier["authority"] = False
+    context.frontier["observation_only"] = True
     context.can_prepare = context.can_effect = False
     prior = (context.previous or {}).get("recovery_frontier") or {}
     if not cutover and "accounting_observer" in prior:
@@ -334,11 +474,7 @@ def disabled(context: recovery.ServiceContext, cutover: str = "") -> recovery.Se
             frontier.setdefault("observation_gaps", prior.get("observation_gaps", []))
         bound_accounting_pending(
             frontier,
-            {
-                (item["run_id"], item["run_attempt"])
-                for state in (prior, frontier)
-                for item in state.get("pending", [])
-            },
+            _pending_pairs(prior) | _pending_pairs(frontier),
         )
     return context
 
@@ -349,6 +485,7 @@ def _unavailable(
     floor: datetime,
     cutover: retry_cutover.Cutover,
     observations: core.ObservationHistory | None,
+    policy: ProducerPolicy | None,
 ) -> recovery.ServiceContext:
     created = core.utc(current.get("created_at"))
     prior = dict((previous or {}).get("recovery_frontier") or {})
@@ -396,6 +533,7 @@ def _unavailable(
         recovery.ServiceContext(
             previous, frontier, created, current["id"], current["run_attempt"], False, False
         ),
+        policy,
         cutover.identity,
     )
 
@@ -413,6 +551,9 @@ def select(
     observations: core.ObservationHistory | None,
 ) -> recovery.ServiceContext:
     """Run real reconciliation once with exact protected enrollment."""
+    policy = source_policy(api.repository)
+    if policy not in (ProducerPolicy.CLEAN_ENROLLMENT, ProducerPolicy.SINGLE_ORIGINAL):
+        return _unavailable(current, previous, floor, cutover, observations, policy)
     captured: list[retry_cutover.VerifiedPredecessorInterval] = []
     try:
         writer = _scope(api, current, cutover, implementation)
@@ -442,12 +583,30 @@ def select(
             observations=observations,
             accounting_enrollment=choice.enrollment,
             accounting_proof=choice.predecessor if _now_before(choice.deadline) else None,
-            accounting_result=capture,
+            accounting_result=capture if policy is ProducerPolicy.CLEAN_ENROLLMENT else None,
         )
     except (ValueError, OSError):
-        return _unavailable(current, previous, floor, cutover, observations)
+        return _unavailable(current, previous, floor, cutover, observations, policy)
 
-    disabled(context, cutover.identity)
+    disabled(context, policy, cutover.identity)
+    observer = _ClaimObserver(
+        writer,
+        cutover.identity,
+        choice.enrollment.generation,
+        choice.enrollment.lineage,
+        choice.deadline,
+        dict(context.frontier),
+    )
+    if policy is ProducerPolicy.SINGLE_ORIGINAL:
+        if _now_before(choice.deadline) and (
+            choice.predecessor is None
+            or (
+                type(choice.predecessor) is retry_cutover.PredecessorAccounting
+                and choice.predecessor.matches(choice.enrollment)
+            )
+        ):
+            context.claim_observer = observer
+        return context
     try:
         api.check_deadline()
         interval = _qualified_interval(
@@ -459,7 +618,6 @@ def select(
         return context
 
     admit = choice.admit
-    observation = context.frontier
 
     def admit_route(
         route: retry_routes.RouteProof, meter: retry_routes.RequestMeter
@@ -493,29 +651,13 @@ def select(
             raise recovery.RecoveryRefused("retry admission changed enrollment or expired")
 
         def observe(request: accounting.ClaimRequest) -> None:
-            owner = observation.get("accounting_observer")
-            if (
-                type(request) is not accounting.ClaimRequest
-                or type(owner) is not dict
-                or owner.get("generation") != interval.generation
-                or owner.get("lineage") != interval.lineage
-                or request.writer.scope != writer
-                or not accounting.matches_admission(request, verdict.admission)
-            ):
-                raise recovery.RecoveryRefused("cannot bind the claim to its archived enrollment")
-            bound_accounting_pending(
-                observation,
-                {(item["run_id"], item["run_attempt"]) for item in observation["pending"]}
-                | {(writer.run, writer.attempt)},
-            )
-            if observation.get("pending_overflow"):
-                raise recovery.RecoveryRefused("cannot retain exact claim uncertainty in history")
+            observer.stage(request, verdict.admission)
 
         return replace(verdict, ledger=_ObservedLedger(verdict.ledger, observe))
 
-    # This duplicate is only for the existing accounted-route guards. The original
-    # reconciliation remained observation-only and remains so in the archive.
-    context.retry_accounting = _ActiveAccounting(cutover.identity, admit_route, observation)
+    # The live clean admission and the bounded observation have different jobs.
+    context.claim_observer = observer
+    context.retry_accounting = retry_routes.RequiredAccounting(cutover.identity, admit_route)
     context.frontier = {
         **context.frontier,
         "authority": True,

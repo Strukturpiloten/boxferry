@@ -9,17 +9,19 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+from email.message import Message
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request
 
 import test_eligibility as fixtures
 from test_retry_cutover import CutoverAPI
 
+from boxferry_ci import admission_job, retry_cutover, retry_evidence
 from boxferry_ci import eligibility as core
-from boxferry_ci import retry_cutover, retry_evidence
 
 RUN = 10
 RUN_PATH = f"actions/runs/{RUN}"
@@ -29,6 +31,8 @@ SIGNED_ENDPOINT = f"/archive/{RUN + 10000}"
 STATUS_PATH = f"commits/{fixtures.HEAD}/statuses?per_page=100"
 REPO_PATH = f"/repos/{fixtures.REPOSITORY}"
 CUTOVER_PATH = f"{REPO_PATH}/contents/{retry_cutover.PATH}"
+CALLER_PATH = f"{REPO_PATH}/contents/{admission_job.CALLER}"
+CALLER_QUERY = f"contents/{admission_job.CALLER}?ref={fixtures.BASE}"
 TIMEOUT_LINE = "No trusted exact-candidate receipt was returned before the wait timed out."
 
 
@@ -44,6 +48,8 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
             "full_name": fixtures.REPOSITORY,
         }
         self.api.responses[f"compare/{fixtures.BASE}...main"] = {"status": "identical"}
+        self.caller = (Path(__file__).resolve().parents[2] / admission_job.CALLER).read_bytes()
+        self.api.files(fixtures.BASE, {admission_job.CALLER: self.caller})
         self.elapsed = 0.0
         self.opens: list[tuple[str, float, float]] = []
         self.polls: list[tuple[float, str]] = []
@@ -59,6 +65,7 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
         implementation: str = fixtures.IMPLEMENTATION,
         conclusion: str = "success",
         run_id: int = RUN,
+        context: str = core.STATUS_CONTEXT,
     ) -> None:
         if report is None:
             report = {
@@ -92,7 +99,7 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
             0,
             {
                 "id": run_id,
-                "context": core.STATUS_CONTEXT,
+                "context": context,
                 "state": "pending" if report["status"] == "waiting" else "success",
                 "creator": {"login": "github-actions[bot]"},
                 "target_url": f"https://github.com/{fixtures.REPOSITORY}/actions/runs/{run_id}",
@@ -108,11 +115,17 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
         timeout: int | None = None,
         ready_at: float = 0,
         body_delay: float = 0,
+        caller_delay: float = 0,
+        caller_error: int | None = None,
     ) -> tuple[int, str]:
         output = io.StringIO()
         get, opened = self.api.get, self.api.open
 
         def get_at_clock(path: str) -> dict[str, Any]:
+            if path == CALLER_QUERY and caller_error is not None:
+                raise HTTPError(
+                    "https://api.github.com" + CALLER_PATH, caller_error, "fixture", Message(), None
+                )
             value = get(path)
             if path == RUN_PATH:
                 if self.elapsed < ready_at:
@@ -142,12 +155,14 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
                 self.assertEqual(uri.netloc, "api.github.com")
                 self.assertTrue(path == REPO_PATH or path.startswith(f"{REPO_PATH}/"), path)
             self.opens.append((path, self.elapsed, timeout))
-            if path == CUTOVER_PATH:
+            if path in (CUTOVER_PATH, CALLER_PATH):
                 self.assertEqual(uri.query, f"ref={fixtures.BASE}")
             if path == REPO_PATH:
                 # The outer CLI budget must include setup before the first poll.
                 self.elapsed += 1
             body = opened(request, timeout)
+            if path == CALLER_PATH:
+                self.elapsed += caller_delay
             if path == SIGNED_ENDPOINT:
                 with body:
                     return SignedBody(body.getvalue())
@@ -208,7 +223,13 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
         self.assertEqual(len(self.api.timeouts), len(self.opens))
         self.assertEqual(self.api.posts, [])
         first_path = CUTOVER_PATH if event == "pull_request" else REPO_PATH
-        self.assertEqual(self.opens[0][:2], (first_path, 0))
+        if hosted == "true" and event == "pull_request":
+            self.assertEqual(self.opens[0][:2], (CALLER_PATH, 0))
+            self.assertEqual([path for path, _, _ in self.opens].count(CALLER_PATH), 1)
+            self.assertLessEqual(self.opens[0][2], min(20, 120 if timeout is None else timeout))
+        else:
+            self.assertEqual(self.opens[0][:2], (first_path, 0))
+            self.assertNotIn(CALLER_PATH, [path for path, _, _ in self.opens])
         return code, output.getvalue()
 
     def assert_timeout(self, result: tuple[int, str], seconds: int) -> None:
@@ -249,6 +270,93 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
         self.assertEqual(code, 0, stdout)
         self.assertEqual(self.elapsed, 1)
         self.assertEqual(self.api.redirects, 1)
+
+    def test_unmarked_protected_caller_keeps_the_existing_ordinary_scope(self) -> None:
+        context = core.ordinary_status_name(fixtures.IMPLEMENTATION, 17)
+        record = {
+            "schema": 2,
+            "repository": fixtures.REPOSITORY,
+            "mode": "continuing",
+        }
+        self.api.files(
+            fixtures.BASE,
+            {
+                admission_job.CALLER: self.caller,
+                retry_cutover.PATH: json.dumps(record).encode(),
+            },
+        )
+        self.publish(
+            report={
+                "scope": "pull_request",
+                "pull_request": 17,
+                "source_head_sha": fixtures.SOURCE,
+                "candidate_sha": fixtures.HEAD,
+                "base_sha": fixtures.BASE,
+                "status": "pass",
+                "results": [],
+                "ordinary_receipt_context": context,
+            },
+            context=context,
+        )
+        code, stdout = self.read(caller_delay=2)
+        self.assertEqual(code, 0, stdout)
+        self.assertEqual(self.opens[2][:2], (REPO_PATH, 2))
+        self.assertEqual(self.polls, [(3, "completed")])
+
+    def test_protected_caller_probe_cannot_extend_the_wait(self) -> None:
+        self.publish()
+        self.assert_timeout(self.read(timeout=1, caller_delay=1), 1)
+        self.assertEqual([path for path, _, _ in self.opens], [CALLER_PATH])
+        self.assertEqual(self.polls, [])
+        self.assertEqual(self.api.redirects, 0)
+
+    def test_bad_legacy_cutover_fails_after_legacy_route_selection(self) -> None:
+        self.api.files(
+            fixtures.BASE,
+            {
+                admission_job.CALLER: self.caller,
+                retry_cutover.PATH: b"{",
+            },
+        )
+        self.publish()
+        code, stdout = self.read()
+        self.assertEqual(code, 2, stdout)
+        self.assertIn("protected ordinary receipt scope is malformed", stdout)
+        self.assertEqual([path for path, _, _ in self.opens], [CALLER_PATH, CUTOVER_PATH])
+        self.assertEqual(self.polls, [])
+
+    def test_ambiguous_protected_caller_never_falls_back_to_the_legacy_receipt(self) -> None:
+        for fault in (403, 503, "malformed", "unreviewed"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.publish()
+                if fault == "malformed":
+                    self.api.responses[CALLER_QUERY] = {
+                        "type": "file",
+                        "size": 1,
+                        "encoding": "base64",
+                        "content": "@",
+                    }
+                elif fault == "unreviewed":
+                    self.api.files(
+                        fixtures.BASE,
+                        {
+                            admission_job.CALLER: self.caller + b"\n# boxferry_admission_v2\n",
+                        },
+                    )
+                code, stdout = self.read(caller_error=fault if isinstance(fault, int) else None)
+                self.assertEqual(code, 2, stdout)
+                self.assertIn("Dependency eligibility infrastructure failure", stdout)
+                self.assertEqual([path for path, _, _ in self.opens], [CALLER_PATH])
+                self.assertEqual(self.polls, [])
+
+    def test_absent_caller_retains_the_legacy_contents_contract(self) -> None:
+        del self.api.responses[CALLER_QUERY]
+        self.api.files(fixtures.BASE, {})
+        self.publish()
+        code, stdout = self.read()
+        self.assertEqual(code, 0, stdout)
+        self.assertEqual(self.polls, [(1, "completed")])
 
     def test_nonhosted_and_other_hosted_event_defaults_remain_90(self) -> None:
         for hosted, event in (("false", "pull_request"), ("true", "pull_request_target")):

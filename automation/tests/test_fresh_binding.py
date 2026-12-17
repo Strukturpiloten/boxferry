@@ -802,6 +802,7 @@ class FreshBinding(unittest.TestCase):
         context = SimpleNamespace(
             previous=None,
             retry_accounting=None,
+            claim_observer=None,
             frontier={
                 "protocol": 1,
                 "authority": False,
@@ -883,6 +884,7 @@ class FreshBinding(unittest.TestCase):
         context = SimpleNamespace(
             previous=None,
             retry_accounting=None,
+            claim_observer=None,
             frontier={
                 "protocol": 1,
                 "authority": False,

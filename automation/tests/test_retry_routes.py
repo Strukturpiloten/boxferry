@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import test_eligibility as ordinary
@@ -19,7 +20,7 @@ import test_retry_accounting as model
 import test_retry_cutover as cutover
 from test_dependencies import cargo_metadata
 
-from boxferry_ci import dependencies, recovery, retry_cutover, retry_routes
+from boxferry_ci import dependencies, recovery, retry_cutover, retry_routes, retry_selection
 from boxferry_ci import eligibility as core
 from boxferry_ci import retry_accounting as accounting
 
@@ -117,6 +118,87 @@ class AdmissionModel:
 
 
 class RetryRouteTests(unittest.TestCase):
+    def test_direct_ordinary_uses_source_policy_before_admission(self) -> None:
+        for policy in (
+            retry_selection.ProducerPolicy.LEGACY,
+            retry_selection.ProducerPolicy.CLEAN_ENROLLMENT,
+            retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
+            "legacy",
+        ):
+            with self.subTest(policy=policy):
+                lane = ordinary.EligibilityTests()
+                lane.setUp()
+                try:
+                    self.check_ordinary(lane, "none", direct_policy=policy)
+                finally:
+                    lane.doCleanups()
+
+    def test_direct_retained_uses_source_policy_before_admission(self) -> None:
+        for policy in (
+            retry_selection.ProducerPolicy.LEGACY,
+            retry_selection.ProducerPolicy.CLEAN_ENROLLMENT,
+            retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
+            "legacy",
+        ):
+            with (
+                self.subTest(policy=policy),
+                patch.object(authored, "REPOSITORY", core.PRODUCER_REPOSITORY),
+                patch.object(original, "REPOSITORY", core.PRODUCER_REPOSITORY),
+            ):
+                lane = original.RetainedOriginalTests()
+                lane.setUp()
+                try:
+                    self.assertEqual(lane.api.repository, core.PRODUCER_REPOSITORY)
+                    self.check_original(lane, "none", direct_policy=policy)
+                finally:
+                    lane.doCleanups()
+
+    def test_direct_other_consumer_retained_still_effects_under_scoped_source(self) -> None:
+        lane = original.RetainedOriginalTests()
+        lane.setUp()
+        try:
+            self.assertEqual(lane.api.repository, "Strukturpiloten/compose-lens")
+            self.check_original(
+                lane, "none", direct_policy=retry_selection.ProducerPolicy.SINGLE_ORIGINAL
+            )
+        finally:
+            lane.doCleanups()
+
+    def call_direct(
+        self,
+        name: Literal["ordinary", "retained"],
+        prepare: Callable[[], object],
+        policy: retry_selection.ProducerPolicy | str,
+    ) -> None:
+        # Capture the actual bound inputs under the fixture's legacy setup,
+        # without calling admission, and then invoke the generic adapter itself.
+        route = retry_routes.ordinary if name == "ordinary" else retry_routes.retained
+        with patch.object(retry_routes, name) as captured:
+            prepare()
+        captured.assert_called_once()
+        call = captured.call_args
+        assert call is not None
+        _, mode, context = call.args[:3]
+        self.assertIsInstance(mode, retry_routes.RequiredAccounting)
+        self.assertTrue(callable(mode.independent_admission))
+        self.assertIs(context.retry_accounting, mode)
+        self.assertTrue(
+            context.can_effect and context.can_prepare and context.frontier["authority"]
+        )
+        with patch.object(retry_selection, "_PRODUCER_POLICY", policy):
+            route(*call.args, **call.kwargs)
+
+    def assert_before_admission_refusal(
+        self, visit: Callable[[], object], backend: AdmissionModel
+    ) -> None:
+        with self.assertRaisesRegex(
+            recovery.RecoveryRefused, "source does not authorize generic retry effects"
+        ):
+            visit()
+        self.assertEqual(backend.call_count, 0)
+        self.assertEqual(backend.ledger.claim_attempts, 0)
+        self.assertEqual(len(backend.ledger.charges), 0)
+
     def test_completed_ordinary_trace_debits_before_the_one_ambiguous_request(self) -> None:
         lane = cutover.CutoverTests()
         lane.setUp()
@@ -220,7 +302,13 @@ class RetryRouteTests(unittest.TestCase):
                 self.addCleanup(lane.doCleanups)
                 self.check_original(lane, fault)
 
-    def check_original(self, lane: original.RetainedOriginalTests, fault: str) -> None:
+    def check_original(
+        self,
+        lane: original.RetainedOriginalTests,
+        fault: str,
+        *,
+        direct_policy: retry_selection.ProducerPolicy | str | None = None,
+    ) -> None:
         previous = lane.prepared()
         for identifier, scope, head in (
             (102, "pull_request", "7" * 40),
@@ -310,6 +398,21 @@ class RetryRouteTests(unittest.TestCase):
                 lane.api.responses["actions/runs/50"]["run_attempt"] = 2
             return result
 
+        def prepare() -> dict[str, object]:
+            return recovery.recover_retained(
+                lane.api,
+                17,
+                lane.state,
+                previous,
+                lane.reservations,
+                lane.reports,
+                implementation=authored.C,
+                service_run=context.run_id,
+                branch="main",
+                now=authored.NOW,
+                context=context,
+            )
+
         def visit() -> dict[str, object]:
             with (
                 patch.object(recovery, "reader_closure"),
@@ -323,20 +426,21 @@ class RetryRouteTests(unittest.TestCase):
                     },
                 ),
             ):
-                return recovery.recover_retained(
-                    lane.api,
-                    17,
-                    lane.state,
-                    previous,
-                    lane.reservations,
-                    lane.reports,
-                    implementation=authored.C,
-                    service_run=context.run_id,
-                    branch="main",
-                    now=authored.NOW,
-                    context=context,
-                )
+                if direct_policy is not None:
+                    self.call_direct("retained", prepare, direct_policy)
+                    return lane.state
+                return prepare()
 
+        if lane.api.repository == core.PRODUCER_REPOSITORY and direct_policy in (
+            retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
+            "legacy",
+        ):
+            prepared = deepcopy(lane.reservations)
+            self.assert_before_admission_refusal(visit, backend)
+            self.assertEqual(lane.effects(), [])
+            self.assertEqual(lane.reservations, prepared)
+            self.assertEqual(witness_calls, 0)
+            return
         if fault == "none":
             visit()
             self.assertEqual(lane.effects(), [EFFECT])
@@ -424,7 +528,13 @@ class RetryRouteTests(unittest.TestCase):
                 finally:
                     lane.doCleanups()
 
-    def check_ordinary(self, lane: ordinary.EligibilityTests, fault: str) -> None:
+    def check_ordinary(
+        self,
+        lane: ordinary.EligibilityTests,
+        fault: str,
+        *,
+        direct_policy: retry_selection.ProducerPolicy | str | None = None,
+    ) -> None:
         api = lane.api
         lane.install_rerun_hint()
         now = ordinary.NOW + timedelta(days=1)
@@ -528,7 +638,7 @@ class RetryRouteTests(unittest.TestCase):
         reruns: dict[str, int] = {}
         subjects: dict[str, int] = {}
 
-        def visit() -> None:
+        def prepare() -> None:
             core.rerun_ready(
                 api,
                 lane.candidate,
@@ -540,6 +650,19 @@ class RetryRouteTests(unittest.TestCase):
                 ordinary_subjects=subjects,
                 current_receipt=receipt,
             )
+
+        def visit() -> None:
+            if direct_policy is None:
+                prepare()
+            else:
+                self.call_direct("ordinary", prepare, direct_policy)
+
+        if direct_policy in (retry_selection.ProducerPolicy.SINGLE_ORIGINAL, "legacy"):
+            self.assert_before_admission_refusal(visit, backend)
+            self.assertEqual(api.posted, [])
+            self.assertEqual(reruns, {})
+            self.assertEqual(subjects, {})
+            return
 
         with patch.object(recovery, "require_effect", wraps=_require_effect):
             if fault == "none":

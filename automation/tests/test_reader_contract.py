@@ -49,6 +49,7 @@ class QueueReceiptTimeline:
         self.status_visible = status_visible
         self.download_seconds = download_seconds
         self.elapsed = 0.0
+        self.enrollment_reads: list[float] = []
         self.polls: list[float] = []
         self.publisher_reads: list[bool] = []
         self.downloads: list[tuple[float, float]] = []
@@ -97,6 +98,9 @@ class QueueReceiptTimeline:
         self.elapsed += 1
         resource = request.selector.removeprefix(self.origin)
         value: object
+        if resource == f"/contents/.github/workflows/ci.yml?ref={self.base}":
+            self.enrollment_reads.append(started)
+            raise HTTPError(request.full_url, 404, "fixture legacy caller", Message(), None)
         if resource == "":
             value = {"default_branch": "main"}
         elif resource == f"/commits/{self.tested}/statuses?per_page=100":
@@ -185,6 +189,7 @@ class QueueReceiptTimeline:
                     *options,
                 ]
             )
+        assert self.enrollment_reads == ([0.0] if hosted else [])
         return status, output.getvalue()
 
 
@@ -193,11 +198,12 @@ class QueueReceiptTimingTests(unittest.TestCase):
         timeline = QueueReceiptTimeline()
         status, output = timeline.run_reader()
         self.assertEqual(status, 0, output)
-        self.assertEqual(timeline.polls, list(range(1, 106, 13)))
+        # The exact protected-base probe consumes one second of the same window.
+        self.assertEqual(timeline.polls, list(range(2, 107, 13)))
         self.assertIn(False, timeline.publisher_reads[:-1])
         self.assertTrue(timeline.publisher_reads[-1])
-        self.assertEqual(timeline.downloads, [(110, 5)])
-        self.assertEqual(timeline.elapsed, 112)
+        self.assertEqual(timeline.downloads, [(111, 5)])
+        self.assertEqual(timeline.elapsed, 113)
 
     def test_missing_late_wrong_or_unready_receipt_still_waits(self) -> None:
         for case, timeline, fetched in (
@@ -234,8 +240,8 @@ class QueueReceiptTimingTests(unittest.TestCase):
         timeline = QueueReceiptTimeline(download_seconds=11)
         status, output = timeline.run_reader()
         self.assertEqual(status, 1, output)
-        self.assertEqual(timeline.downloads, [(110, 5)])
-        self.assertEqual(timeline.elapsed, 121)
+        self.assertEqual(timeline.downloads, [(111, 5)])
+        self.assertEqual(timeline.elapsed, 122)
 
 
 class ReaderContractTests(unittest.TestCase):
@@ -575,6 +581,8 @@ class ReaderContractTests(unittest.TestCase):
                 " def get(self, path):\n"
                 f"  if path == 'contents/.github/dependency-eligibility-cutover.json?ref={BASE}':\n"
                 "   raise core.MissingResource('fixture no activation record')\n"
+                f"  if path == 'contents/.github/workflows/ci.yml?ref={BASE}':\n"
+                "   raise core.MissingResource('fixture legacy caller')\n"
                 "  return fixture['get'][path]\n"
                 " def items(self, path):\n"
                 f"  assert path == 'commits/{HEAD}/statuses?per_page=100'\n"

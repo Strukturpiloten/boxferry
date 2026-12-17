@@ -9,6 +9,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 WORKFLOW_PATH = ".github/workflows/dependency-eligibility.yml"
+BOXFERRY_REPOSITORY = "Strukturpiloten/boxferry"
+ADMISSION_RECEIPT_CONTEXT = "admission_receipt_context"
+ADMISSION_CONTEXT_PREFIX = "boxferry admission v2/"
+HISTORICAL_REPORT = "independently-evaluated-historical-hint"
 MAX_OBSERVATION_GAPS = 100
 MAX_PENDING = 100
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -161,6 +165,36 @@ def ordinary_status_name(implementation: str, pull_request: int) -> str:
     return f"Dependency eligibility / ordinary {revision(implementation)} PR {pull_request}"
 
 
+def admission_status_name(implementation: str, scope: str, pull_request: object = None) -> str:
+    authority = revision(implementation)
+    if scope == "merge_group" and pull_request is None:
+        return f"{ADMISSION_CONTEXT_PREFIX}queue/{authority}"
+    if scope == "pull_request" and type(pull_request) is int and 0 < pull_request < 2**31:
+        return f"{ADMISSION_CONTEXT_PREFIX}pr/{authority}/{pull_request}"
+    raise EligibilityError("BoxFerry admission context has an invalid receipt role or PR")
+
+
+def admission_report_context(report: dict[str, Any]) -> str | None:
+    if ADMISSION_RECEIPT_CONTEXT not in report:
+        return None
+    name = report[ADMISSION_RECEIPT_CONTEXT]
+    if (
+        not isinstance(name, str)
+        or not name.startswith(ADMISSION_CONTEXT_PREFIX)
+        or report.keys() & {"ordinary_receipt_context", "fresh_binding"}
+        or (
+            report.keys() & {"evidence_kind", "protected_queue_required"}
+            and (
+                report.get("scope") != "pull_request"
+                or report.get("evidence_kind") != HISTORICAL_REPORT
+                or report.get("protected_queue_required") is not True
+            )
+        )
+    ):
+        raise EligibilityError("BoxFerry admission receipt has ambiguous evidence roles")
+    return name
+
+
 def validate_state(
     value: dict[str, Any],
     *,
@@ -204,6 +238,22 @@ def validate_state(
     if not isinstance(value.get("reports"), dict) or len(value["reports"]) > 100:
         raise EligibilityError("trusted candidate reports are malformed")
     for head, report in value["reports"].items():
+        if isinstance(report, dict) and (name := admission_report_context(report)) is not None:
+            scope, number = report.get("scope"), report.get("pull_request")
+            if (
+                repository != BOXFERRY_REPOSITORY
+                or scope not in ("pull_request", "merge_group")
+                or type(number) is not int
+                or not 0 < number < 2**31
+                or report.get("candidate_sha") != revision(head)
+                or name
+                != admission_status_name(
+                    implementation, scope, number if scope == "pull_request" else None
+                )
+            ):
+                raise EligibilityError("BoxFerry admission receipt does not match its exact role")
+            revision(report.get("base_sha"))
+            revision(report.get("source_head_sha"))
         if isinstance(report, dict) and "ordinary_receipt_context" in report:
             number = report.get("pull_request")
             if (
