@@ -94,6 +94,8 @@ LOCK_PATHS = (
     "automation/uv.lock",
 )
 MAX_API_SOCKET_SECONDS = 20
+RECEIPT_SERVICE_REQUESTS = 32
+RECEIPT_SERVICE_SECONDS = 40
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_STATE_BYTES = 2 * 1024 * 1024
@@ -601,6 +603,7 @@ class GitHub:
         self.request_limit = 500
         self.deadline = time.monotonic() + 480
         self._queue_reply_deadline: float | None = None
+        self._receipt_service_budget: tuple[int, float] | None = None
         self._fresh_closure: str | None = None
         self._writer_contracts: dict[str, str] = {}
         self._writer_catalogs: dict[str, str] = {}
@@ -646,6 +649,18 @@ class GitHub:
             self.deadline = previous
 
     @contextmanager
+    def accounting_proof_window(self, deadline: float) -> Generator[None]:
+        """Clip the live proof while retaining the outer service receipt reserve."""
+        previous = self._receipt_service_budget
+        if previous is None:
+            self._receipt_service_budget = self.request_limit, self.deadline
+        try:
+            with self.proof_window(deadline):
+                yield
+        finally:
+            self._receipt_service_budget = previous
+
+    @contextmanager
     def classify_queue_reply(self, outer_deadline: float) -> Generator[None]:
         """Permit refusal checks on buffered replies to optional queue reads."""
         previous = self._queue_reply_deadline
@@ -673,10 +688,13 @@ class GitHub:
 
     @contextmanager
     def receipt_budget(self, *, deadline: float | None = None) -> Generator[None]:
-        """Keep receipt discovery inside its deadline and leave service work capacity."""
+        """Keep receipt discovery inside its active deadline and reserve service work."""
         previous = self.request_limit, self.deadline
-        self.request_limit = min(self.requests + 12, self.request_limit - 32)
-        cut = min(time.monotonic() + 10, self.deadline - 40)
+        service_requests, service_deadline = self._receipt_service_budget or previous
+        self.request_limit = min(
+            self.request_limit, self.requests + 12, service_requests - RECEIPT_SERVICE_REQUESTS
+        )
+        cut = min(self.deadline, time.monotonic() + 10, service_deadline - RECEIPT_SERVICE_SECONDS)
         self.deadline = cut if deadline is None else min(cut, deadline)
         try:
             self.check_deadline()
@@ -3020,6 +3038,9 @@ def rerun_ready(
     """After age eligibility changes, rerun once; never repair or expand a workflow."""
     from .recovery import ordinary_subject, spent_reservation
 
+    mode = None if effect_context is None else effect_context.retry_accounting
+    if mode is not None and candidate.scope != "pull_request":
+        return
     subject = ordinary_subject(candidate.number, candidate.source_head)
     if candidate.head in ledger or subject in (ordinary_subjects or {}):
         return
@@ -3116,10 +3137,11 @@ def rerun_ready(
                 return
             if not prove_ordinary_retry(api, run, candidate, all_jobs, implementation):
                 return
+        actor = None
         if effect_context is not None:
             from .recovery import require_effect
 
-            require_effect(api, effect_context, revision(implementation), default_branch)
+            actor = require_effect(api, effect_context, revision(implementation), default_branch)
         if candidate.scope == "pull_request":
             try:
                 current_candidate = pr_candidate(
@@ -3131,10 +3153,11 @@ def rerun_ready(
                 return
         elif not still_current(api, candidate, default_branch):
             return
+        protection = None
         if candidate.scope == "pull_request":
             from .recovery import active_queue_protection
 
-            active_queue_protection(api, default_branch)
+            protection = active_queue_protection(api, default_branch)
             if effect_context is not None and current_receipt is None:
                 return
         with api.receipt_budget() if current_receipt is not None else nullcontext():
@@ -3160,11 +3183,43 @@ def rerun_ready(
         ):
             return
         api.check_deadline()
+
         # Reserve the normal path's original run before a possibly ambiguous POST.
-        ledger[candidate.head] = run_id
-        if candidate.scope == "pull_request" and ordinary_subjects is not None:
-            ordinary_subjects[subject] = run_id
-        api.post(f"actions/runs/{run_id}/rerun-failed-jobs", {})
+        def record_spend(original_id: int = run_id) -> None:
+            ledger[candidate.head] = original_id
+            if candidate.scope == "pull_request" and ordinary_subjects is not None:
+                ordinary_subjects[subject] = original_id
+
+        if mode is not None:
+            from . import retry_routes
+
+            if (
+                effect_context is None
+                or implementation is None
+                or actor is None
+                or current_receipt is None
+                or protection is None
+            ):
+                raise EligibilityError("accounting retry lacks live service or receipt proof")
+            retry_routes.ordinary(
+                api,
+                mode,
+                effect_context,
+                actor,
+                implementation,
+                default_branch,
+                candidate,
+                current,
+                jobs,
+                trusted,
+                proposed,
+                current_receipt,
+                protection,
+                record_spend,
+            )
+        else:
+            record_spend()
+            api.post(f"actions/runs/{run_id}/rerun-failed-jobs", {})
         return
 
 

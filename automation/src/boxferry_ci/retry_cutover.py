@@ -5,14 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote
 
 from . import eligibility as core
 from . import recovery
+
+if TYPE_CHECKING:
+    from . import retry_accounting as accounting
 
 PATH = ".github/dependency-eligibility-cutover.json"
 MAX_RECORD_BYTES = 16_384
@@ -55,6 +59,209 @@ class Cutover:
     writer_contracts: frozenset[str]
     workflow_catalogs: frozenset[str]
     frozen_caller: bytes
+    repository_id: int | None = None
+
+
+@dataclass(frozen=True)
+class StatusQuiescence:
+    """Independent proof that the retired scope cannot leave a conflicting status."""
+
+    close: accounting.CloseRecord
+    cutover: str
+    evidence_digest: str
+    challenge: str
+
+
+class StatusWitness(Protocol):
+    def verify_quiescence(
+        self, close: accounting.CloseRecord, cutover: str, challenge: str
+    ) -> StatusQuiescence | None:
+        """Authenticate the challenge, exact close and cutover with a fresh status proof.
+
+        Base the proof on independent coverage of conflicting status publishers and
+        outstanding sends. A previously observed result must never receive a new echo.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class PredecessorAccounting:
+    """Pre-acquired, bounded read-only inputs from independent trusted witnesses.
+
+    No provider or store operations belong in these callbacks inside reconciliation.
+    The minimum is verifier-owned and authenticated outside this process.
+    """
+
+    minimum: accounting.Checkpoint
+    closes: tuple[accounting.CloseRecord, ...]
+    witness: accounting.Witness
+    statuses: StatusWitness
+
+    def close_for(self, scope: accounting.RunScope) -> accounting.CloseRecord | None:
+        from . import retry_accounting as accounting
+
+        if type(self.closes) is not tuple or len(self.closes) > 100:
+            raise recovery.RecoveryRefused("predecessor accounting proof exceeds its scope bound")
+        result = None
+        for close in self.closes:
+            if (
+                type(close) is not accounting.CloseRecord
+                or type(close.scope) is not accounting.RunScope
+            ):
+                raise recovery.RecoveryRefused("predecessor accounting close is malformed")
+            if close.scope.slot == scope.slot:
+                if close.scope != scope or result is not None:
+                    raise recovery.RecoveryRefused("predecessor accounting run slot changed")
+                result = close
+        return result
+
+
+def _repository_identity(run: dict[str, Any]) -> tuple[str | None, int | None]:
+    repo = run.get("repository")
+    if not isinstance(repo, dict) or type(repo.get("id")) is not int:
+        return None, None
+    return repo.get("full_name"), repo["id"]
+
+
+def _accounted_predecessor(
+    api: core.GitHub,
+    cutover: Cutover,
+    run: dict[str, Any],
+    source: str,
+    branch: str,
+    proof: PredecessorAccounting,
+) -> tuple[accounting.CloseRecord, tuple[accounting.ChargeRecord, ...]]:
+    from . import retry_accounting as accounting
+
+    api.check_deadline()
+    repository, repository_id = _repository_identity(run)
+    if (
+        repository_id is None
+        or repository_id != cutover.repository_id
+        or repository != api.repository
+        or run.get("path") != core.WORKFLOW_PATH
+        or run.get("head_branch") != branch
+        or run.get("event") not in {"schedule", "workflow_run"}
+    ):
+        raise recovery.RecoveryRefused("predecessor accounting registration changed")
+    try:
+        scope = accounting.RunScope(
+            api.repository,
+            repository_id,
+            core.WORKFLOW_PATH,
+            run["workflow_id"],
+            core.revision(run.get("head_sha")),
+            source,
+            run["id"],
+            run["run_attempt"],
+        )
+        close = proof.close_for(scope)
+        if close is None:
+            raise recovery.RecoveryRefused("predecessor accounting lacks a retained exact close")
+        charges = accounting.closed_charges(proof.witness, close, proof.minimum)
+    except accounting.Refused as error:
+        raise recovery.RecoveryRefused("predecessor accounting proof was refused") from error
+    if charges is None:
+        raise recovery.RecoveryRefused("predecessor accounting lacks complete sender charges")
+    if len(charges) > 4096:
+        raise recovery.RecoveryRefused("predecessor accounting spend exceeds its state bound")
+    api.check_deadline()
+    return close, charges
+
+
+def _status_close_binding(close: object) -> tuple[str | int, ...] | None:
+    """Extract canonical primitives before comparing an untrusted status echo."""
+    from . import retry_accounting as accounting
+
+    if type(close) is not accounting.CloseRecord:
+        return None
+    try:
+        scope, entry = close.scope, close.entry
+        if type(scope) is not accounting.RunScope or type(entry) is not accounting.Checkpoint:
+            return None
+        numbers = (scope.repository_id, scope.workflow_id, scope.run, scope.attempt, entry.sequence)
+        strings = (
+            scope.repository,
+            scope.workflow,
+            scope.caller_sha,
+            scope.implementation,
+            entry.digest,
+            entry.lineage,
+        )
+    except AttributeError:
+        return None
+    if (
+        any(type(value) is not int or not 0 < value < 10**20 for value in numbers)
+        or any(type(value) is not str for value in strings)
+        or strings[0] not in core.REPOSITORIES
+        or strings[1] != core.WORKFLOW_PATH
+        or any(re.fullmatch(r"[a-f0-9]{40}", value) is None for value in strings[2:4])
+        or any(re.fullmatch(r"[a-f0-9]{64}", value) is None for value in strings[4:])
+    ):
+        return None
+    return (*numbers, *strings)
+
+
+def _verify_predecessor_status(
+    api: core.GitHub,
+    cutover: Cutover,
+    proof: PredecessorAccounting,
+    close: accounting.CloseRecord,
+) -> None:
+    api.check_deadline()
+    binding = _status_close_binding(close)
+    if binding is None:
+        raise recovery.RecoveryRefused("predecessor statuses remain unresolved")
+    cutover_id = cutover.identity
+    challenge = secrets.token_hex(32)
+    status = proof.statuses.verify_quiescence(close, cutover_id, challenge)
+    if (
+        type(status) is not StatusQuiescence
+        or type(getattr(status, "challenge", None)) is not str
+        or status.challenge != challenge
+        or type(getattr(status, "cutover", None)) is not str
+        or status.cutover != cutover_id
+        or _status_close_binding(getattr(status, "close", None)) != binding
+        or type(getattr(status, "evidence_digest", None)) is not str
+        or re.fullmatch(r"[a-f0-9]{64}", status.evidence_digest) is None
+    ):
+        raise recovery.RecoveryRefused("predecessor statuses remain unresolved")
+    api.check_deadline()
+
+
+def _accounted_spend(
+    settled: dict[int, tuple[accounting.ChargeRecord, ...]],
+    existing: dict[str, Any],
+) -> dict[str, Any]:
+    """Project permanent charges onto the existing shared retry denial ledgers."""
+    seen: set[str] = set()
+    reruns: dict[str, int] = {}
+    subjects: dict[str, int] = {}
+    originals: set[int] = set()
+    for charges in settled.values():
+        for charge in charges:
+            keys = charge.request.allowance_keys
+            if seen.intersection(keys):
+                raise recovery.RecoveryRefused("predecessor closes contain duplicate allowances")
+            seen.update(keys)
+            original = next(int(key[4:]) for key in keys if key.startswith("run:"))
+            originals.add(original)
+            for key in keys:
+                if key.startswith("tested:"):
+                    reruns[key[7:]] = original
+                elif key.startswith("subject:"):
+                    subjects[key[8:]] = original
+    for ledger, aliases in (("reruns", reruns), ("ordinary_subjects", subjects)):
+        if any(
+            original in originals and aliases.get(alias) != original
+            for alias, original in existing.get(ledger, {}).items()
+        ):
+            raise recovery.RecoveryRefused("predecessor accounting conflicts with a retained spend")
+    return {
+        "reruns": reruns,
+        "ordinary_subjects": subjects,
+        "dependency_state": {"first_seen": {}},
+    }
 
 
 def writer_contract(api: core.GitHub, source: str) -> str:
@@ -298,6 +505,7 @@ def load(api: core.GitHub, current: dict[str, Any], branch: str) -> Cutover | No
         frozenset(contracts),
         frozenset(catalogs),
         normalized,
+        repository_id=value["repository_id"],
     )
 
 
@@ -573,6 +781,7 @@ def context(
     cutover: Cutover,
     *,
     observations: core.ObservationHistory | None = None,
+    accounting_proof: PredecessorAccounting | None = None,
 ) -> recovery.ServiceContext:
     limit, deadline = api.request_limit, api.deadline
     api.request_limit = limit - 32
@@ -588,6 +797,7 @@ def context(
             floor,
             cutover,
             observations=observations,
+            accounting_proof=accounting_proof,
         )
     finally:
         api.request_limit, api.deadline = limit, deadline
@@ -633,6 +843,7 @@ def reconcile(
     cutover: Cutover,
     *,
     observations: core.ObservationHistory | None = None,
+    accounting_proof: PredecessorAccounting | None = None,
 ) -> recovery.ServiceContext:
     """Reconcile all executions since the last authoritative checkpoint."""
     created = core.utc(current.get("created_at"))
@@ -647,6 +858,9 @@ def reconcile(
     verified_interval = None
     settled_checkpoints: set[int] = set()
     settled_skips: set[int] = set()
+    accounted: dict[int, tuple[accounting.ChargeRecord, ...]] = {}
+    pending_read: dict[int, dict[str, Any]] = {}
+    status_quiet: set[int] = set()
     try:
         if previous_record is not None and previous_record != cutover.identity:
             raise recovery.RecoveryRefused("protected cutover records are immutable")
@@ -686,6 +900,11 @@ def reconcile(
             verified_interval = core.MetadataCoverage(start, created)
         if prior.get("cutover_terminal") is True:
             terminal = prior.get("fence") or "prior cutover has unresolved effect history"
+        if accounting_proof is not None and any(
+            front.get("cutover_refused") is True or front.get("legacy_fence") is not None
+            for front in (prior, anchor_state["recovery_frontier"])
+        ):
+            terminal = terminal or "prior cutover has unresolved legacy history"
         for _, observed_state in evidence.values():
             frontier = observed_state["recovery_frontier"]
             for item in frontier.get("pending", []):
@@ -722,6 +941,8 @@ def reconcile(
                         )
             else:
                 known[identifier] = run
+                if accounting_proof is not None:
+                    pending_read[identifier] = run
         observer_seen = cutover.mode == "first-enablement" or admitted
         newer_completed = False
         for run in sorted(known.values(), key=lambda item: item["run_number"]):
@@ -749,7 +970,35 @@ def reconcile(
                     settled_skips.add(run["id"])
                     continue
                 if run.get("conclusion") != "success":
-                    terminal = "a prior writer ended without a completed checkpoint"
+                    if (
+                        accounting_proof is not None
+                        and admitted
+                        and not legacy
+                        and verified_interval is not None
+                        and record is not None
+                        and hashlib.sha256(record).hexdigest() == cutover.identity
+                        and checkpoint["run_number"] < run["run_number"] < current["run_number"]
+                        and run.get("conclusion") == "cancelled"
+                    ):
+                        # Even a newly discovered cancellation remains unresolved until
+                        # the accounting merge and validation succeed for the selected state.
+                        pending.setdefault(run["id"], run["run_attempt"])
+                        detail = pending_read.get(run["id"])
+                        if detail is None:
+                            detail = api.get(f"actions/runs/{run['id']}")
+                        listed = observed_by_id[run["id"]]
+                        if not _same_writer_identity(listed, detail) or _repository_identity(
+                            listed
+                        ) != _repository_identity(detail):
+                            raise recovery.RecoveryRefused("predecessor accounting rows disagree")
+                        close, charges = _accounted_predecessor(
+                            api, cutover, detail, source, branch, accounting_proof
+                        )
+                        accounted[run["id"]] = charges
+                        _verify_predecessor_status(api, cutover, accounting_proof, close)
+                        status_quiet.add(run["id"])
+                    else:
+                        terminal = "a prior writer ended without a completed checkpoint"
                     continue
                 if record is not None:
                     pair = evidence.get(run["id"])
@@ -801,6 +1050,11 @@ def reconcile(
                     terminal = (
                         terminal or frontier.get("fence") or "prior cutover has unresolved effects"
                     )
+                if accounting_proof is not None and (
+                    frontier.get("cutover_refused") is True
+                    or frontier.get("legacy_fence") is not None
+                ):
+                    terminal = terminal or "prior cutover has unresolved legacy history"
                 for item in frontier.get("pending", []):
                     actor = known.get(item["run_id"])
                     if actor is None or actor.get("run_attempt") != item["run_attempt"]:
@@ -852,6 +1106,22 @@ def reconcile(
                     entry["phase"] = "suspended"
             if selected["implementation_revision"] != implementation:
                 selected["reports"] = {}
+            if accounted:
+                projected = recovery.merge_budgets(
+                    selected, [_accounted_spend(accounted, selected)]
+                )
+                verified_spend = recovery.validate_state(
+                    projected,
+                    repository=api.repository,
+                    run_id=selected["run_id"],
+                    implementation=selected["implementation_revision"],
+                    now=now,
+                )
+                api.check_deadline()
+                selected = verified_spend
+                for identifier in status_quiet:
+                    if pending.get(identifier) == observed_by_id[identifier]["run_attempt"]:
+                        pending.pop(identifier)
         except (core.EligibilityError, recovery.RecoveryRefused) as error:
             transient = transient or str(error)
     history = observations if observations is not None else core.ObservationHistory()
@@ -892,6 +1162,10 @@ def reconcile(
     if verified_interval is None:
         transient = transient or "protected writer proof lacks a fresh exact interval"
     fence = terminal or transient
+    # The disconnected participant can settle accounting and retain proof of
+    # the exact interval. Only the existing effect path can authorize a sender.
+    if accounting_proof is not None:
+        fence = fence or "scoped predecessor accounting is observation-only"
     authority = (
         verified_interval is not None and checkpoint is not None and fence is None and not pending
     )
@@ -916,6 +1190,10 @@ def reconcile(
         "cutover_terminal": terminal is not None,
         "observation_only": not can_effect,
     }
+    if accounting_proof is not None:
+        for key in ("cutover_refused", "legacy_fence"):
+            if key in prior:
+                frontier[key] = prior[key]
     history.write_gaps(frontier)
     return recovery.ServiceContext(
         selected,
