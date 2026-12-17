@@ -22,6 +22,7 @@ import importlib
 import io
 import json
 import lzma
+import math
 import os
 import re
 import sys
@@ -30,7 +31,7 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -254,6 +255,108 @@ class _ResolutionDiagnostics:
                 print(rendered, file=sys.stderr)
         except Exception:
             # Diagnostics cannot replace a causal failure or change eligibility.
+            pass
+
+
+_CALLBACK_COST_PHASES = (
+    "post_identity_total",
+    "history_restore",
+    "history_reconcile",
+    "source_selection",
+    "evaluation",
+    "status_confirmation",
+    "retained_processing",
+)
+type _CallbackPhase = Callable[[str], AbstractContextManager[None]]
+
+
+@dataclass
+class _RequestedCallbackCost:
+    api: GitHub
+    ancestry_requests: int = 0
+    valid: bool = True
+    phases: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def sample(self) -> tuple[float, int, int]:
+        clock, requests = time.monotonic(), self.api.requests
+        if not math.isfinite(clock) or type(requests) is not int or not 0 <= requests <= 500:
+            raise ValueError("invalid callback measurement")
+        return clock, requests, self.ancestry_requests
+
+    @contextmanager
+    def phase(self, name: str) -> Generator[None]:
+        start = None
+        if self.valid:
+            try:
+                start = self.sample()
+            except Exception:
+                self.valid = False
+        try:
+            yield
+        finally:
+            if self.valid and start is not None:
+                try:
+                    end = self.sample()
+                    elapsed, requests, ancestry = (
+                        end[0] - start[0],
+                        end[1] - start[1],
+                        end[2] - start[2],
+                    )
+                    if elapsed < 0 or not 0 <= ancestry <= requests:
+                        raise ValueError("nonmonotonic callback measurement")
+                    row = self.phases.setdefault(
+                        name, {"elapsed_ms": 0, "requests": 0, "shared_ancestry_requests": 0}
+                    )
+                    row["elapsed_ms"] = min(999_999, row["elapsed_ms"] + int(elapsed * 1000))
+                    row["requests"] += requests
+                    row["shared_ancestry_requests"] += ancestry
+                except Exception:
+                    self.valid = False
+
+    def emit(self) -> None:
+        if self.valid:
+            record = {phase: self.phases.get(phase) for phase in _CALLBACK_COST_PHASES}
+            print("Dependency eligibility callback cost: " + json.dumps(record), file=sys.stderr)
+
+
+_ACTIVE_CALLBACK_COST: ContextVar[_RequestedCallbackCost | None] = ContextVar(
+    "eligibility_callback_cost", default=None
+)
+
+
+_UNMEASURED_CALLBACK_PHASE = nullcontext()
+
+
+def _unmeasured_callback_phase(_name: str) -> AbstractContextManager[None]:
+    return _UNMEASURED_CALLBACK_PHASE
+
+
+@contextmanager
+def _requested_callback_cost(
+    api: GitHub, event_name: str, event: object
+) -> Generator[_CallbackPhase]:
+    if (
+        event_name != "workflow_run"
+        or type(event) is not dict
+        or event.get("action") != "requested"
+    ):
+        yield _unmeasured_callback_phase
+        return
+    try:
+        cost = _RequestedCallbackCost(api)
+        token = _ACTIVE_CALLBACK_COST.set(cost)
+    except Exception:
+        yield _unmeasured_callback_phase
+        return
+    try:
+        with cost.phase("post_identity_total"):
+            yield cost.phase
+    finally:
+        _ACTIVE_CALLBACK_COST.reset(token)
+        try:
+            cost.emit()
+        except Exception:
+            # Telemetry cannot replace the producer's decision or causal exception.
             pass
 
 
@@ -776,9 +879,28 @@ def source_ancestor(api: GitHub, source: str, implementation: str) -> bool:
         return False
     if source == implementation:
         return True
-    comparison = api.request(
-        "GET", f"/repos/Strukturpiloten/boxferry/compare/{source}...{implementation}"
-    )
+    cost = _ACTIVE_CALLBACK_COST.get()
+    before = None
+    if cost is not None and cost.api is api and cost.valid:
+        try:
+            before = api.requests
+            if type(before) is not int:
+                raise ValueError("invalid ancestry counter")
+        except Exception:
+            cost.valid = False
+    try:
+        comparison = api.request(
+            "GET", f"/repos/Strukturpiloten/boxferry/compare/{source}...{implementation}"
+        )
+    finally:
+        if before is not None and cost is not None and cost.valid:
+            try:
+                after = api.requests
+                if type(after) is not int or after - before not in (0, 1):
+                    raise ValueError("invalid ancestry charge")
+                cost.ancestry_requests += after - before
+            except Exception:
+                cost.valid = False
     if not isinstance(comparison, dict):
         return False
     merge_base = comparison.get("merge_base_commit")
@@ -3196,9 +3318,41 @@ def service(
         "identical",
     }:
         raise EligibilityError("current service policy is outside trusted default-branch history")
+    with _requested_callback_cost(api, event_name, event) as phase:
+        return _service_after_identity(
+            api,
+            event_name=event_name,
+            event=event,
+            implementation=implementation,
+            run_id=run_id,
+            output=output,
+            now=now,
+            diagnostics=diagnostics,
+            current_run=current_run,
+            service_attempt=service_attempt,
+            default_branch=default_branch,
+            phase=phase,
+        )
+
+
+def _service_after_identity(
+    api: GitHub,
+    *,
+    event_name: str,
+    event: dict[str, Any],
+    implementation: str,
+    run_id: int,
+    output: Path,
+    now: datetime,
+    diagnostics: OperatorObservations | None,
+    current_run: dict[str, Any],
+    service_attempt: int,
+    default_branch: str,
+    phase: _CallbackPhase,
+) -> dict[str, Any]:
     run_number = current_run.get("run_number")
     history = ObservationHistory(prior_expected=type(run_number) is int and run_number > 1)
-    with api.observation_budget():
+    with phase("history_restore"), api.observation_budget():
         previous = previous_state(api, implementation, default_branch, now, history=history)
     from .recovery import (
         RecoveryProofDeferred,
@@ -3210,9 +3364,10 @@ def service(
         service_context,
     )
 
-    effect_context = service_context(
-        api, current_run, previous, implementation, default_branch, now, observations=history
-    )
+    with phase("history_reconcile"):
+        effect_context = service_context(
+            api, current_run, previous, implementation, default_branch, now, observations=history
+        )
     if history.unavailable is not None or history.overflow or history.metadata_since is not None:
         # The protected selector can recover exact facts while this execution
         # stays observation-only if its generic history proof remains incomplete.
@@ -3254,7 +3409,7 @@ def service(
     deferred: list[dict[str, Any]] = []
     no_action: list[dict[str, Any]] = []
     if event_name == "workflow_run":
-        with _resolution_context(event):
+        with phase("source_selection"), _resolution_context(event):
             source_id = event.get("workflow_run", {}).get("id")
             if type(source_id) is not int or source_id < 1:
                 _resolution_guard("source-run-id-invalid")
@@ -3507,26 +3662,29 @@ def service(
         candidate = binding.candidate
         try:
             # Always evaluate the located X itself. Equal-tree N is only an admission guard.
-            report = evaluate(api, candidate, dependency_state, now)
+            with phase("evaluation"):
+                report = evaluate(api, candidate, dependency_state, now)
             dependency_state = report.pop("state")
             api.check_scheduled_work()
             from . import fresh_binding
 
-            current = fresh_binding.resolve(
-                api,
-                candidate_sha=candidate.head,
-                implementation=implementation,
-                number=candidate.number,
-                run_id=binding.descriptor["source_run_id"],
-                run_attempt=1,
-                event_base=binding.descriptor["event_base_sha"],
-                now=now,
-            )
+            with phase("evaluation"):
+                current = fresh_binding.resolve(
+                    api,
+                    candidate_sha=candidate.head,
+                    implementation=implementation,
+                    number=candidate.number,
+                    run_id=binding.descriptor["source_run_id"],
+                    run_attempt=1,
+                    event_base=binding.descriptor["event_base_sha"],
+                    now=now,
+                )
             api.check_scheduled_work()
             if not fresh_binding.same_descriptor(current.descriptor, binding.descriptor, now):
                 raise EligibilityError("fresh PR binding changed during exact-object evaluation")
             report["fresh_binding"] = current.descriptor
-            report_status(api, report, run_id)
+            with phase("status_confirmation"):
+                report_status(api, report, run_id)
             reports[candidate.head] = report
             # This source-binding capability authorizes no retry/recovery effect.
         except (EligibilityError, RecoveryRefused) as error:
@@ -3541,15 +3699,16 @@ def service(
     def evaluate_candidate(candidate: Candidate) -> bool:
         nonlocal dependency_state
         try:
-            before = (
-                observe_receipt_status_page(api, candidate.head)
-                if candidate.scope == "pull_request"
-                else None
-            )
-            report = evaluate(api, candidate, dependency_state, now)
+            before = None
+            if candidate.scope == "pull_request":
+                with phase("status_confirmation"):
+                    before = observe_receipt_status_page(api, candidate.head)
+            with phase("evaluation"):
+                report = evaluate(api, candidate, dependency_state, now)
             dependency_state = report.pop("state")
             api.check_scheduled_work()
-            current = still_current(api, candidate, default_branch)
+            with phase("evaluation"):
+                current = still_current(api, candidate, default_branch)
             api.check_scheduled_work()
             if not current:
                 if diagnostics is not None:
@@ -3584,12 +3743,13 @@ def service(
             receipt_context = None
             current_receipt = None
             if candidate.scope == "pull_request":
-                receipt_context = ordinary_receipt_context(
-                    api,
-                    candidate.base,
-                    implementation,
-                    candidate.number,
-                )
+                with phase("status_confirmation"):
+                    receipt_context = ordinary_receipt_context(
+                        api,
+                        candidate.base,
+                        implementation,
+                        candidate.number,
+                    )
                 if receipt_context is not None:
                     report["ordinary_receipt_context"] = receipt_context
             if candidate.scope == "pull_request" and report["status"] == "pass":
@@ -3606,7 +3766,7 @@ def service(
                         raise EligibilityError(
                             "candidate has no status observation before evaluation"
                         )
-                    with api.receipt_budget():
+                    with phase("status_confirmation"), api.receipt_budget():
                         receipt = verified_candidate_receipt(
                             api,
                             candidate.head,
@@ -3631,9 +3791,10 @@ def service(
                     ):
                         receipt = None
                     api.check_scheduled_work(reserve_requests=32, reserve_seconds=40)
-                    publish, current_receipt = confirm_or_publish_candidate_pass(
-                        api, report, run_id, before, receipt
-                    )
+                    with phase("status_confirmation"):
+                        publish, current_receipt = confirm_or_publish_candidate_pass(
+                            api, report, run_id, before, receipt
+                        )
                 except PROOF_TIMEOUTS as error:
                     reports.pop(candidate.head, None)
                     defer_candidate_proof(f"PR {candidate.number}: receipt proof deferred: {error}")
@@ -3653,7 +3814,8 @@ def service(
             else:
                 try:
                     api.check_scheduled_work()
-                    report_status(api, report, receipt_run_id)
+                    with phase("status_confirmation"):
+                        report_status(api, report, receipt_run_id)
                 except EligibilityError:
                     api.check_scheduled_work()
                     reports[candidate.head] = report
@@ -3721,20 +3883,21 @@ def service(
     def evaluate_retained(number: int, original_run_id: int | None) -> bool:
         nonlocal dependency_state
         try:
-            dependency_state = recover_retained(
-                api,
-                number,
-                dependency_state,
-                previous,
-                recoveries,
-                reports,
-                implementation=implementation,
-                service_run=run_id,
-                branch=default_branch,
-                now=now,
-                context=effect_context,
-                original_run_id=original_run_id,
-            )
+            with phase("retained_processing"):
+                dependency_state = recover_retained(
+                    api,
+                    number,
+                    dependency_state,
+                    previous,
+                    recoveries,
+                    reports,
+                    implementation=implementation,
+                    service_run=run_id,
+                    branch=default_branch,
+                    now=now,
+                    context=effect_context,
+                    original_run_id=original_run_id,
+                )
         except RecoveryProofDeferred as error:
             dependency_state = error.dependency_state
             defer_candidate_proof(f"PR {number}: retained-original proof deferred: {error}")
