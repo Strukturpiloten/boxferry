@@ -593,6 +593,35 @@ def context(
         api.request_limit, api.deadline = limit, deadline
 
 
+def _same_writer_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Compare the exact fields shared by the fresh and pending writer reads."""
+    identity = (
+        "id",
+        "run_attempt",
+        "run_number",
+        "created_at",
+        "head_sha",
+        "workflow_id",
+        "event",
+        "head_branch",
+        "path",
+        "referenced_workflows",
+        "status",
+        "conclusion",
+    )
+    if not all(
+        type(left.get(key)) is int for key in ("id", "run_attempt", "run_number", "workflow_id")
+    ):
+        return False
+    return all(
+        key in left
+        and key in right
+        and type(left[key]) is type(right[key])
+        and left[key] == right[key]
+        for key in identity
+    )
+
+
 def reconcile(
     api: core.GitHub,
     current: dict[str, Any],
@@ -644,26 +673,12 @@ def reconcile(
         observed_by_id = {run["id"]: run for run in records}
         # The proof window uses the same exact anchor and executing attempt
         # returned by the registered sequence, not merely its run numbers.
-        identity = (
-            "id",
-            "run_attempt",
-            "run_number",
-            "created_at",
-            "head_sha",
-            "workflow_id",
-            "event",
-            "head_branch",
-            "path",
-            "referenced_workflows",
-            "status",
-            "conclusion",
-        )
         if (
             current.get("status") == "in_progress"
             and "conclusion" in current
             and current["conclusion"] is None
             and all(
-                all(observed_by_id[run["id"]].get(key) == run.get(key) for key in identity)
+                _same_writer_identity(observed_by_id[run["id"]], run)
                 for run in (checkpoint, current)
             )
             and all(core.utc(run.get("created_at")) >= start for run in records)
@@ -697,9 +712,14 @@ def reconcile(
             elif identifier not in known:
                 terminal = "the bounded writer sequence omits a recorded pending execution"
             elif identifier == checkpoint["id"]:
-                # The exact run was independently reread and is now the
-                # strictly verified authoritative checkpoint.
-                pending.pop(identifier, None)
+                if verified_interval is not None and _same_writer_identity(run, checkpoint):
+                    pending.pop(identifier, None)
+                else:
+                    transient = transient or prior.get("fence")
+                    if verified_interval is not None:
+                        transient = (
+                            transient or "the pending predecessor changed during verification"
+                        )
             else:
                 known[identifier] = run
         observer_seen = cutover.mode == "first-enablement" or admitted
@@ -836,6 +856,7 @@ def reconcile(
             transient = transient or str(error)
     history = observations if observations is not None else core.ObservationHistory()
     known_gaps = history.retained_gaps | set(prior.get("observation_gaps", []))
+    unidentified_gap = history.gaps == [] or prior.get("observation_gaps") == []
     history.overflow |= prior.get("observation_gap_overflow") is True
     for _run, state in sorted(
         evidence.values(), key=lambda pair: pair[0]["run_number"], reverse=True
@@ -843,6 +864,7 @@ def reconcile(
         saved = state["recovery_frontier"]
         history.read_metadata_frontier(saved)
         known_gaps.update(saved.get("observation_gaps", []))
+        unidentified_gap |= saved.get("observation_gaps") == []
         history.overflow |= saved.get("observation_gap_overflow") is True
     if history.overflow:
         known_gaps.update(history.gaps or [])
@@ -851,20 +873,28 @@ def reconcile(
         api.check_deadline()
     except core.ProofDeadline as error:
         transient = transient or str(error)
-    if verified_interval is not None and not (terminal or transient or pending):
-        history.cover_metadata_interval(verified_interval, created)
+    complete_interval = verified_interval if not (terminal or transient or pending) else None
+    if complete_interval is not None:
+        history.cover_metadata_interval(complete_interval, created)
         # The time range only proves enumeration. Clear exact IDs separately
         # where this sequence authenticated a checkpoint or a guarded skip.
         known_gaps -= settled_checkpoints | settled_skips
-    if history.metadata_since is not None:
+    if history.metadata_since is not None or complete_interval is None:
         known_gaps.update(history.gaps or [])
     history.record_gaps(
-        known_gaps, incomplete=bool(known_gaps) or history.metadata_since is not None
+        known_gaps,
+        incomplete=bool(known_gaps)
+        or history.metadata_since is not None
+        or (complete_interval is None and unidentified_gap),
     )
     if history.metadata_since is not None or history.gaps:
         transient = transient or "protected writer proof leaves unresolved observation history"
+    if verified_interval is None:
+        transient = transient or "protected writer proof lacks a fresh exact interval"
     fence = terminal or transient
-    authority = checkpoint is not None and fence is None and not pending
+    authority = (
+        verified_interval is not None and checkpoint is not None and fence is None and not pending
+    )
     can_effect = (
         authority
         and admitted
@@ -886,9 +916,7 @@ def reconcile(
         "cutover_terminal": terminal is not None,
         "observation_only": not can_effect,
     }
-    history.write_metadata_coverage(frontier)
-    if history.metadata_since is not None or history.gaps:
-        history.write_gaps(frontier)
+    history.write_gaps(frontier)
     return recovery.ServiceContext(
         selected,
         frontier,

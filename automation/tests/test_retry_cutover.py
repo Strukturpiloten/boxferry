@@ -148,6 +148,162 @@ class CutoverAPI(CheckpointAPI):
         return io.BytesIO(json.dumps(body).encode())
 
 
+class WriterIdentityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = authored.ServiceCheckpointTests()
+        self.fixture.setUp()
+        self.checkpoint = dict(self.fixture.checkpoint, run_number=1, workflow_id=WORKFLOW)
+
+    def test_exact_writer_fields_are_shared(self) -> None:
+        checkpoint = self.checkpoint
+        self.assertTrue(retry_cutover._same_writer_identity(checkpoint, dict(checkpoint)))
+        self.assertTrue(
+            retry_cutover._same_writer_identity(checkpoint, dict(checkpoint, updated_at="later"))
+        )
+        for field in (
+            "id",
+            "run_attempt",
+            "run_number",
+            "created_at",
+            "head_sha",
+            "workflow_id",
+            "event",
+            "head_branch",
+            "path",
+            "referenced_workflows",
+            "status",
+            "conclusion",
+        ):
+            with self.subTest(field=field):
+                changed = dict(checkpoint)
+                del changed[field]
+                self.assertFalse(retry_cutover._same_writer_identity(checkpoint, changed))
+                self.assertFalse(retry_cutover._same_writer_identity(changed, checkpoint))
+                self.assertFalse(retry_cutover._same_writer_identity(changed, dict(changed)))
+
+    def test_explicit_null_and_strict_integer_identity(self) -> None:
+        same_writer = retry_cutover._same_writer_identity
+        current = dict(self.fixture.current, run_number=2, workflow_id=WORKFLOW)
+        self.assertIsNone(current["conclusion"])
+        self.assertTrue(same_writer(current, dict(current)))
+        incomplete = dict(current)
+        del incomplete["conclusion"]
+        self.assertFalse(same_writer(current, incomplete))
+        self.assertFalse(same_writer(incomplete, current))
+        self.assertFalse(same_writer(incomplete, dict(incomplete)))
+
+        for field in ("id", "run_attempt", "run_number", "workflow_id"):
+            valid = dict(current, **{field: 1})
+            for value in (True, 1.0):
+                with self.subTest(field=field, value=value):
+                    malformed = dict(valid, **{field: value})
+                    self.assertFalse(same_writer(valid, malformed))
+                    self.assertFalse(same_writer(malformed, valid))
+                    self.assertFalse(same_writer(malformed, dict(malformed)))
+
+    def test_pending_predecessor_requires_fresh_interval_and_matching_last_read(self) -> None:
+        checkpoint = self.checkpoint
+        start = core.utc(checkpoint["created_at"])
+        current = dict(self.fixture.current, run_number=2, workflow_id=WORKFLOW)
+        frontier = dict(self.fixture.previous["recovery_frontier"], cutover="1" * 64)
+        anchor = dict(
+            self.fixture.previous,
+            recovery_frontier=frontier,
+            dependency_state={"schema_version": 1, "first_seen": {"4" * 64: start.isoformat()}},
+            reruns={H: 51},
+            ordinary_subjects={recovery.ordinary_subject(17, H): 51},
+        )
+        pending = [{"run_id": checkpoint["id"], "run_attempt": 1}]
+        floor = self.fixture.api.floor
+        cutover = retry_cutover.Cutover(
+            identity=frontier["cutover"],
+            workflow=WORKFLOW,
+            mode="first-enablement",
+            freeze_at=start,
+            freeze_sha=B,
+            freeze_source=C,
+            anchor_run=checkpoint["id"],
+            anchor_number=1,
+            anchor_source=C,
+            anchor_head=B,
+            anchor_digest="2" * 64,
+            denials={"reruns": {}, "recoveries": {}},
+            writer_contracts=frozenset(),
+            workflow_catalogs=frozenset(),
+            frozen_caller=b"",
+        )
+        prior_reason = "earlier reconciliation was incomplete"
+        for status, event, prior_fence, terminal, expected_fence in (
+            ("in_progress", "schedule", prior_reason, False, None),
+            (
+                "queued",
+                "schedule",
+                None,
+                False,
+                "protected writer proof lacks a fresh exact interval",
+            ),
+            ("queued", "schedule", prior_reason, False, prior_reason),
+            (
+                "in_progress",
+                "workflow_run",
+                None,
+                False,
+                "the pending predecessor changed during verification",
+            ),
+            ("in_progress", "workflow_run", prior_reason, True, prior_reason),
+        ):
+            with self.subTest(
+                status=status, event=event, prior_fence=prior_fence, terminal=terminal
+            ):
+                previous = dict(
+                    anchor,
+                    recovery_frontier=dict(
+                        frontier,
+                        authority=False,
+                        pending=pending,
+                        fence=prior_fence,
+                        cutover_terminal=terminal,
+                        observation_only=True,
+                    ),
+                )
+                writer = dict(current, status=status)
+                api = Mock(spec_set=self.fixture.api, repository=REPOSITORY)
+                api.get.return_value = dict(checkpoint, event=event)
+                with (
+                    patch.object(retry_cutover, "verified_caller", return_value=C),
+                    patch.object(retry_cutover, "select_anchor", return_value=(checkpoint, anchor)),
+                    patch.object(retry_cutover, "verify_interval"),
+                    patch.object(recovery, "history_runs", return_value=[checkpoint, writer]),
+                ):
+                    decision = retry_cutover.reconcile(
+                        api, writer, previous, C, "main", self.fixture.now, floor, cutover
+                    )
+
+                healthy = expected_fence is None
+                self.assertIs(decision.can_prepare, healthy)
+                self.assertIs(decision.can_effect, healthy)
+                self.assertIs(decision.frontier["authority"], healthy)
+                self.assertIs(decision.frontier["observation_only"], not healthy)
+                self.assertIs(decision.frontier["cutover_terminal"], terminal)
+                self.assertEqual(decision.frontier["fence"], expected_fence)
+                self.assertEqual(decision.frontier["pending"], [] if healthy else pending)
+                self.assertEqual(decision.frontier["predecessor_run_id"], checkpoint["id"])
+                coverage = core.MetadataCoverage.from_frontier(decision.frontier)
+                if healthy:
+                    self.assertEqual(
+                        coverage, core.MetadataCoverage(start, core.utc(writer["created_at"]))
+                    )
+                else:
+                    self.assertIsNone(coverage)
+                retained = decision.previous
+                assert retained is not None
+                for field in ("dependency_state", "reruns", "ordinary_subjects"):
+                    self.assertEqual(retained[field], anchor[field])
+                api.get.assert_called_once_with(f"actions/runs/{checkpoint['id']}")
+                api.post.assert_not_called()
+                api.request.assert_not_called()
+
+
 class CutoverTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = authored.ServiceCheckpointTests()
@@ -461,6 +617,212 @@ class CutoverTests(unittest.TestCase):
         self.assertNotIn("observation_metadata_since", restored)
         self.assertNotIn("observation_metadata_through", restored)
         self.assertFalse(self.visit(5)["recovery_frontier"]["observation_only"])
+        self.assertEqual(self.api.posts, [])
+
+    def test_missing_fresh_interval_fences_an_existing_protected_checkpoint(self) -> None:
+        self.enable()
+        self.visit(2)
+        healthy = self.visit(3)
+        inherited = healthy["recovery_frontier"]
+        self.assertTrue(inherited["authority"])
+        self.assertFalse(inherited["observation_only"])
+        healthy["reruns"] = {"3" * 40: 51}
+        healthy["ordinary_subjects"] = {recovery.ordinary_subject(17, H): 51}
+        healthy["dependency_state"]["first_seen"]["4" * 64] = NOW.isoformat()
+        self.api.add(self.api.runs[2003], healthy)
+
+        reason = "fixture registered writer interval unavailable"
+        with patch.object(recovery, "ServiceContext", wraps=recovery.ServiceContext) as decision:
+            with patch.object(
+                recovery, "history_runs", side_effect=recovery.RecoveryRefused(reason)
+            ):
+                withheld = self.visit(4)
+            recovered = self.visit(5)
+
+        frontier = withheld["recovery_frontier"]
+        self.assertFalse(frontier["authority"])
+        self.assertTrue(frontier["observation_only"])
+        self.assertFalse(frontier["cutover_terminal"])
+        self.assertEqual(frontier["fence"], reason)
+        self.assertEqual(frontier["predecessor_run_id"], 2003)
+        self.assertEqual(
+            frontier["observation_metadata_coverage"], inherited["observation_metadata_coverage"]
+        )
+        for field in ("dependency_state", "reruns", "ordinary_subjects"):
+            self.assertEqual(withheld[field], healthy[field])
+            self.assertEqual(recovered[field], healthy[field])
+        # ServiceContext receives can_prepare and can_effect after the identity fields.
+        self.assertEqual(
+            [call.args[5:7] for call in decision.call_args_list], [(False, False), (True, True)]
+        )
+        self.assertTrue(recovered["recovery_frontier"]["authority"])
+        self.assertEqual(recovered["recovery_frontier"]["predecessor_run_id"], 2003)
+        self.assertIsNone(recovered["recovery_frontier"]["fence"])
+        self.assertEqual(self.api.posts, [])
+
+    def test_incomplete_current_history_detail_withholds_fresh_interval(self) -> None:
+        self.enable()
+        self.visit(2)
+        healthy = self.visit(3)
+        inherited = healthy["recovery_frontier"]
+        self.assertTrue(inherited["authority"])
+        self.assertEqual(inherited["pending"], [])
+        healthy["reruns"] = {"3" * 40: 51}
+        healthy["ordinary_subjects"] = {recovery.ordinary_subject(17, H): 51}
+        healthy["dependency_state"]["first_seen"]["4" * 64] = NOW.isoformat()
+        self.api.add(self.api.runs[2003], healthy)
+
+        read_history = recovery.history_runs
+
+        def incomplete_history(api: core.GitHub, lower: datetime) -> list[dict[str, Any]]:
+            runs = read_history(api, lower)
+            for index, run in enumerate(runs):
+                if run["id"] == 2004:
+                    self.assertIsNone(run["conclusion"])
+                    incomplete = dict(run)
+                    del incomplete["conclusion"]
+                    runs[index] = incomplete
+                    return runs
+            self.fail("the fixture did not read the current history detail")
+
+        with patch.object(recovery, "ServiceContext", wraps=recovery.ServiceContext) as decision:
+            with patch.object(recovery, "history_runs", side_effect=incomplete_history):
+                withheld = self.visit(4)
+            recovered = self.visit(5)
+
+        frontier = withheld["recovery_frontier"]
+        self.assertEqual(frontier["fence"], "protected writer proof lacks a fresh exact interval")
+        self.assertEqual(frontier["pending"], [])
+        self.assertEqual(frontier["predecessor_run_id"], 2003)
+        self.assertFalse(frontier["authority"])
+        self.assertTrue(frontier["observation_only"])
+        self.assertFalse(frontier["cutover_terminal"])
+        coverage = core.MetadataCoverage.from_frontier(inherited)
+        self.assertIsNotNone(coverage)
+        self.assertEqual(core.MetadataCoverage.from_frontier(frontier), coverage)
+        for field in ("dependency_state", "reruns", "ordinary_subjects"):
+            self.assertEqual(withheld[field], healthy[field])
+            self.assertEqual(recovered[field], healthy[field])
+        self.assertEqual(
+            [call.args[5:7] for call in decision.call_args_list], [(False, False), (True, True)]
+        )
+        recovered_frontier = recovered["recovery_frontier"]
+        self.assertTrue(recovered_frontier["authority"])
+        self.assertEqual(recovered_frontier["pending"], [])
+        self.assertIsNone(recovered_frontier["fence"])
+        recovered_coverage = core.MetadataCoverage.from_frontier(recovered_frontier)
+        assert recovered_coverage is not None
+        self.assertEqual(recovered_coverage.through, NOW + timedelta(minutes=5))
+        self.assertEqual(self.api.posts, [])
+
+    def test_missing_proof_preserves_the_existing_failure_and_initial_gaps(self) -> None:
+        self.enable()
+        self.visit(2)
+        restore = core.previous_state
+
+        def restore_with_gap(
+            api: core.GitHub,
+            implementation: str,
+            branch: str,
+            now: datetime,
+            *,
+            history: core.ObservationHistory | None = None,
+        ) -> dict[str, Any] | None:
+            state = restore(api, implementation, branch, now, history=history)
+            assert history is not None
+            history.record_gaps({9000}, incomplete=True)
+            return state
+
+        reason = "fixture registered writer interval unavailable"
+        with (
+            patch.object(core, "previous_state", side_effect=restore_with_gap),
+            patch.object(recovery, "history_runs", side_effect=recovery.RecoveryRefused(reason)),
+        ):
+            withheld = self.visit(3)
+        frontier = withheld["recovery_frontier"]
+        self.assertFalse(frontier["authority"])
+        self.assertTrue(frontier["observation_only"])
+        self.assertEqual(frontier["fence"], reason)
+        self.assertEqual(frontier["observation_gaps"], [9000])
+        self.assertEqual(frontier["predecessor_run_id"], 2002)
+        self.assertEqual(self.api.posts, [])
+
+    def test_protected_gap_marker_round_trips_until_complete_reconciliation(self) -> None:
+        def check_round_trip(gaps: list[int]) -> None:
+            self.setUp()
+            self.enable()
+            self.visit(2)
+            restore = core.previous_state
+            restored_gaps: list[list[int] | None] = []
+
+            def restore_observation(
+                api: core.GitHub,
+                implementation: str,
+                branch: str,
+                now: datetime,
+                *,
+                history: core.ObservationHistory | None = None,
+            ) -> dict[str, Any] | None:
+                state = restore(api, implementation, branch, now, history=history)
+                assert history is not None
+                restored_gaps.append(history.gaps)
+                if len(restored_gaps) == 1:
+                    history.record_gaps(set(gaps), incomplete=True)
+                else:
+                    assert state is not None
+                    self.assertEqual(state["recovery_frontier"]["observation_gaps"], gaps)
+                return state
+
+            reason = "fixture registered writer interval unavailable"
+            with (
+                patch.object(core, "previous_state", side_effect=restore_observation),
+                patch.object(
+                    recovery, "history_runs", side_effect=recovery.RecoveryRefused(reason)
+                ),
+            ):
+                for ordinal in (3, 4):
+                    frontier = self.visit(ordinal)["recovery_frontier"]
+                    self.assertEqual(frontier["observation_gaps"], gaps)
+                    self.assertEqual(frontier["fence"], reason)
+                    self.assertFalse(frontier["authority"])
+                    self.assertEqual(frontier["predecessor_run_id"], 2002)
+            # The second restore had a clean read and still carried the persisted marker.
+            self.assertEqual(restored_gaps, [None, None])
+            recovered = self.visit(5)["recovery_frontier"]
+            self.assertNotIn("observation_gaps", recovered)
+            self.assertIsNone(recovered["fence"])
+            self.assertTrue(recovered["authority"])
+            self.assertEqual(self.api.posts, [])
+
+        for gaps in ([], [2002]):
+            with self.subTest(gaps=gaps):
+                check_round_trip(gaps)
+
+    def test_protected_empty_gap_is_retained_from_saved_evidence(self) -> None:
+        self.enable()
+        clean = self.visit(2)
+        reason = "fixture registered writer interval unavailable"
+        with patch.object(recovery, "history_runs", side_effect=recovery.RecoveryRefused(reason)):
+            incomplete = self.visit(3)
+        self.assertFalse(incomplete["recovery_frontier"]["authority"])
+        incomplete["recovery_frontier"]["observation_gaps"] = []
+        self.api.add(self.api.runs[2003], incomplete)
+        pending = self.fixture.service_run(
+            2004, NOW + timedelta(minutes=4), status="in_progress", conclusion=None
+        )
+        self.api.add(dict(pending, run_number=4, workflow_id=WORKFLOW))
+
+        # Restore a clean older snapshot. Record reconciliation still reads
+        # the intervening nonauthoritative checkpoint as saved evidence.
+        self.assertNotIn("observation_gaps", clean["recovery_frontier"])
+        with patch.object(core, "previous_state", return_value=clean):
+            saved = self.visit(5)["recovery_frontier"]
+
+        self.assertEqual(saved["observation_gaps"], [])
+        self.assertFalse(saved["authority"])
+        self.assertEqual(saved["predecessor_run_id"], 2002)
+        self.assertEqual(saved["pending"], [{"run_id": 2004, "run_attempt": 1}])
+        self.assertIsNone(saved["fence"])
         self.assertEqual(self.api.posts, [])
 
     def test_incomplete_observation_cannot_be_a_protected_first_anchor(self) -> None:
