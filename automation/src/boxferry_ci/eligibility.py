@@ -276,6 +276,20 @@ class _RequestedCallbackCost:
     ancestry_requests: int = 0
     valid: bool = True
     phases: dict[str, dict[str, int]] = field(default_factory=dict)
+    restore_positive_pairs: set[tuple[str, str]] | None = None
+    restore_ancestry_elapsed: float = 0.0
+    restore_repeated_count: int = 0
+    restore_repeated_elapsed: float = 0.0
+
+    def record_restore_positive(self, pair: tuple[str, str], elapsed: float) -> None:
+        pairs = self.restore_positive_pairs
+        if pairs is None:
+            return
+        if pair in pairs:
+            self.restore_repeated_count += 1
+            self.restore_repeated_elapsed += elapsed
+        elif len(pairs) < 30:  # Initial restoration reads one page of at most 30 writers.
+            pairs.add(pair)
 
     def sample(self) -> tuple[float, int, int]:
         clock, requests = time.monotonic(), self.api.requests
@@ -289,11 +303,15 @@ class _RequestedCallbackCost:
         if self.valid:
             try:
                 start = self.sample()
+                if name == "history_restore":
+                    self.restore_positive_pairs = set()
             except Exception:
                 self.valid = False
         try:
             yield
         finally:
+            if name == "history_restore":
+                self.restore_positive_pairs = None
             if self.valid and start is not None:
                 try:
                     end = self.sample()
@@ -310,6 +328,16 @@ class _RequestedCallbackCost:
                     row["elapsed_ms"] = min(999_999, row["elapsed_ms"] + int(elapsed * 1000))
                     row["requests"] += requests
                     row["shared_ancestry_requests"] += ancestry
+                    if name == "history_restore":
+                        row.update(
+                            shared_ancestry_elapsed_ms=min(
+                                999_999, int(self.restore_ancestry_elapsed * 1000)
+                            ),
+                            repeated_shared_ancestry_successes=self.restore_repeated_count,
+                            repeated_shared_ancestry_elapsed_ms=min(
+                                999_999, int(self.restore_repeated_elapsed * 1000)
+                            ),
+                        )
                 except Exception:
                     self.valid = False
 
@@ -881,11 +909,15 @@ def source_ancestor(api: GitHub, source: str, implementation: str) -> bool:
         return True
     cost = _ACTIVE_CALLBACK_COST.get()
     before = None
+    started = None
+    timely_elapsed = None
     if cost is not None and cost.api is api and cost.valid:
         try:
             before = api.requests
             if type(before) is not int:
                 raise ValueError("invalid ancestry counter")
+            if cost.restore_positive_pairs is not None:
+                started = time.monotonic()
         except Exception:
             cost.valid = False
     try:
@@ -895,20 +927,35 @@ def source_ancestor(api: GitHub, source: str, implementation: str) -> bool:
     finally:
         if before is not None and cost is not None and cost.valid:
             try:
+                finished = time.monotonic() if started is not None else None
                 after = api.requests
                 if type(after) is not int or after - before not in (0, 1):
                     raise ValueError("invalid ancestry charge")
                 cost.ancestry_requests += after - before
+                if started is not None and finished is not None and after != before:
+                    elapsed = finished - started
+                    if not math.isfinite(elapsed) or elapsed < 0:
+                        raise ValueError("invalid ancestry duration")
+                    cost.restore_ancestry_elapsed += elapsed
+                    if finished < api.deadline:
+                        timely_elapsed = elapsed
             except Exception:
                 cost.valid = False
     if not isinstance(comparison, dict):
         return False
     merge_base = comparison.get("merge_base_commit")
-    return (
-        comparison.get("status") in {"ahead", "identical"}
+    status = comparison.get("status")
+    is_ancestor = (
+        status in {"ahead", "identical"}
         and isinstance(merge_base, dict)
         and merge_base.get("sha") == source
     )
+    if is_ancestor and status == "ahead" and timely_elapsed is not None and cost is not None:
+        try:
+            cost.record_restore_positive((source, implementation), timely_elapsed)
+        except Exception:
+            cost.valid = False
+    return is_ancestor
 
 
 def trusted_run(
