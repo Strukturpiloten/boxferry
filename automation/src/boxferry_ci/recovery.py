@@ -89,6 +89,21 @@ READER_CLOSURE = (
 )
 
 
+# Additional dependencies of the opt-in scoped sender. The shared admission
+# reader and generic recovery never load this closure.
+SCOPED_READER_CLOSURE = (
+    "automation/src/boxferry_ci/retry_ledger.py",
+    "automation/src/boxferry_ci/retry_ledger_local_custody.py",
+    "automation/src/boxferry_ci/retry_ledger_records.py",
+    "automation/src/boxferry_ci/retry_ledger_scoped.py",
+    "automation/src/boxferry_ci/retry_ledger_scoped_bridge.py",
+    "automation/src/boxferry_ci/retry_ledger_sqlite.py",
+    "automation/src/boxferry_ci/retry_subject.py",
+    "automation/src/boxferry_ci/retry_subject_selection.py",
+    "automation/src/boxferry_ci/scoped_preparation.py",
+    "automation/src/boxferry_ci/scoped_retry.py",
+)
+
 # Reviewed complete Docker aggregate with two exact runner spellings.
 _DOCKER_REQUIRED_GATE = (
     "  check-gate:\n"
@@ -285,6 +300,10 @@ def candidate_hint(
 def ordered_merge(api: core.GitHub, merge: str, base: str, source: str) -> None:
     """Ancestry cannot substitute for the exact ordered synthetic merge parents."""
     commit = api.get(f"git/commits/{core.revision(merge)}")
+    _check_ordered_merge(commit, merge, base, source)
+
+
+def _check_ordered_merge(commit: dict[str, Any], merge: str, base: str, source: str) -> None:
     parents = commit.get("parents")
     if (
         commit.get("sha") != merge
@@ -298,7 +317,12 @@ def ordered_merge(api: core.GitHub, merge: str, base: str, source: str) -> None:
 def inventory(
     api: core.GitHub, revision: str, *, modes: dict[str, str] | None = None
 ) -> dict[str, str]:
-    tree = api.get(f"git/trees/{core.revision(revision)}?recursive=1")
+    head = core.revision(revision)
+    tree = (
+        api.get(f"git/trees/{head}?recursive=1")
+        if api._ordinary_objects is None
+        else core.immutable_tree(api, head)
+    )
     entries = tree.get("tree")
     if tree.get("truncated") is not False or not isinstance(entries, list) or len(entries) > 20000:
         raise RecoveryRefused("recovery Git tree inventory is incomplete or exceeds its bound")
@@ -322,9 +346,20 @@ def inventory(
     return result
 
 
-def required_file(api: core.GitHub, path: str, sha: str, tree: dict[str, str]) -> bytes:
+def required_file(
+    api: core.GitHub, path: str, sha: str, tree: dict[str, str], *, mode: str | None = None
+) -> bytes:
     if path not in tree:
         raise RecoveryRefused(f"recovery requires the regular tracked file {path}")
+    cache = api._retained_content if mode in {"100644", "100755"} else None
+    key = (api.repository, sha, path)
+    pinned = None if cache is None else cache.get(key)
+    if pinned is not None:
+        api.check_scheduled_work()
+        api.check_deadline()
+        if pinned[:2] != (mode, tree[path]):
+            raise RecoveryRefused("retained immutable content identity changed")
+        return pinned[2]
     content = core.file_bytes(api, path, sha)
     if content is None:
         raise RecoveryRefused(f"recovery cannot read the exact tracked file {path}")
@@ -333,12 +368,24 @@ def required_file(api: core.GitHub, path: str, sha: str, tree: dict[str, str]) -
     ).hexdigest()
     if actual != tree[path]:
         raise RecoveryRefused("recovery file bytes disagree with the tracked Git blob")
+    if cache is not None and mode is not None and len(cache) < 32:
+        cache[key] = (mode, actual, content)
     return content
 
 
-def authority(api: core.GitHub, base: str, tree: dict[str, str]) -> tuple[str, str, bytes]:
-    selected, policy_path = parse_manifest(required_file(api, MANIFEST_PATH, base, tree))
-    policy = required_file(api, policy_path, base, tree)
+def authority(
+    api: core.GitHub,
+    base: str,
+    tree: dict[str, str],
+    *,
+    modes: dict[str, str] | None = None,
+) -> tuple[str, str, bytes]:
+    if modes is None:
+        modes = {}
+    selected, policy_path = parse_manifest(
+        required_file(api, MANIFEST_PATH, base, tree, mode=modes.get(MANIFEST_PATH))
+    )
+    policy = required_file(api, policy_path, base, tree, mode=modes.get(policy_path))
     if len(policy) > 65536:
         raise RecoveryRefused("tracked admission policy exceeds its byte bound")
     return selected, policy_path, policy
@@ -362,7 +409,18 @@ def job_blocks(content: bytes) -> dict[str, str]:
     return result
 
 
-def reader_shape(content: bytes, implementation: str) -> None:
+def reader_shape(
+    content: bytes,
+    implementation: str,
+    *,
+    boxferry_admission: bool = False,
+) -> None:
+    if boxferry_admission:
+        from .admission_job import reviewed_caller
+
+        if not reviewed_caller(content, implementation):
+            raise RecoveryRefused("retained original v2 reader lacks its exact reviewed caller")
+        return
     jobs = job_blocks(content)
     from . import fresh_binding
 
@@ -437,19 +495,76 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
     canonical.deadline = api.deadline
     canonical.requests = api.requests
     canonical.request_limit = api.request_limit
+    if api._ordinary_objects is not None:
+        canonical._ordinary_objects = api._ordinary_objects
+        canonical._scheduled_work = api._scheduled_work
     root = Path(__file__).resolve().parents[3]
+    reused = api._retained_reader_digests
+    modes: dict[str, str] = {}
+    verified: dict[tuple[str, str, str, str, str], bytes] = {}
     try:
-        tree = inventory(canonical, implementation)
+        tree = (
+            inventory(canonical, implementation)
+            if reused is None
+            else inventory(canonical, implementation, modes=modes)
+        )
         for path in READER_CLOSURE:
-            remote = required_file(canonical, path, implementation, tree)
             local = root / path
-            if local.is_symlink() or not local.is_file() or local.read_bytes() != remote:
+            key = (
+                (canonical.repository, implementation, path, modes[path], tree[path])
+                if path in modes
+                else None
+            )
+            digest = reused.get(key) if reused and key is not None else None
+            if reused and digest is None:
+                raise RecoveryRefused("retained reader closure pinned inventory changed")
+            remote = (
+                required_file(canonical, path, implementation, tree) if digest is None else None
+            )
+            if local.is_symlink() or not local.is_file():
                 raise RecoveryRefused("immutable reader closure differs from trusted service C")
-            if path.endswith("eligibility.py") and core.reader_contract(remote) != 2:
+            content = local.read_bytes()
+            if (
+                hashlib.sha256(content).digest() != digest
+                if digest is not None
+                else content != remote
+            ):
+                raise RecoveryRefused("immutable reader closure differs from trusted service C")
+            if path.endswith("eligibility.py") and core.reader_contract(content) != 2:
                 raise RecoveryRefused("selected immutable reader lacks expected-base contract 2")
+            if remote is not None and key is not None:
+                verified[key] = hashlib.sha256(remote).digest()
         canonical.check_deadline()
+        if reused is not None and not reused:
+            reused.update(verified)
     finally:
         api.requests = canonical.requests
+
+
+def scoped_reader_closure(api: core.GitHub, implementation: str) -> None:
+    """Authenticate the extra sender bytes on the canonical producer client."""
+    from .retry_routes import scoped_proof_window
+
+    if api.repository != core.PRODUCER_REPOSITORY:
+        raise RecoveryRefused("scoped reader closure requires the canonical producer")
+    with core._ordinary_immutable_scope(api, False), scoped_proof_window(api, api.deadline):
+        # This runs before the selected visit's immutable cache. Reserve the
+        # complete cold inventory and Contents sequence, even on a refusal.
+        requests = 1 + len(SCOPED_READER_CLOSURE)
+        api.check_scheduled_work(reserve_requests=requests - 1)
+        if api.requests + requests > api.request_limit:
+            raise AccountingPreclaimDeferred("scoped reader closure cannot leave receipt headroom")
+        modes: dict[str, str] = {}
+        tree = inventory(api, implementation, modes=modes)
+        root = Path(__file__).resolve().parents[3]
+        for path in SCOPED_READER_CLOSURE:
+            local = root / path
+            if modes.get(path) != "100644" or local.is_symlink() or not local.is_file():
+                raise RecoveryRefused("scoped reader closure lacks a regular source file")
+            remote = required_file(api, path, implementation, tree)
+            if local.stat().st_size != len(remote) or local.read_bytes() != remote:
+                raise RecoveryRefused("scoped reader closure differs from trusted service C")
+        api.check_deadline()
 
 
 def ruleset_bypasses(
@@ -765,14 +880,30 @@ class ServiceContext:
 
 def effect_floor(api: core.GitHub, implementation: str) -> datetime:
     """Use C's immutable date as an enforced policy floor, never creation/age evidence."""
-    value = api.request("GET", f"/repos/Strukturpiloten/boxferry/git/commits/{implementation}")
+    repository = core.PRODUCER_REPOSITORY
+    floors = api._ordinary_objects.effect_floors if api._ordinary_objects is not None else None
+    key = repository, implementation
+    if floors is not None:
+        core.revision(implementation)
+        api.check_scheduled_work()
+        api.check_deadline()
+        cached = floors.get(key)
+        if cached is not None:
+            return cached
+    value = api.request("GET", f"/repos/{repository}/git/commits/{implementation}")
     if (
         not isinstance(value, dict)
         or value.get("sha") != implementation
         or not isinstance(value.get("committer"), dict)
     ):
         raise RecoveryRefused("canonical C has no independently readable immutable effect floor")
-    return core.utc(value["committer"].get("date"))
+    floor = core.utc(value["committer"].get("date"))
+    if floors is not None:
+        api.check_scheduled_work()
+        api.check_deadline()
+        if len(floors) < 8:
+            floors[key] = floor
+    return floor
 
 
 def unstarted_service(api: core.GitHub, run: dict[str, Any]) -> bool:
@@ -3390,6 +3521,42 @@ def static_pr_exclusions(repository: str, caller: bytes, policy: bytes) -> froze
     return frozenset(excluded)
 
 
+def _retained_base(api: core.GitHub, merge: str, source: str, target: str) -> str:
+    # Only the exact immutable graph is shared, and only within one W proof.
+    # The caller always brackets it with fresh PR and branch reads.
+    cache = api._retained_graph_proof
+    key = (api.repository, merge, source, target)
+    if cache is not None and key in cache:
+        api.check_scheduled_work()
+        api.check_deadline()
+        return cache[key]
+    commit = api.get(f"git/commits/{merge}")
+    parents = commit.get("parents")
+    if not isinstance(parents, list) or len(parents) != 2:
+        raise RecoveryRefused("retained original lacks two ordered merge parents")
+    parent = parents[0]
+    base = core.revision(parent.get("sha") if isinstance(parent, dict) else None)
+    if api._retained_content is None and cache is None and api._ordinary_objects is None:
+        ordered_merge(api, merge, base, source)
+    else:
+        _check_ordered_merge(commit, merge, base, source)
+    if base == target:
+        raise RecoveryRefused("retained original is not an older-base graph")
+    core.require_ancestor(api, base, target)
+    comparison = api.get(f"compare/{target}...{merge}")
+    merge_base = comparison.get("merge_base_commit")
+    if (
+        comparison.get("status") != "diverged"
+        or not isinstance(merge_base, dict)
+        or merge_base.get("sha") != base
+    ):
+        raise RecoveryRefused("PR does not expose the supported stale original merge")
+    api.check_deadline()
+    if cache is not None and not cache:
+        cache[key] = base
+    return base
+
+
 def retained_pr(api: core.GitHub, number: int, branch: str) -> RetainedBinding:
     """Positively prove the stale [P,H] graph; the live candidate resolver stays strict."""
 
@@ -3407,24 +3574,7 @@ def retained_pr(api: core.GitHub, number: int, branch: str) -> RetainedBinding:
     observed, fingerprint = identity(api.get(f"pulls/{number}"))
     _, merge, source, actor, actor_type = observed
     target = core.target_revision(api, branch)
-    commit = api.get(f"git/commits/{merge}")
-    parents = commit.get("parents")
-    if not isinstance(parents, list) or len(parents) != 2:
-        raise RecoveryRefused("retained original lacks two ordered merge parents")
-    parent = parents[0]
-    base = core.revision(parent.get("sha") if isinstance(parent, dict) else None)
-    ordered_merge(api, merge, base, source)
-    if base == target:
-        raise RecoveryRefused("retained original is not an older-base graph")
-    core.require_ancestor(api, base, target)
-    comparison = api.get(f"compare/{target}...{merge}")
-    merge_base = comparison.get("merge_base_commit")
-    if (
-        comparison.get("status") != "diverged"
-        or not isinstance(merge_base, dict)
-        or merge_base.get("sha") != base
-    ):
-        raise RecoveryRefused("PR does not expose the supported stale original merge")
+    base = _retained_base(api, merge, source, target)
     try:
         unchanged = identity(api.get(f"pulls/{number}")) == (observed, fingerprint)
         unchanged = unchanged and core.target_revision(api, branch) == target
@@ -3490,7 +3640,12 @@ def probe_retained(
 
 
 def retained_proof(
-    api: core.GitHub, number: int, implementation: str, branch: str
+    api: core.GitHub,
+    number: int,
+    implementation: str,
+    branch: str,
+    *,
+    boxferry_admission: bool = False,
 ) -> RetainedBinding:
     """Reuse closed source/reader and ordinary dependency ownership, without inventing N/B."""
     binding = retained_pr(api, number, branch)
@@ -3524,15 +3679,22 @@ def retained_proof(
     ]
     if not all(catalogs) or any(catalog != catalogs[0] for catalog in catalogs):
         raise RecoveryRefused("retained original workflow catalogs changed; transition required")
-    selected = authority(api, original.base, trees[original.base])
+    selected = authority(api, original.base, trees[original.base], modes=modes[original.base])
     if selected[0] != implementation or any(
-        authority(api, sha, tree) != selected for sha, tree in trees.items()
+        authority(api, sha, tree, modes=modes[sha]) != selected for sha, tree in trees.items()
     ):
         raise RecoveryRefused("retained original requires the same admitted authority and policy")
+    caller_path = core.workflow_file(api.repository)
     caller = required_file(
-        api, core.workflow_file(api.repository), original.base, trees[original.base]
+        api,
+        caller_path,
+        original.base,
+        trees[original.base],
+        mode=modes[original.base].get(caller_path),
     )
-    reader_shape(caller, implementation)
+    if boxferry_admission and api.repository != core.PRODUCER_REPOSITORY:
+        raise RecoveryRefused("retained original v2 reader belongs to another repository")
+    reader_shape(caller, implementation, boxferry_admission=boxferry_admission)
     reader_closure(api, implementation)
     ordinary_native_changes(
         api, comparison, original, source_base, trees, modes, python_manifests=True

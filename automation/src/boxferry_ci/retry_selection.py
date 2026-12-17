@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Final, Protocol
+from weakref import ReferenceType, ref
 
 from . import eligibility as core
 from . import recovery, retry_cutover, retry_routes
@@ -63,6 +66,7 @@ class EnrollmentRead:
         ]
         | None
     )
+    subject: retry_cutover.SubjectAccounting | None = None
 
 
 class Controller(Protocol):
@@ -93,6 +97,9 @@ class _ClaimObserver:
     lineage: str
     deadline: datetime
     frontier: dict[str, Any]
+    subject_settlement: retry_cutover.SubjectSettlement | None = None
+    visit: ReferenceType[recovery.ServiceContext] | None = None
+    process: int = 0
 
     def stage(self, request: accounting.ClaimRequest, admitted: accounting.Admission) -> None:
         owner = self.frontier.get("accounting_observer")
@@ -115,6 +122,68 @@ class _ClaimObserver:
         )
         if self.frontier.get("pending_overflow"):
             raise recovery.RecoveryRefused("cannot retain exact claim uncertainty in history")
+
+
+def require_subject_settlement(
+    context: recovery.ServiceContext,
+    boundary: retry_cutover.SubjectBoundary,
+    receiver: accounting.RunScope,
+    *,
+    prior: retry_cutover.SubjectSettlement | None = None,
+) -> retry_cutover.SubjectSettlement:
+    """Require the independently expected reconciliation before an admission can be sought."""
+    observer = context.claim_observer
+    if (
+        type(observer) is not _ClaimObserver
+        or type(boundary) is not retry_cutover.SubjectBoundary
+        or type(receiver) is not accounting.RunScope
+        or not _canonical_scope(receiver)
+        or observer.visit is None
+        or observer.visit() is not context
+        or observer.process != os.getpid()
+        or source_policy(receiver.repository) is not ProducerPolicy.SINGLE_ORIGINAL
+        or observer.writer != receiver
+        or (context.run_id, context.attempt) != (receiver.run, receiver.attempt)
+        or context.can_effect is not False
+        or context.can_prepare is not False
+        or context.retry_accounting is not None
+    ):
+        raise recovery.RecoveryRefused("subject reconciliation lacks the exact live receiver")
+    result = observer.subject_settlement
+    if (
+        type(result) is not retry_cutover.SubjectSettlement
+        or (prior is not None and result is not prior)
+        or result.receiver != receiver
+        or result.boundary.digest() != boundary.digest()
+        or (observer.cutover, observer.generation, observer.lineage)
+        != (boundary.cutover, boundary.generation, boundary.minimum.lineage)
+        or not _now_before(observer.deadline)
+        or not _now_before(result.expires_at)
+        or time.monotonic() >= result.visit_deadline
+    ):
+        raise recovery.RecoveryRefused("exact subject reconciliation is unavailable or expired")
+    for frontier in (context.frontier, observer.frontier):
+        if type(frontier) is not dict:
+            raise recovery.RecoveryRefused("subject reconciliation frontier is malformed")
+        _pending_pairs(frontier)
+    previous = context.previous or {}
+    mirror = retry_cutover._subject_mirror(previous, boundary)
+    if (
+        result.spent_aliases
+        or mirror["reruns"]
+        or mirror["ordinary_subjects"]
+        or retry_cutover._subject_reservation(previous, boundary)
+        or any(
+            frontier.get("authority") is not False
+            or frontier.get("observation_only") is not True
+            or retry_cutover._subject_retention(context, frontier, receiver) != result.retained
+            for frontier in (context.frontier, observer.frontier)
+        )
+    ):
+        raise recovery.RecoveryRefused(
+            "subject reconciliation retains a denial or changed restriction"
+        )
+    return result
 
 
 def bind_scoped_claim(
@@ -555,6 +624,7 @@ def select(
     if policy not in (ProducerPolicy.CLEAN_ENROLLMENT, ProducerPolicy.SINGLE_ORIGINAL):
         return _unavailable(current, previous, floor, cutover, observations, policy)
     captured: list[retry_cutover.VerifiedPredecessorInterval] = []
+    limit, deadline = api.request_limit, api.deadline
     try:
         writer = _scope(api, current, cutover, implementation)
         if (
@@ -566,6 +636,11 @@ def select(
             raise recovery.RecoveryRefused("accounting selection lacks an exact live first attempt")
         record = _read_record(api, writer, cutover, branch)
         choice = _read_enrollment(api, writer, record, cutover)
+        observation_deadline = (
+            min(time.monotonic() + 180, deadline - 40)
+            if policy is ProducerPolicy.SINGLE_ORIGINAL and choice.subject is not None
+            else None
+        )
 
         def capture(result: retry_cutover.VerifiedPredecessorInterval) -> None:
             if len(captured) < 2:
@@ -589,6 +664,33 @@ def select(
         return _unavailable(current, previous, floor, cutover, observations, policy)
 
     disabled(context, policy, cutover.identity)
+    subject_settlement = None
+    if (
+        observation_deadline is not None
+        and type(choice.subject) is retry_cutover.SubjectAccounting
+        and _now_before(choice.deadline)
+        and _now_before(choice.subject.deadline)
+        and choice.subject.deadline <= choice.deadline
+    ):
+        meter = retry_routes.request_meter(api, authorization_deadline=observation_deadline)
+        api.request_limit = min(api.request_limit, limit - 32)
+        api.deadline = min(api.deadline, observation_deadline)
+        try:
+            subject_settlement = retry_cutover._settle_subject(
+                api,
+                current,
+                context,
+                cutover,
+                choice.enrollment,
+                writer,
+                choice.subject,
+                meter=meter,
+                branch=branch,
+                now=now,
+                observations=observations,
+            )
+        finally:
+            api.request_limit, api.deadline = limit, deadline
     observer = _ClaimObserver(
         writer,
         cutover.identity,
@@ -596,6 +698,9 @@ def select(
         choice.enrollment.lineage,
         choice.deadline,
         dict(context.frontier),
+        subject_settlement,
+        ref(context) if subject_settlement is not None else None,
+        os.getpid() if subject_settlement is not None else 0,
     )
     if policy is ProducerPolicy.SINGLE_ORIGINAL:
         if _now_before(choice.deadline) and (

@@ -240,6 +240,11 @@ class State:
     nonces: set[tuple[str, str]] = field(default_factory=set)
     generations: set[str] = field(default_factory=set)
     policy: Policy | None = None
+    scoped_intents: bool = False
+    intents: dict[core.RunScope, tuple[str, core.ClaimRequest, core.Checkpoint]] = field(
+        default_factory=dict
+    )
+    settled: set[core.RunScope] = field(default_factory=set)
 
     @property
     def tip(self) -> core.Checkpoint:
@@ -317,8 +322,33 @@ class State:
                 "enrollment is closed, conflicting or unapproved",
             )
             approvals[candidate.binding.digest] = candidate
+        elif kind == "intent":
+            req = request(row["request"])
+            scope = req.writer.scope
+            record = row["record"]
+            require(
+                self.scoped_intents
+                and row.keys() == {"kind", "request", "record", "at"}
+                and type(record) is str
+                and _IDENTITY.fullmatch(record)
+                and not (self.intents.keys() - self.settled)
+                and scope not in self.intents
+                and not self.spent.intersection(req.allowance_keys),
+                "scoped intent conflicts with an outstanding or spent allowance",
+            )
+            self.approved(req, datetime.fromisoformat(row["at"]))
+            self.intents[scope] = record, req, entry
         elif kind == "charge":
             req = request(row["request"])
+            if self.scoped_intents:
+                scope = req.writer.scope
+                intent = self.intents.get(scope)
+                require(
+                    intent is not None
+                    and intent[:2] == (row["record"], req)
+                    and scope not in self.settled,
+                    "scoped charge lacks its exact ordered intent",
+                )
             self.approved(req, datetime.fromisoformat(row["at"]))
             nonce = req.invocation, req.nonce
             require(
@@ -333,6 +363,18 @@ class State:
             self.scoped(scope)
             require(scope not in self.closed, "provider scope already closed")
             self.closed[scope] = core.CloseRecord(scope, entry)
+        elif kind == "settle":
+            scope = core.RunScope(**row["scope"])
+            close = self.closed.get(scope)
+            require(
+                self.scoped_intents
+                and scope in self.intents
+                and scope not in self.settled
+                and close is not None
+                and close.entry == core.Checkpoint(**row["close"]),
+                "settlement lacks its exact retired intent",
+            )
+            self.settled.add(scope)
         else:
             raise core.Refused("unknown ledger record")
         self.checkpoints.append(entry)

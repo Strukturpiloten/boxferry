@@ -17,6 +17,7 @@ from typing import Any, Concatenate
 from unittest.mock import patch
 
 import test_recovery as authored
+import test_retry_cutover as cutover
 from test_admission_job import (
     ROOT,
     SIDE,
@@ -29,7 +30,6 @@ from test_admission_job import (
     enrolled_files,
 )
 from test_dependencies import cargo_metadata, cargo_record
-from test_retry_cutover import CutoverTests
 
 from boxferry_ci import admission_job, fresh_binding, recovery
 from boxferry_ci import eligibility as core
@@ -37,7 +37,7 @@ from boxferry_ci import eligibility as core
 
 class AdmissionReceiptContextTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.lane = CutoverTests()
+        self.lane = cutover.CutoverTests()
         self.lane.setUp()
         self.api = self.lane.api
         self.api.repository = admission_job.REPOSITORY

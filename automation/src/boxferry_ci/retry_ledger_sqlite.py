@@ -37,6 +37,7 @@ class Placement:
     genesis: core.Checkpoint
     max_entries: int
     requires_intent: bool = False
+    scoped: bool = False
 
     def __post_init__(self) -> None:
         require(
@@ -48,7 +49,9 @@ class Placement:
             and self.repository_id > 0
             and type(self.max_entries) is int
             and self.max_entries > 0
-            and type(self.requires_intent) is bool,
+            and type(self.requires_intent) is bool
+            and type(self.scoped) is bool
+            and (not self.scoped or self.requires_intent),
             "invalid ledger placement",
         )
 
@@ -78,6 +81,9 @@ class ControllerAuthority:
     reservation: Callable[[core.RunScope], bool]
     recovery: Callable[[], bool]
     claim: Callable[[core.Admission, core.ClaimRequest], bool]
+    scoped_claim: Callable[[str, core.Admission, core.ClaimRequest], bool] | None = None
+    scoped_settlement: Callable[[core.CloseRecord], bool] | None = None
+    scoped_enrollment: Callable[[core.Admission], bool] | None = None
 
 
 def utc_now() -> datetime:
@@ -197,6 +203,8 @@ def origin(location: Placement) -> str:
     ]
     if location.requires_intent:
         fields.append("controller-intent")
+    if location.scoped:
+        fields.append("scoped-preclaim-v1")
     return encode(fields)
 
 
@@ -274,7 +282,11 @@ class Storage:
                 db.execute("SELECT value FROM origin LIMIT 2").fetchall() == [(value,)],
                 "ledger genesis differs",
             )
-        state = State(self.__location.repository_id, [self.__location.genesis])
+        state = State(
+            self.__location.repository_id,
+            [self.__location.genesis],
+            scoped_intents=self.__location.scoped,
+        )
         limit = self.__location.max_entries
         entries = journal.execute(
             "SELECT seq, digest, CASE WHEN length(body) <= ? THEN body END "
@@ -341,11 +353,37 @@ class Storage:
         )
 
     def claim(self, claim: core.ClaimRequest, meter: RequestMeter) -> core.ClaimAck:
+        require(not self.__location.scoped, "scoped claims require controller readback")
         require(type(claim) is core.ClaimRequest, "invalid claim type")
         entry = self._append({"kind": "charge", "request": asdict(claim)}, meter)
         meter.check_deadline()
         require(self.__clock() < claim.deadline, "claim reply arrived after expiry")
         return core.ClaimAck(claim, entry)
+
+    def scoped_intent(
+        self, record: str, claim: core.ClaimRequest, meter: RequestMeter
+    ) -> core.Checkpoint:
+        require(
+            self.__location.scoped and type(claim) is core.ClaimRequest,
+            "invalid scoped intent placement or request",
+        )
+        return self._append({"kind": "intent", "record": record, "request": asdict(claim)}, meter)
+
+    def scoped_debit(
+        self, record: str, claim: core.ClaimRequest, meter: RequestMeter
+    ) -> core.ChargeRecord:
+        require(
+            self.__location.scoped and type(claim) is core.ClaimRequest,
+            "invalid scoped debit placement or request",
+        )
+        entry = self._append({"kind": "charge", "record": record, "request": asdict(claim)}, meter)
+        return core.ChargeRecord(claim, entry)
+
+    def scoped_settle(self, close: core.CloseRecord, meter: RequestMeter) -> core.Checkpoint:
+        require(self.__location.scoped and type(close) is core.CloseRecord, "invalid scoped close")
+        return self._append(
+            {"kind": "settle", "scope": asdict(close.scope), "close": asdict(close.entry)}, meter
+        )
 
     def _authorize(self, value: dict[str, Any], state: State, now: datetime) -> datetime | None:
         authority = self.__authority
@@ -357,16 +395,40 @@ class Storage:
             approved = admission(json.loads(encode(value["admission"])))
             value["at"] = now
             allowed = authority.enrollment(approved)
+            if self.__location.scoped:
+                enrollment = authority.scoped_enrollment
+                require(
+                    allowed is True and enrollment is not None and enrollment(approved) is True,
+                    "protected scoped enrollment unavailable at ordering",
+                )
+                require(
+                    not state.spent.intersection(approved.binding.allowance_keys)
+                    and not (state.intents.keys() - state.settled),
+                    "scoped enrollment conflicts with an outstanding or spent allowance",
+                )
+                return min(approved.deadline, approved.leaf_expires_at)
         elif kind == "reserve":
             allowed = authority.reservation(core.RunScope(**value["scope"]))
         elif kind == "close":
             allowed = authority.closure(core.RunScope(**value["scope"]))
-        elif kind == "charge":
+        elif kind in {"intent", "charge"}:
             claim = request(json.loads(encode(value["request"])))
             approved = state.approved(claim, now)
             require(authority.claim(approved, claim) is True, "claim authority unavailable")
+            if self.__location.scoped:
+                scoped = authority.scoped_claim
+                require(
+                    scoped is not None and scoped(value["record"], approved, claim) is True,
+                    "protected scoped selection unavailable at ordering",
+                )
             value["at"] = now
             return min(claim.deadline, approved.leaf_expires_at)
+        elif kind == "settle":
+            settlement = authority.scoped_settlement
+            close = core.CloseRecord(
+                core.RunScope(**value["scope"]), core.Checkpoint(**value["close"])
+            )
+            allowed = settlement is not None and settlement(close) is True
         else:
             raise core.Refused("unknown ledger action")
         require(allowed is True, "controller authority unavailable at ordering")
@@ -395,10 +457,16 @@ class Storage:
                 live.add(core.RunScope(**value["scope"]))
             elif value["kind"] == "close":
                 live.discard(core.RunScope(**value["scope"]))
+            unsettled = state.intents.keys() - state.settled
+            if value["kind"] == "intent":
+                unsettled.add(core.RunScope(**value["request"]["writer"]["scope"]))
+            elif value["kind"] == "settle":
+                unsettled.discard(core.RunScope(**value["scope"]))
             body = encode(value)
             require(
                 len(body) <= MAX_RECORD_BYTES
-                and state.tip.sequence + 1 + len(live) <= self.__location.max_entries,
+                and state.tip.sequence + 1 + len(live) + len(unsettled)
+                <= self.__location.max_entries,
                 "storage capacity or reserved closure space exhausted",
             )
             previous = state.tip

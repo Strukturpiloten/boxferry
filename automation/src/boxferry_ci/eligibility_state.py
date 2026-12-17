@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ HISTORICAL_REPORT = "independently-evaluated-historical-hint"
 MAX_OBSERVATION_GAPS = 100
 MAX_PENDING = 100
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+SCOPED_RETAINED_OBSERVATION = "scoped_retained_observation"
 
 
 class EligibilityError(ValueError):
@@ -193,6 +195,118 @@ def admission_report_context(report: dict[str, Any]) -> str | None:
     ):
         raise EligibilityError("BoxFerry admission receipt has ambiguous evidence roles")
     return name
+
+
+def scoped_report_digest(report: dict[str, Any]) -> str:
+    try:
+        wire = json.dumps([report], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise EligibilityError("invalid scoped retained history report") from error
+    return hashlib.sha256(wire.encode()).hexdigest()
+
+
+def _observation_record(value: object, keys: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or type(value) is not dict or set(value) != set(keys.split()):
+        raise EligibilityError("invalid scoped retained observation record")
+    return value
+
+
+def _observation_id(value: object) -> bool:
+    return type(value) is int and 0 < value < 10**20
+
+
+def _observation_hash(value: object, length: int) -> bool:
+    return (
+        type(value) is str
+        and len(value) == length
+        and value != "0" * length
+        and re.fullmatch(r"[a-f0-9]+", value) is not None
+    )
+
+
+def decode_scoped_observation(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate inert S/R data entirely within the admitted reader's closure."""
+    raw = _observation_record(
+        payload.get(SCOPED_RETAINED_OBSERVATION),
+        "stage binding publisher observed_at preparation report",
+    )
+    bound = _observation_record(
+        raw["binding"],
+        "birth target record cutover generation lineage history "
+        "original_attempt pr_identity protection",
+    )
+    birth = _observation_record(
+        bound["birth"], "repository repository_id pr node ref head base tested run attempt"
+    )
+    publisher = _observation_record(
+        raw["publisher"],
+        "repository repository_id workflow workflow_id caller_sha implementation run attempt",
+    )
+    frontier = payload.get("recovery_frontier")
+    instant = utc(raw["observed_at"])
+    if not (
+        type(raw["stage"]) is str
+        and raw["stage"] in ("preparation", "historical")
+        and type(frontier) is dict
+        and frontier.get("authority") is False
+        and frontier.get("observation_only") is True
+        and birth["repository"]
+        == publisher["repository"]
+        == payload.get("repository")
+        == BOXFERRY_REPOSITORY
+        and all(_observation_id(birth[key]) for key in ("repository_id", "pr", "run", "attempt"))
+        and all(
+            _observation_id(publisher[key])
+            for key in ("repository_id", "workflow_id", "run", "attempt")
+        )
+        and publisher["repository_id"] == birth["repository_id"]
+        and publisher["workflow"] == WORKFLOW_PATH
+        and birth["pr"] < 2**31
+        and publisher["run"] > birth["run"]
+        and publisher["run"] == payload.get("run_id")
+        and birth["attempt"] == publisher["attempt"] == payload.get("run_attempt") == 1
+        and publisher["implementation"] == payload.get("implementation_revision")
+        and _observation_hash(publisher["implementation"], 40)
+        and publisher["caller_sha"] == bound["target"]
+        and bound["target"] not in (birth["head"], birth["base"], birth["tested"])
+        and _observation_hash(bound["target"], 40)
+        and all(_observation_hash(birth[key], 40) for key in ("tested", "base", "head"))
+        and all(_observation_hash(bound[key], 64) for key in bound.keys() - {"target", "birth"})
+        and type(birth["node"]) is str
+        and re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", birth["node"])
+        and type(birth["ref"]) is str
+        and re.fullmatch(r"[A-Za-z0-9._/-]{1,255}", birth["ref"])
+        and raw["observed_at"] == instant.isoformat()
+        and instant == utc(payload.get("observed_at"))
+    ):
+        raise EligibilityError("invalid scoped retained observation binding")
+    reports = payload.get("reports")
+    if raw["stage"] == "preparation":
+        if raw["preparation"] is not None or raw["report"] is not None or reports != {}:
+            raise EligibilityError("invalid scoped retained preparation role")
+        return raw
+    report = reports.get(birth["tested"]) if isinstance(reports, dict) else None
+    if not (
+        isinstance(reports, dict)
+        and len(reports) == 1
+        and isinstance(report, dict)
+        and _observation_hash(raw["preparation"], 64)
+        and _observation_hash(raw["report"], 64)
+        and raw["report"] == scoped_report_digest(report)
+        and report.get("status") == "pass"
+        and report.get("scope") == "pull_request"
+        and type(report.get("pull_request")) is int
+        and report["pull_request"] == birth["pr"]
+        and report.get("candidate_sha") == birth["tested"]
+        and report.get("base_sha") == birth["base"]
+        and report.get("source_head_sha") == birth["head"]
+        and report.get("evidence_kind") == HISTORICAL_REPORT
+        and report.get("protected_queue_required") is True
+        and admission_report_context(report)
+        == admission_status_name(publisher["implementation"], "pull_request", birth["pr"])
+    ):
+        raise EligibilityError("invalid scoped retained historical role")
+    return raw
 
 
 def validate_state(
@@ -482,4 +596,6 @@ def validate_state(
                 revision(entry.get(binding_name))
         if utc(entry.get("prepared_at")) > observed:
             raise EligibilityError("trusted recovery reservation is from the future")
+    if SCOPED_RETAINED_OBSERVATION in value:
+        decode_scoped_observation(value)
     return value

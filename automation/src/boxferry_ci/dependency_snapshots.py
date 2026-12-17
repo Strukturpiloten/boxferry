@@ -51,6 +51,37 @@ class Materialization:
     bytes_written: int
 
 
+class HistoricalSnapshotCache(SnapshotCache):
+    """Keep content for two reads of one graph, checking each fresh tree."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._inventories: dict[str, dict[str, tuple[str, str]]] = {}
+
+    def verify_inventory(self, head: str, tree: dict[str, Any], blobs: dict[str, str]) -> None:
+        # inventory_blobs has already checked that every selected row is
+        # unique, bounded, and one regular blob at its exact path.
+        current = {
+            entry["path"]: (entry["mode"], blobs[entry["path"]])
+            for entry in tree["tree"]
+            if entry["path"] in blobs
+        }
+        if self._inventories.setdefault(head, current) != current:
+            raise AcquisitionError("historical dependency snapshot inventory changed")
+
+    def get(self, sha: str) -> bytes | None:
+        data = super().get(sha)
+        if data is not None:
+            # Reuse the same digest verification as a newly downloaded blob.
+            self.put(sha, data)
+        return data
+
+    def clear(self) -> None:
+        self.contents.clear()
+        self.size = 0
+        self._inventories.clear()
+
+
 def _revision(value: str) -> None:
     if re.fullmatch(r"[a-f0-9]{40}", value) is None:
         raise AcquisitionError("candidate snapshot requires an exact immutable revision")
@@ -283,7 +314,10 @@ def materialize(
     )
     if repository == PRODUCER_REPOSITORY:
         extra += (LOCK_PATCH_PATH,)
-    blobs = inventory_blobs(read_json(f"git/trees/{head}?recursive=1"), extra_paths=extra)
+    tree = read_json(f"git/trees/{head}?recursive=1")
+    blobs = inventory_blobs(tree, extra_paths=extra)
+    if isinstance(cache, HistoricalSnapshotCache):
+        cache.verify_inventory(head, tree, blobs)
     operational.update(snapshot_paths(list(blobs)))
     operational.update(path for path in extra if path in blobs)
     pending: dict[str, bytes] = {}
