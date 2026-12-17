@@ -41,6 +41,11 @@ OLDER = "9" * 40
 WORKFLOW_ID = 406525455
 PROTECTED_INPUT = "https://private.example.invalid/?token=credential"
 COMPARE = f"/repos/{REPOSITORY}/compare/{OLDER}...{IMPLEMENTATION}"
+RESTORE_ANCESTRY_FIELDS = {
+    "shared_ancestry_elapsed_ms",
+    "repeated_shared_ancestry_successes",
+    "repeated_shared_ancestry_elapsed_ms",
+}
 
 
 class Provider(cutover_fixtures.CutoverAPI):
@@ -300,13 +305,23 @@ class RequestedCallbackCostTests(unittest.TestCase):
                 "retained_processing",
             },
         )
-        for row in cost.values():
+        for phase, row in cost.items():
             if row is not None:
-                self.assertEqual(set(row), {"elapsed_ms", "requests", "shared_ancestry_requests"})
+                fields = {"elapsed_ms", "requests", "shared_ancestry_requests"}
+                if phase == "history_restore":
+                    fields.update(RESTORE_ANCESTRY_FIELDS)
+                self.assertEqual(set(row), fields)
                 self.assertTrue(all(type(value) is int and value >= 0 for value in row.values()))
         self.assertEqual(
             cost["history_restore"],
-            {"elapsed_ms": 1250, "requests": 7, "shared_ancestry_requests": 1},
+            {
+                "elapsed_ms": 1250,
+                "requests": 7,
+                "shared_ancestry_requests": 1,
+                "shared_ancestry_elapsed_ms": 125,
+                "repeated_shared_ancestry_successes": 0,
+                "repeated_shared_ancestry_elapsed_ms": 0,
+            },
         )
         self.assertEqual(
             cost["post_identity_total"]["shared_ancestry_requests"],
@@ -467,9 +482,105 @@ class RequestedCallbackCostTests(unittest.TestCase):
                     "requests": int(charged),
                     "shared_ancestry_requests": int(charged),
                 }
-                self.assertEqual(row["history_restore"], expected)
+                self.assertEqual(
+                    row["history_restore"],
+                    dict(
+                        expected,
+                        shared_ancestry_elapsed_ms=125 if charged else 0,
+                        repeated_shared_ancestry_successes=0,
+                        repeated_shared_ancestry_elapsed_ms=0,
+                    ),
+                )
                 self.assertEqual(row["post_identity_total"], expected)
                 self.assertIsNone(core._ACTIVE_CALLBACK_COST.get())
+
+    def test_initial_restore_times_only_repeated_affirmative_ordered_pairs(self) -> None:
+        clock, stream = Clock(), io.StringIO()
+        affirmative = {"status": "ahead", "merge_base_commit": {"sha": OLDER}}
+        scenarios = iter(
+            (
+                (OLDER, IMPLEMENTATION, affirmative, 0.125),
+                (OLDER, IMPLEMENTATION, {"status": "behind"}, 0.125),
+                (IMPLEMENTATION, OLDER, {"status": "behind"}, 0.125),
+                (OLDER, IMPLEMENTATION, {"status": "ahead", "merge_base_commit": []}, 0.125),
+                (OLDER, IMPLEMENTATION, dict(affirmative, status="identical"), 0.125),
+                (OLDER, IMPLEMENTATION, affirmative, 0.250),
+                ("8" * 40, IMPLEMENTATION, affirmative, 0.125),
+                (OLDER, IMPLEMENTATION, affirmative, 0.125),
+                (OLDER, IMPLEMENTATION, affirmative, 0.125),
+            )
+        )
+
+        def transport(request: Request, timeout: float) -> io.BytesIO:
+            source, implementation, reply, seconds = next(scenarios)
+            self.assertTrue(request.full_url.endswith(f"/compare/{source}...{implementation}"))
+            clock.now += seconds
+            return io.BytesIO(json.dumps(reply).encode())
+
+        with (
+            patch.object(core, "time", clock),
+            patch.object(core, "build_opener") as opener,
+            redirect_stderr(stream),
+        ):
+            opener.return_value.open.side_effect = transport
+            client = core.GitHub(REPOSITORY, "fixture-token")
+            with core._requested_callback_cost(
+                client, "workflow_run", {"action": "requested"}
+            ) as phase:
+                with phase("history_restore"):
+                    self.assertTrue(core.source_ancestor(client, OLDER, IMPLEMENTATION))
+                    self.assertFalse(core.source_ancestor(client, OLDER, IMPLEMENTATION))
+                    self.assertFalse(core.source_ancestor(client, IMPLEMENTATION, OLDER))
+                    self.assertFalse(core.source_ancestor(client, OLDER, IMPLEMENTATION))
+                    # Preserve the existing proof rule. A distinct pair with
+                    # identical status is excluded from affirmative metrics.
+                    self.assertTrue(core.source_ancestor(client, OLDER, IMPLEMENTATION))
+                    self.assertTrue(core.source_ancestor(client, OLDER, IMPLEMENTATION))
+                    self.assertFalse(core.source_ancestor(client, "8" * 40, IMPLEMENTATION))
+                    with (
+                        self.assertRaises(core.ProofDeadline),
+                        client.proof_window(clock.now + 0.125),
+                    ):
+                        core.source_ancestor(client, OLDER, IMPLEMENTATION)
+                    self.assertTrue(core.source_ancestor(client, OLDER, OLDER))
+                with phase("history_reconcile"):
+                    self.assertTrue(core.source_ancestor(client, OLDER, IMPLEMENTATION))
+            self.assertEqual(opener.return_value.open.call_count, 9)
+            self.assertEqual(client.requests, 9)
+        (cost,) = [
+            json.loads(line.removeprefix(PREFIX))
+            for line in stream.getvalue().splitlines()
+            if line.startswith(PREFIX)
+        ]
+        self.assertEqual(
+            cost["history_restore"],
+            {
+                "elapsed_ms": 1125,
+                "requests": 8,
+                "shared_ancestry_requests": 8,
+                "shared_ancestry_elapsed_ms": 1125,
+                "repeated_shared_ancestry_successes": 1,
+                "repeated_shared_ancestry_elapsed_ms": 250,
+            },
+        )
+        self.assertTrue(RESTORE_ANCESTRY_FIELDS.isdisjoint(cost["history_reconcile"]))
+
+    def test_restore_pair_metric_failure_preserves_service_result(self) -> None:
+        for refuse in (False, True):
+            with (
+                self.subTest(refuse=refuse),
+                patch.object(
+                    core._RequestedCallbackCost,
+                    "record_restore_positive",
+                    side_effect=RuntimeError("fixture pair accounting unavailable"),
+                ) as broken,
+            ):
+                observed = self.visit("pull_request", measured=True, refuse=refuse)
+                control = self.visit("pull_request", measured=False, refuse=refuse)
+            broken.assert_called_once()
+            self.assert_service_parity(observed, control)
+            self.assertEqual(observed.costs, [])
+            self.assertEqual(observed.error is not None, refuse)
 
     def test_requested_retained_path_marks_reached_fenced_processing(self) -> None:
         candidate = core.Candidate(BASE, HEAD, 17, SOURCE, "renovate[bot]", "Bot", "pull_request")
