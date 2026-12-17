@@ -443,7 +443,8 @@ def local_bridge(
         advance=Bound(3, 0.6),
         sqlite_seconds=0.4,
     )
-    bounds = replace(bounds, scoped=scoped_bounds)
+    if controller.backend.limits != scoped.ORDINARY_LIMITS:
+        bounds = replace(bounds, scoped=scoped_bounds)
     ports = custody.ports
     scoped_bridge = bridge.ScopedLocalHostBridge(
         custody.place,

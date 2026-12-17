@@ -6,7 +6,7 @@ import hashlib
 import secrets
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -336,7 +336,9 @@ def _history(
     meter = retry_routes.request_meter(api, authorization_deadline=end)
     challenge = secrets.token_hex(32)
     try:
-        facts = port.read_current(birth, scope, stage, target, challenge, meter, end)
+        profile = api._retained_quote
+        with profile.port() if profile is not None else nullcontext():
+            facts = port.read_current(birth, scope, stage, target, challenge, meter, end)
     except OSError as error:
         raise recovery.AccountingPreclaimDeferred(
             "protected observation read unavailable"
@@ -548,7 +550,9 @@ def _earlier(
     meter = retry_routes.request_meter(api, authorization_deadline=end)
     challenge = secrets.token_hex(32)
     try:
-        confirmed = port.confirm_preparation(earlier, challenge, meter, end)
+        profile = api._retained_quote
+        with profile.port() if profile is not None else nullcontext():
+            confirmed = port.confirm_preparation(earlier, challenge, meter, end)
     except OSError as error:
         raise recovery.AccountingPreclaimDeferred(
             "protected preparation read unavailable"
@@ -838,6 +842,9 @@ def verify_historical(
         if receipt is None:
             if prior is None:
                 receipt, acquired = _discover_historical(api, birth, implementation, now)
+                profile = api._retained_quote
+                if profile is not None:
+                    profile.begin_recurring()
             else:
                 receipt = prior.receipt
         _require(

@@ -8,12 +8,13 @@ import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
@@ -32,6 +33,7 @@ from boxferry_ci import (
     retry_ledger_sqlite,
     retry_routes,
     retry_selection,
+    scoped_preparation,
     scoped_retry,
 )
 from boxferry_ci import eligibility as core
@@ -524,7 +526,11 @@ class ScopedServiceTests(unittest.TestCase):
         )
 
     def visit(
-        self, selected_retry: scoped_retry.ScopedRetry, writer_id: int = WRITER
+        self,
+        selected_retry: scoped_retry.ScopedRetry,
+        writer_id: int = WRITER,
+        *,
+        proof_cost: ledger.Cost = selected.PROOF_COST,
     ) -> tuple[dict, int]:
         client = core.GitHub(self.api.repository, "inert-scoped-service")
         self.service_client = client
@@ -570,7 +576,7 @@ class ScopedServiceTests(unittest.TestCase):
             selected_retry,
             selection=selection.ScopedSubjectSelection(
                 controller,
-                proof_cost=selected.PROOF_COST,
+                proof_cost=proof_cost,
                 bridge=active,
             ),
         )
@@ -917,6 +923,36 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(self.pending, [])
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    def test_direct_cold_retained_dispatch_requires_verified_reader(self) -> None:
+        chosen, controller = self.setup_subject(retained=True)
+        authority = Mock(spec=scoped_preparation.PreparationAuthority)
+        chosen = replace(
+            chosen,
+            retained=scoped_retry.RetainedObservation(
+                authority,
+                replace(controller.writer.scope, run=WRITER - 10),
+                selection.RETAINED_LIMITS.before_claim,
+                ledger.Cost(1, 1),
+            ),
+        )
+        client = core.GitHub(self.api.repository, "fixture")
+        context = recovery.ServiceContext(None, {}, CREATED, WRITER, 1, False, False)
+        before = len(self.requests_seen)
+        with (
+            patch.object(recovery, "scoped_reader_closure") as closure,
+            patch.object(chosen.selection, "issue_for_route") as issue,
+            self.assertRaisesRegex(
+                recovery.RecoveryRefused, "cold retained source has not been verified"
+            ),
+        ):
+            chosen.dispatch_retained(client, context, C, CREATED, {}, self.fail)
+        closure.assert_not_called()
+        issue.assert_not_called()
+        self.assertEqual(authority.mock_calls, [])
+        self.assertEqual((client.requests, len(self.requests_seen)), (0, before))
+        self.assertEqual((self.auth_reads, self.writes, self.pending, self.debits), (0, [], [], []))
+        self.assertNotIn(RAW_POST, self.api.posts)
+
     def install_sqlite_host(
         self,
         fixture: selected.FixtureController,
@@ -942,13 +978,13 @@ class ScopedServiceTests(unittest.TestCase):
         expected = [canonical + f"git/trees/{C}?recursive=1"] + [
             canonical + f"contents/{path}?ref={C}" for path in recovery.SCOPED_READER_CLOSURE
         ]
-        self.assertEqual(len(expected), 11)
+        self.assertEqual(len(expected), 12)
         for label, missing in (("one-short", 1), ("exact-fit", 0), ("fresh-visit", 0)):
             with self.subTest(label=label):
                 client = core.GitHub(self.api.repository, "fixture")
                 receipt_ceiling = client.request_limit - core.RECEIPT_SERVICE_REQUESTS
                 self.assertEqual(receipt_ceiling, 468)
-                client.requests = receipt_ceiling - len(expected) + missing
+                client.requests = receipt_ceiling - len(expected) + missing - (0 if missing else 1)
                 first = len(self.requests_seen)
                 before = client.requests
                 if missing:
@@ -959,7 +995,12 @@ class ScopedServiceTests(unittest.TestCase):
                     self.assertEqual(client.requests, before)
                     self.assertEqual(self.requests_seen[first:], [])
                 else:
-                    recovery.scoped_reader_closure(client, C)
+                    # An existing retained cache must not stand in for the
+                    # dedicated fresh source inventory.
+                    with core._retained_immutable_scope(client, True):
+                        core.immutable_tree(client, C)
+                        first = len(self.requests_seen)
+                        recovery.scoped_reader_closure(client, C)
                     self.assertEqual(client.requests, receipt_ceiling)
                     self.assertEqual(
                         self.requests_seen[first:], [("GET", path, 200) for path in expected]
@@ -1004,9 +1045,15 @@ class ScopedServiceTests(unittest.TestCase):
                 )
 
     def test_scoped_service_refuses_coherent_wrong_bridge_before_restoration(self) -> None:
+        self.check_scoped_service_source_substitution("retry_ledger_scoped_bridge.py")
+
+    def test_scoped_service_refuses_coherent_wrong_quote_before_restoration(self) -> None:
+        self.check_scoped_service_source_substitution("retained_quote.py")
+
+    def check_scoped_service_source_substitution(self, name: str) -> None:
         chosen, _ = self.setup_subject(retained=False)
-        bridge_path = "automation/src/boxferry_ci/retry_ledger_scoped_bridge.py"
-        self.api.files(C, {**self.source_bytes, bridge_path: b"# Different bridge source\n"})
+        path = f"automation/src/boxferry_ci/{name}"
+        self.api.files(C, {**self.source_bytes, path: b"# Different scoped source\n"})
         client = core.GitHub(self.api.repository, "fixture")
         first = len(self.requests_seen)
         before_posts = list(self.api.posts)
@@ -1045,7 +1092,7 @@ class ScopedServiceTests(unittest.TestCase):
                     *(
                         f"contents/{path}?ref={C}"
                         for path in recovery.SCOPED_READER_CLOSURE[
-                            : recovery.SCOPED_READER_CLOSURE.index(bridge_path) + 1
+                            : recovery.SCOPED_READER_CLOSURE.index(path) + 1
                         ]
                     ),
                 )
@@ -1101,7 +1148,7 @@ class ScopedServiceTests(unittest.TestCase):
             )
         first_tree_get = f"/repos/{self.api.repository}/git/trees/{C}?recursive=1"
         self.assertEqual(
-            self.visit_requests[3:14],
+            self.visit_requests[3 : 4 + len(recovery.SCOPED_READER_CLOSURE)],
             [("GET", first_tree_get, 200)]
             + [("GET", f"{prefix}{path}?ref={C}", 200) for path in recovery.SCOPED_READER_CLOSURE],
         )
@@ -1113,6 +1160,295 @@ class ScopedServiceTests(unittest.TestCase):
         for phase, hops in expected.items():
             counts = {row["requests"] for row in self.phase_trace if row["phase"] == phase}
             self.assertEqual(counts, {hops}, phase)
+
+    def _ordinary_reservation(
+        self,
+    ) -> tuple[scoped_retry.ScopedRetry, selected.FixtureController]:
+        chosen, controller = self.setup_subject(retained=False)
+        controller.backend.limits = selection.ORDINARY_LIMITS
+        return chosen, controller
+
+    def _visit_at_ordinary_quote(self, chosen: scoped_retry.ScopedRetry, q: int) -> dict:
+        quote = bridge.ScopedLocalHostBridge.admission_quote
+
+        def paid_quote(
+            host: bridge.ScopedLocalHostBridge,
+            grant: selection.ScopedSubjectGrant,
+            proof: retry_routes.RouteProof,
+        ) -> selection.ScopedAdmissionQuote:
+            client = self.service_client
+            assert client is not None
+            before = len(self.requests_seen)
+            extra = q - client.requests
+            self.assertGreaterEqual(extra, 0)
+            for _ in range(extra):
+                client.get("")
+            self.assertEqual(len(self.requests_seen) - before, extra)
+            self.assertEqual((client.requests, client.request_limit), (q, 468))
+            with self.assertRaisesRegex(ledger.Refused, "cannot price a retained route"):
+                quote(host, replace(grant, route=ledger.Route.RETAINED_ORIGINAL), proof)
+            self.assertEqual(client.requests, q)
+            value = quote(host, grant, proof)
+            self.assertEqual(value.setup, ledger.Cost(13, 14))
+            self.assertEqual(value.before_claim, ledger.Cost(181, 87.5))
+            return value
+
+        with patch.object(bridge.ScopedLocalHostBridge, "admission_quote", paid_quote):
+            state, _ = self.visit(chosen)
+        return state
+
+    def test_ordinary_reservation_admits_paid_q274_with_original_tail(self) -> None:
+        chosen, controller = self._ordinary_reservation()
+        state = self._visit_at_ordinary_quote(chosen, 274)
+        self.assertEqual(self.writes, ["admit", "intent", "charge"], state["infrastructure_errors"])
+        self.assertEqual(self.auth_reads, 1)
+        self.assertEqual(
+            self.hops, [("admit", 3), ("intent", 9), ("debit", 9), ("witness", 3), ("witness", 3)]
+        )
+        self.assertEqual(len(self.debits), 1)
+        self.assertEqual(self.api.posts.count(RAW_POST), 1)
+        self.assertFalse(state["recovery_frontier"]["authority"])
+        assert controller.record is not None
+        self.assertEqual(
+            controller.record.routes, (ledger.Route.ORDINARY, ledger.Route.RETAINED_ORIGINAL)
+        )
+        assert self.service_client is not None
+        self.assertIsNone(self.service_client._ordinary_objects)
+
+    def test_ordinary_reservation_refuses_paid_q275_before_entering_host(self) -> None:
+        chosen, _ = self._ordinary_reservation()
+        state = self._visit_at_ordinary_quote(chosen, 275)
+        self.assertIn(
+            "accounting cannot leave the receipt service reserve for enrollment and claim",
+            " ".join(state["infrastructure_errors"]),
+        )
+        self.assertEqual((self.auth_reads, self.writes, self.pending, self.debits), (0, [], [], []))
+        self.assertNotIn(RAW_POST, self.api.posts)
+        self.assertFalse(any(row["phase"] == "protected_admission" for row in self.phase_trace))
+
+    def test_ordinary_reservation_host_rejects_copied_reentrant_and_wrong_meter(self) -> None:
+        chosen, _ = self._ordinary_reservation()
+        host = bridge.ScopedLocalHostBridge.host
+        reentrant_refusals: list[int] = []
+
+        def guarded(
+            adapter: bridge.ScopedLocalHostBridge,
+            grant: selection.ScopedSubjectGrant,
+            proof: retry_routes.RouteProof,
+            deadline: float,
+            meter: retry_routes.RequestMeter,
+        ) -> bridge.InitiatingScopedClaimHost | None:
+            client = self.service_client
+            assert client is not None
+            before = client.requests
+            with self.assertRaisesRegex(
+                subject.Refused, "requires the verified live admission scope"
+            ):
+                copy_context().run(host, adapter, grant, proof, deadline, meter)
+            with self.assertRaisesRegex(subject.Refused, "host meter changed"):
+                host(adapter, grant, proof, deadline, replace(meter))
+            with self.assertRaisesRegex(ledger.Refused, "cannot price a retained route"):
+                host(
+                    adapter,
+                    replace(grant, route=ledger.Route.RETAINED_ORIGINAL),
+                    proof,
+                    deadline,
+                    meter,
+                )
+            self.assertEqual((client.requests, self.auth_reads, self.writes), (before, 0, []))
+
+            approve = adapter._auth
+
+            def reenter(
+                challenge: str, approval_meter: retry_routes.RequestMeter
+            ) -> bridge.ApprovedSelection | None:
+                start = client.requests
+                with self.assertRaisesRegex(subject.Refused, "host already attempted"):
+                    host(adapter, grant, proof, deadline, meter)
+                self.assertEqual(client.requests, start)
+                reentrant_refusals.append(start)
+                return approve(challenge, approval_meter)
+
+            with patch.object(adapter, "_auth", side_effect=reenter):
+                admitted = host(adapter, grant, proof, deadline, meter)
+            after = client.requests
+            with self.assertRaisesRegex(subject.Refused, "host already attempted"):
+                host(adapter, grant, proof, deadline, meter)
+            self.assertEqual(client.requests, after)
+            return admitted
+
+        with patch.object(bridge.ScopedLocalHostBridge, "host", guarded):
+            state = self._visit_at_ordinary_quote(chosen, 274)
+        self.assertEqual(len(reentrant_refusals), 1)
+        self.assertEqual(self.auth_reads, 1)
+        self.assertEqual(self.writes, ["admit", "intent", "charge"], state["infrastructure_errors"])
+        self.assertEqual((len(self.debits), self.api.posts.count(RAW_POST)), (1, 1))
+
+    def _assert_ordinary_proof_cost_refused(
+        self, cost: ledger.Cost, *, paid_at_issue: int | None = None
+    ) -> None:
+        chosen, controller = self._ordinary_reservation()
+        assert controller.record is not None
+        routes = controller.record.routes
+        issue = selection.ScopedSubjectSelection.issue_for_route
+        requests_at_issue: list[int] = []
+
+        def observed_issue(
+            selector: selection.ScopedSubjectSelection,
+            birth: subject.Subject,
+            route: ledger.Route,
+            live_base: str,
+            meter: retry_routes.RequestMeter,
+            *,
+            context: recovery.ServiceContext,
+        ) -> selection.ScopedSubjectGrant:
+            client = self.service_client
+            assert client is not None
+            if paid_at_issue is not None:
+                before = len(self.requests_seen)
+                extra = paid_at_issue - client.requests
+                self.assertGreater(extra, 0)
+                for _ in range(extra):
+                    client.get("")
+                self.assertEqual(len(self.requests_seen) - before, extra)
+                self.assertEqual(client.requests, paid_at_issue)
+            requests_at_issue.append(client.requests)
+            try:
+                return issue(selector, birth, route, live_base, meter, context=context)
+            finally:
+                self.assertIsNone(selector._grant)
+                self.assertFalse(selector._issued)
+
+        with (
+            patch.object(selection.ScopedSubjectSelection, "issue_for_route", observed_issue),
+            patch.object(
+                bridge.ScopedLocalHostBridge,
+                "admission_quote",
+                autospec=True,
+                side_effect=bridge.ScopedLocalHostBridge.admission_quote,
+            ) as quote,
+        ):
+            state, _ = self.visit(chosen, proof_cost=cost)
+
+        (at_issue,) = requests_at_issue
+        if paid_at_issue is not None:
+            self.assertEqual(at_issue, paid_at_issue)
+        self.assertIn(
+            "ordinary reservation requires exactly two protected proof requests",
+            " ".join(state["infrastructure_errors"]),
+        )
+        self.assertEqual(controller.record.routes, routes)
+        self.assertEqual(routes, (ledger.Route.ORDINARY, ledger.Route.RETAINED_ORIGINAL))
+        quote.assert_not_called()
+        self.assertFalse(
+            {"protected_record", "protected_subject", "protected_admission"}
+            & {row["phase"] for row in self.phase_trace}
+        )
+        self.assertEqual((self.auth_reads, self.writes, self.pending, self.debits), (0, [], [], []))
+        self.assertEqual(self.hops, [])
+        self.assertEqual(state["recovery_frontier"]["pending"], [])
+        self.assertNotIn(RAW_POST, self.api.posts)
+        self.assertEqual(self.send_hops, [])
+
+    def test_ordinary_reservation_refuses_oversized_proof_cost_at_paid_q274(self) -> None:
+        self._assert_ordinary_proof_cost_refused(ledger.Cost(154, 1), paid_at_issue=274)
+
+    def test_ordinary_reservation_refuses_undersized_proof_cost_before_issue(self) -> None:
+        self._assert_ordinary_proof_cost_refused(ledger.Cost(1, 1))
+
+    def test_ordinary_reservation_protected_overhop_is_terminal_even_if_caught(self) -> None:
+        chosen, controller = self._ordinary_reservation()
+        original = controller.read_record
+        counts: list[tuple[int, int]] = []
+
+        def extra(
+            birth: subject.Subject, meter: retry_routes.RequestMeter, deadline: float
+        ) -> selection.ScopedSubjectRecord | None:
+            client = self.service_client
+            assert client is not None
+            before = client.requests
+            result = original(birth, meter, deadline)
+            with self.assertRaisesRegex(subject.Refused, "exceeded its one-hop read"):
+                meter.charge()
+            counts.append((before, client.requests))
+            return result
+
+        with (
+            patch.object(controller, "read_record", side_effect=extra),
+            patch.object(bridge.ScopedLocalHostBridge, "admission_quote") as quote,
+        ):
+            state, _ = self.visit(chosen)
+        self.assertEqual([after - before for before, after in counts], [1])
+        self.assertIn("lacks one exact paid read", " ".join(state["infrastructure_errors"]))
+        quote.assert_not_called()
+        self.assertEqual((self.auth_reads, self.writes, self.debits), (0, [], []))
+
+    def test_ordinary_reservation_refuses_missing_common_source_evidence(self) -> None:
+        chosen, _ = self._ordinary_reservation()
+        with (
+            patch.object(recovery, "reader_closure", return_value=None),
+            patch.object(bridge.ScopedLocalHostBridge, "admission_quote") as quote,
+        ):
+            state, _ = self.visit(chosen)
+        self.assertIn(
+            "ordinary reservation requires the exact same-visit scoped and common readers",
+            " ".join(state["infrastructure_errors"]),
+        )
+        quote.assert_not_called()
+        self.assertEqual((self.auth_reads, self.writes, self.debits), (0, [], []))
+
+    def test_ordinary_reservation_admission_echo_drift_refuses_before_claim(self) -> None:
+        chosen, _ = self._ordinary_reservation()
+        admit = bridge._LiveHost.admit
+
+        def drift(
+            host: bridge._LiveHost, proof: retry_routes.RouteProof, meter: retry_routes.RequestMeter
+        ) -> retry_routes.QualifiedAdmission:
+            verdict = admit(host, proof, meter)
+            return replace(
+                verdict, limits=replace(verdict.limits, after_claim=ledger.Cost(164, 68.5))
+            )
+
+        with patch.object(bridge._LiveHost, "admit", drift):
+            state = self._visit_at_ordinary_quote(chosen, 274)
+        self.assertIn(
+            "independent scoped admission changed", " ".join(state["infrastructure_errors"])
+        )
+        self.assertEqual(
+            (self.auth_reads, self.writes, self.pending, self.debits), (1, ["admit"], [], [])
+        )
+        self.assertNotIn(RAW_POST, self.api.posts)
+
+    def test_ordinary_reservation_caps_redirect_during_final_protected_reads(self) -> None:
+        chosen, controller = self._ordinary_reservation()
+        read = controller.read_record
+        reached: list[int] = []
+
+        def redirect(
+            birth: subject.Subject, meter: retry_routes.RequestMeter, deadline: float
+        ) -> selection.ScopedSubjectRecord | None:
+            if self.debits:
+                client = self.service_client
+                assert client is not None
+                while client.requests < client.request_limit - 1:
+                    client.get("")
+                before = len(self.requests_seen)
+                try:
+                    client.artifact(10218)
+                finally:
+                    self.assertEqual(len(self.requests_seen) - before, 1)
+                    self.assertEqual(client.requests, client.request_limit)
+                    reached.append(client.requests)
+            return read(birth, meter, deadline)
+
+        with patch.object(controller, "read_record", side_effect=redirect):
+            state = self._visit_at_ordinary_quote(chosen, 274)
+        self.assertEqual(reached, [463])
+        self.assertEqual((len(self.debits), self.writes), (1, ["admit", "intent", "charge"]))
+        self.assertEqual(self.hops[-1], ("witness", 3))
+        self.assertEqual(self.hops.count(("witness", 3)), 1)
+        self.assertNotIn(RAW_POST, self.api.posts)
+        self.assertIn("request/time budget exhausted", " ".join(state["infrastructure_errors"]))
 
     def test_intent_refusal_keeps_mirror_and_never_reaches_ledger_claim(self) -> None:
         chosen, _ = self.setup_subject(retained=False)

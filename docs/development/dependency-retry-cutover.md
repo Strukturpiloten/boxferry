@@ -1,6 +1,6 @@
 # Protected dependency retry cutover
 
-Dependency evaluation, successful whole-run receipts and permission to request a retry have separate proofs. A source change with incomplete effect history keeps retries and rebase handoffs suspended. Releasing a consumer pin does not authorize an old or uncertain target.
+Dependency evaluation, successful whole-run receipts and permission to request a retry have separate proofs. The global cutover suspends retries and rebase handoffs after a source change with incomplete effect history. Releasing a consumer pin does not authorize an old or uncertain target.
 
 ## Ordinary same-base retry
 
@@ -14,9 +14,35 @@ Retained-graph and retained-original retries publish the historical report under
 
 The hosted ordinary wait includes the scope and repository reads. A fresh-binding wait starts after initial source admission and includes the final source confirmation for a passing receipt. The client clamps socket timeouts and rejects proof after the deadline, including after a body read, JSON or archive decoding and cached proof lookup. These limits prevent late results from authorizing effects or passing a waiter. A body read can still return after the deadline because the socket timeout bounds blocking operations, and JSON and archive decoding run to completion. The enclosing workflow retains its own runtime limit.
 
+## Proposed retry for one BoxFerry PR
+
+The installed producer still selects legacy behavior and has no installed protected owner for this route.
+The global version-2 cutover below reconciles the registered workflow's writer history.
+The per-subject route keeps global retry and preparation authority off and qualifies one exact first attempt.
+It is limited to a same-repository Renovate PR that changes only `Cargo.lock`.
+The original PR and ref must originate under the reviewed routing, with no inherited subject association.
+
+Protected source must select the route. An independent owner must authenticate the current subject, both event routes, the exact sending run, attempt, job and invocation, and the ledger lineage, admission generation and lease.
+The PR and merge-group waiters both use the rendered job name `BoxFerry dependency admission v2 / Exact dependency receipt v2`.
+The PR status uses `boxferry admission v2/pr/<reader SHA>/<PR>` and the queue status uses `boxferry admission v2/queue/<reader SHA>`.
+The job name alone cannot establish either status role.
+
+- **Ordinary.** While the original tested base and graph remain current, the first attempt must have failed solely on the age hold. A later completed service receipt for that same graph and reader can establish readiness after unrelated scans omit the PR. The sending listener still re-evaluates the graph and verifies the original failure.
+- **Retained original.** After protected main advances, the original tested commit, base and PR head remain the retry target. The newer base supplies the current ancestry and protection checks. The retry requires separately authenticated completed preparation, visible bypass evidence and a historical receipt for the original graph under the original PR status. That receipt marks the fresh protected queue checks as required.
+
+Both routes share one failed-jobs allowance across the original run, tested commit and exact PR and source pair. The sending job must durably charge all those keys together through the protected owner and verify the charge independently before it can send once.
+A committed charge stays spent if its reply is lost. An unresolved reply keeps the affected allowance fenced. Verified closure can settle an exact pending writer only with complete sender coverage.
+A gap in sender or history coverage blocks the route. An older unresolved effect can remain fenced for other subjects only if independent evidence proves that it cannot reach this one. Overlapping spends, denials, label or ref restrictions and shared caps still block it.
+A passing original can proceed through normal queue admission. The fresh combined queue candidate still needs its own queue-role receipt and a complete protected validation.
+
+The route remains proposed under [ADR 0106](../decisions/0106-durable-dependency-retry-accounting.md).
+Offline controls establish local behavior. Activation requires an approved protected owner, independently verified durable custody and writer isolation, and proof that the cold route fits the existing limits.
+A separately authorized hosted rehearsal with outbound effects disabled must show real pending-run replacement, complete sender coverage and no possible unrecorded charge or action.
+Hosted acceptance also needs unattended receipt reuse after intervening visits, a genuine post-maturity retry and a separate green protected queue run.
+
 ## Activation and continuity
 
-Coordinate publication to `automation-v1` before an ordinary immutable consumer pin update can land. The pin move alone can suspend previously healthy automatic retries by placing the listener in observation-only mode. This occurs before and independently of protected record activation. Review the producer distribution, previous authority and existing registration, privileged caller and tool changes, and preserved history before changing the writer. Existing normal checks remain in force. A green check from proposed CI alone does not establish that the previously trusted writer accepted its successor.
+For the global version-2 cutover, coordinate publication to `automation-v1` before an ordinary immutable consumer pin update can land. The pin move alone can suspend previously healthy automatic retries by placing the listener in observation-only mode. This occurs before and independently of protected record activation. Review the producer distribution, previous authority and existing registration, privileged caller and tool changes, and preserved history before changing the writer. Existing normal checks remain in force. A green check from proposed CI alone does not establish that the previously trusted writer accepted its successor.
 
 1. Through normal protected admission, move the default-branch listener, current-base admission authority and immutable reader to the same reviewed source in one protected freeze change. Keep the existing workflow registration. Freeze legacy effect writers and verify the exact merge and observation run. Confirm the full caller catalog and absence of additional writers. Verify that old reruns use higher attempt numbers and that the audited old sources refuse them before spending. Inherited historical effects and uncertainty remain accounted for. The existing job keeps its declared permissions. The no-record observer can publish eligibility statuses and upload its checkpoint but does not permit retries or rebase handoffs. An older pinned reader requires a receipt under its own authority or a fresh ordinary run.
 2. After verifying the observation under the real listener token, admit the immutable version-2 `.github/dependency-eligibility-cutover.json` as a separate protected change. Along with repository and workflow IDs, it records the mode, exact freeze PR and SHA, the observer source, bounded lists of reviewed `writer_contracts` and `workflow_catalogs` fingerprints, the exact anchor and inherited denials. The writer fingerprint covers the complete canonical writer Python package, locked Python toolchain inputs, setup action and called writer workflow. The consumer catalog fingerprints every workflow and normalizes only the authorized listener pin slots. Include any coherently changed catalogs in the record before admission. The anchor identifies the run, run number, source, caller head and SHA-256 of its live state archive. Include independently verified ordinary spends and terminal recovery reservations from earlier history. Terminal entries lacking a PR number deny their whole known source head, and legacy label uncertainty can deny later label requests more broadly.

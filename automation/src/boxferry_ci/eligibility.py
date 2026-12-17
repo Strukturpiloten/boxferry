@@ -31,7 +31,7 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from .fresh_binding import Binding
     from .operational import SnapshotCache
     from .recovery import ServiceContext
+    from .retained_quote import ColdProof
     from .scoped_retry import ScopedRetry
 
 ADMISSION_READER_CONTRACT = 2
@@ -108,6 +109,7 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_STATE_BYTES = 2 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_SCHEDULED_PRS = 20
+_RETAINED_ADMISSION_DIAGNOSTIC = "retained proof deferred: no admission issued"
 _SCHEDULED_OPEN_PR_QUERY = (
     "query($owner:String!,$name:String!,$first:Int!,$after:String){"
     "repository(owner:$owner,name:$name){nameWithOwner "
@@ -575,9 +577,12 @@ PROOF_TIMEOUTS = (ProofDeadline, ClippedSocketTimeout)
 class ScheduledBudgetDeferred(Exception):
     """A scheduling limit, with any validated observations from this work."""
 
-    def __init__(self, state: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, state: dict[str, Any] | None = None, *, diagnostic: str | None = None
+    ) -> None:
         super().__init__("scheduled eligibility budget exhausted")
         self.state = state
+        self.diagnostic = diagnostic
 
 
 @dataclass
@@ -603,6 +608,14 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 @dataclass
+class _OrdinaryAncestry:
+    """The two exact P→O and H→O facts from a successful ordinary bracket."""
+
+    original: Candidate
+    verified: bool = False
+
+
+@dataclass
 class _OrdinaryObjects:
     """Bounded positive Git objects scoped to one selected producer visit."""
 
@@ -611,6 +624,10 @@ class _OrdinaryObjects:
     bodies: dict[tuple[str, str, str], bytes] = field(default_factory=dict)
     effect_floors: dict[tuple[str, str], datetime] = field(default_factory=dict)
     body_bytes: int = 0
+    materialize_base_for: Candidate | None = None
+    selected_original: Candidate | None = None
+    verified_scoped_reader: str | None = None
+    ancestry: _OrdinaryAncestry | None = None
 
 
 @contextmanager
@@ -623,8 +640,59 @@ def _ordinary_immutable_scope(api: GitHub, enabled: bool) -> Generator[None]:
         api._ordinary_objects = previous
 
 
+@contextmanager
+def _ordinary_ancestry_scope(api: GitHub, number: int) -> Generator[None]:
+    objects = api._ordinary_objects
+    original = None if objects is None else objects.selected_original
+    if (
+        objects is None
+        or api.repository != PRODUCER_REPOSITORY
+        or original is None
+        or original.number != number
+    ):
+        yield
+        return
+    objects.ancestry = _OrdinaryAncestry(original)
+    try:
+        yield
+    finally:
+        objects.ancestry = None
+
+
+@dataclass
+class _RetainedObjects:
+    """Bounded positive Git objects for one selected retained visit."""
+
+    trees: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    recheck: set[tuple[str, str]] = field(default_factory=set)
+    entries: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
+    bodies: dict[tuple[str, str, str, str], bytes] = field(default_factory=dict)
+    effect_floors: dict[tuple[str, str], datetime] = field(default_factory=dict)
+    body_bytes: int = 0
+
+
+@contextmanager
+def _retained_immutable_scope(api: GitHub, enabled: bool) -> Generator[None]:
+    previous = api._retained_objects
+    api._retained_objects = _RetainedObjects() if enabled else None
+    try:
+        yield
+    finally:
+        api._retained_objects = previous
+
+
+def _refresh_retained_immutable_inventory(api: GitHub) -> None:
+    """Require new pinned inventories for the final proof while retaining verified bytes."""
+    cache = api._retained_objects
+    if cache is not None:
+        cache.recheck = set(cache.trees)
+        cache.entries.clear()
+
+
 def immutable_tree(api: GitHub, head: str, *, canonical: bool = False) -> dict[str, Any]:
     """Retain a complete exact tree while leaving interpretation to each consumer."""
+    if api._retained_objects is not None:
+        return _retained_immutable_tree(api, head)
     cache = api._ordinary_objects
     repository = PRODUCER_REPOSITORY if canonical else api.repository
     route = f"git/trees/{head}?recursive=1"
@@ -676,6 +744,71 @@ def immutable_tree(api: GitHub, head: str, *, canonical: bool = False) -> dict[s
     api.check_deadline()
     if len(cache.trees) < 8 and len(cache.entries) + len(entries) <= 30_000:
         cache.trees[(repository, head)] = deepcopy(result)
+        cache.entries.update(
+            ((repository, head, path), identity) for path, identity in entries.items()
+        )
+    return result
+
+
+def _retained_immutable_tree(api: GitHub, head: str) -> dict[str, Any]:
+    """Retain a complete exact tree while leaving interpretation to each consumer."""
+    cache = api._retained_objects
+    repository = api.repository
+    route = f"git/trees/{head}?recursive=1"
+    tree_key = repository, head
+    cached = None
+    if cache is not None:
+        revision(head)
+        api.check_scheduled_work()
+        api.check_deadline()
+        cached = cache.trees.get(tree_key)
+        if cached is not None and tree_key not in cache.recheck:
+            result = deepcopy(cached)
+            api.check_scheduled_work()
+            api.check_deadline()
+            return result
+    tree = api.get(route)
+    if not isinstance(tree, dict):
+        raise EligibilityError("immutable tree response is not an object")
+    if cache is None:
+        return tree
+    rows = tree.get("tree")
+    if tree.get("truncated") is not False or not isinstance(rows, list) or len(rows) > 20_000:
+        raise EligibilityError("immutable tree is incomplete or exceeds its bound")
+    entries: dict[str, tuple[str, str]] = {}
+    normalized = []
+    kinds = {
+        "100644": "blob",
+        "100755": "blob",
+        "120000": "blob",
+        "040000": "tree",
+        "160000": "commit",
+    }
+    for row in rows:
+        path = row.get("path") if isinstance(row, dict) else None
+        if (
+            not isinstance(path, str)
+            or not 1 <= len(path) <= 4096
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or "\0" in path
+            or path in entries
+        ):
+            raise EligibilityError("immutable tree path is malformed or repeated")
+        mode, kind = row.get("mode"), row.get("type")
+        if not isinstance(mode, str) or mode not in kinds or kind != kinds[mode]:
+            raise EligibilityError("immutable tree mode and object kind disagree")
+        blob = revision(row.get("sha"))
+        entries[path] = mode, blob
+        normalized.append({"path": path, "mode": mode, "type": kind, "sha": blob})
+    normalized.sort(key=lambda row: row["path"])
+    result = {"truncated": False, "tree": normalized}
+    if cached is not None and result != cached:
+        raise EligibilityError("retained immutable tree changed at the same revision")
+    api.check_scheduled_work()
+    api.check_deadline()
+    if (cached is not None or len(cache.trees) < 8) and len(cache.entries) + len(entries) <= 30_000:
+        cache.trees[tree_key] = deepcopy(result)
+        cache.recheck.discard(tree_key)
         cache.entries.update(
             ((repository, head, path), identity) for path, identity in entries.items()
         )
@@ -735,6 +868,9 @@ class GitHub:
         self._admission_receipt_bases: dict[tuple[str, str], bool] = {}
         self._candidate_archive: tuple[tuple[object, ...], dict[str, Any]] | None = None
         self._ordinary_objects: _OrdinaryObjects | None = None
+        self._retained_objects: _RetainedObjects | None = None
+        self._retained_quote: ColdProof | None = None
+        self._scoped_reader_revision: str | None = None
         self._retained_content: dict[tuple[str, str, str], tuple[str, str, bytes]] | None = None
         self._retained_graph_proof: dict[tuple[str, str, str, str], str] | None = None
         self._retained_reader_digests: dict[tuple[str, str, str, str, str], bytes] | None = None
@@ -885,6 +1021,9 @@ class GitHub:
 
     def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
         """Request one bounded GitHub JSON response, without automatic retries."""
+        profile = self._retained_quote
+        if profile is not None:
+            profile.request(method, path)
         retry = _RETAINED_RETRY_WINDOW.get()
         if retry is not None and retry.client is self and retry.path == path and method == "POST":
             retry.request_use.take()
@@ -918,6 +1057,8 @@ class GitHub:
                 raw = response.read(MAX_JSON_BYTES + 1)
         except HTTPError as error:
             if error.code == 404:
+                if profile is not None:
+                    profile.missing(path)
                 raise MissingResource("GitHub metadata resource is absent") from None
             # Only the exact read-only discovery query can recover on a later
             # schedule. This client still sends each POST at most once.
@@ -949,6 +1090,8 @@ class GitHub:
                 self._check_reply_deadline()
             raise EligibilityError("GitHub metadata response is not valid JSON") from None
         self._check_reply_deadline()
+        if profile is not None:
+            profile.result(path, result)
         return result
 
     def get(self, suffix: str) -> dict[str, Any]:
@@ -1045,6 +1188,8 @@ class GitHub:
                     error, timeout, f"{resource} download transport failed"
                 ) from None
 
+        if self._retained_quote is not None:
+            self._retained_quote.request("GET", f"/repos/{self.repository}/{endpoint}")
         self._charge_request()
         request = Request(
             f"https://api.github.com/repos/{self.repository}/{endpoint}",
@@ -1075,6 +1220,8 @@ class GitHub:
                 or parsed.password
             ):
                 raise EligibilityError(f"{resource} redirect is not a safe HTTPS URL") from None
+            if self._retained_quote is not None:
+                self._retained_quote.redirect(f"/repos/{self.repository}/{endpoint}")
             self._charge_request()
             try:
                 # Deliberately a fresh request: no Authorization header crosses origins.
@@ -1871,8 +2018,21 @@ def pr_candidate(api: GitHub, number: int, *, expected_target: str | None = None
     )
     branch, merge, source, actor_login, actor_type = identity
     base = target_revision(api, branch)
-    require_ancestor(api, base, merge)
-    require_ancestor(api, source, merge)
+    candidate = Candidate(base, merge, number, source, actor_login, actor_type, "pull_request")
+    objects = api._ordinary_objects
+    ancestry = None if objects is None else objects.ancestry
+    if ancestry is not None and (
+        api.repository != PRODUCER_REPOSITORY or branch != "main" or ancestry.original != candidate
+    ):
+        ancestry = None
+    if ancestry is not None and ancestry.verified:
+        api.check_scheduled_work()
+        api.check_deadline()
+        if api.requests >= api.request_limit:
+            raise EligibilityError("GitHub metadata request/time budget exhausted")
+    else:
+        require_ancestor(api, base, merge)
+        require_ancestor(api, source, merge)
     try:
         observed = pr_identity(
             api.get(f"pulls/{number}"), api.repository, number, expected_target=expected_target
@@ -1894,7 +2054,9 @@ def pr_candidate(api: GitHub, number: int, *, expected_target: str | None = None
         )
     if target_revision(api, branch) != base:
         raise EligibilityError("PR target branch moved during verification; next event rechecks")
-    return Candidate(base, merge, number, source, actor_login, actor_type, "pull_request")
+    if ancestry is not None:
+        ancestry.verified = True
+    return candidate
 
 
 def require_single_entry_queue(api: GitHub, default_branch: str) -> list[dict[str, Any]]:
@@ -2789,13 +2951,23 @@ def changed_paths(api: GitHub, candidate: Candidate) -> list[str]:
 
 
 def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
-    cache = api._ordinary_objects
-    key = api.repository, head, path
+    ordinary = api._ordinary_objects
+    retained = api._retained_objects
+    key = (api.repository, head, path)
+    cache = retained if retained is not None else ordinary
     identity = cache.entries.get(key) if cache is not None else None
-    if cache is not None and key in cache.bodies:
+    retained_key = (api.repository, path, *identity) if identity is not None else None
+    cached = (
+        retained.bodies.get(retained_key)
+        if retained is not None and retained_key is not None
+        else ordinary.bodies.get(key)
+        if ordinary is not None
+        else None
+    )
+    if cached is not None:
         api.check_scheduled_work()
         api.check_deadline()
-        return cache.bodies[key]
+        return cached
     try:
         value = api.get(f"contents/{quote(path, safe='/')}?ref={head}")
     except MissingResource as error:
@@ -2825,7 +2997,13 @@ def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
     if api.repository == PRODUCER_REPOSITORY and path == LOCK_PATCH_PATH:
         if value.get("sha") != blob:
             raise EligibilityError("private tool lock patch response disagrees with its blob bytes")
-    if cache is not None and (api.repository, head) in cache.trees and identity is None:
+    tree_key = api.repository, head
+    if (
+        cache is not None
+        and tree_key in cache.trees
+        and (retained is None or tree_key not in retained.recheck)
+        and identity is None
+    ):
         raise EligibilityError("immutable content is absent from the complete tree")
     if cache is not None and identity is not None:
         if identity[0] not in {"100644", "100755"} or identity[1] != blob:
@@ -2833,7 +3011,11 @@ def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
         api.check_scheduled_work()
         api.check_deadline()
         if len(cache.bodies) < 128 and cache.body_bytes + len(data) <= 8 * MAX_FILE_BYTES:
-            cache.bodies[key] = data
+            if retained is not None:
+                assert retained_key is not None
+                retained.bodies[retained_key] = data
+            elif ordinary is not None:
+                ordinary.bodies[key] = data
             cache.body_bytes += len(data)
     return data
 
@@ -2844,17 +3026,26 @@ def snapshot(
     destination: Path,
     paths: list[str],
     cache: SnapshotCache | None = None,
+    *,
+    read_tree: Callable[[], dict[str, Any]] | None = None,
 ) -> None:
     from .dependency_snapshots import AcquisitionError, materialize
     from .operational import SnapshotCache
 
     revision(head)
+    tree_path = f"git/trees/{head}?recursive=1"
+
+    def read_json(path: str) -> dict[str, Any]:
+        if read_tree is not None and path == tree_path:
+            return read_tree()
+        return api.get(path)
+
     try:
         materialize(
             head,
             destination,
             paths,
-            read_json=api.get,
+            read_json=api.get if read_tree is None else read_json,
             read_regular_file=lambda path, revision: file_bytes(api, path, revision),
             cache=cache if cache is not None else SnapshotCache(),
             lock_paths=LOCK_PATHS,
@@ -2865,11 +3056,43 @@ def snapshot(
         raise EligibilityError(str(error)) from error
 
 
+def _snapshot_base(
+    api: GitHub,
+    candidate: Candidate,
+    destination: Path,
+    paths: list[str],
+    cache: SnapshotCache,
+    *,
+    historical: bool,
+) -> None:
+    objects = api._ordinary_objects
+    if (
+        not historical
+        and api.repository == PRODUCER_REPOSITORY
+        and objects is not None
+        and objects.materialize_base_for == candidate
+    ):
+        objects.materialize_base_for = None
+        if (api.repository, candidate.base) in objects.trees:
+            snapshot(
+                api,
+                candidate.base,
+                destination,
+                paths,
+                cache,
+                read_tree=lambda: immutable_tree(api, candidate.base),
+            )
+            return
+    snapshot(api, candidate.base, destination, paths, cache)
+
+
 def registry_fetch(api: GitHub, url: str, headers: dict[str, str] | None = None) -> bytes:
     """Share a run-wide network/deadline budget with bounded registry acquisition."""
     if api.requests >= min(450, api.request_limit) or time.monotonic() >= api.deadline - 30:
         api.defer_scheduled_work()
         raise URLError("trusted eligibility metadata budget exhausted; next schedule retries")
+    if api._retained_quote is not None:
+        api._retained_quote.registry(url)
     api.requests += 1
     from .dependencies import fetch_metadata
 
@@ -2920,6 +3143,19 @@ class _HistoricalSnapshots:
             self.__busy = False
             if self.__remaining == 0:
                 self.close()
+
+    def cold_cargo_ready(self) -> bool:
+        inventories = self.__cache._inventories
+        return (
+            self.__remaining == 1
+            and not self.__busy
+            and self.__paths == ("Cargo.lock",)
+            and set(inventories) == {self.__candidate.base, self.__candidate.head}
+            and all(
+                all(self.__cache.get(blob) is not None for _, blob in rows.values())
+                for rows in inventories.values()
+            )
+        )
 
     def verify_paths(self, paths: list[str]) -> None:
         current = tuple(paths)
@@ -3011,7 +3247,7 @@ def _evaluate(
         if cache is None:
             cache = SnapshotCache()
         try:
-            snapshot(api, candidate.base, base, paths, cache)
+            _snapshot_base(api, candidate, base, paths, cache, historical=historical)
             snapshot(api, candidate.head, head, paths, cache)
             validate_pair(base, head, paths, repository=api.repository)
         except (AcquisitionError, OperationalError) as error:
@@ -3842,7 +4078,7 @@ def service(
         "identical",
     }:
         raise EligibilityError("current service policy is outside trusted default-branch history")
-    ordinary = False
+    ordinary = retained = False
     if scoped_retry is not None:
         from .recovery import scoped_reader_closure
         from .retry_selection import ProducerPolicy, source_policy
@@ -3855,25 +4091,46 @@ def service(
         if type(scoped_retry) is not ScopedRetry:
             raise EligibilityError("scoped selection requires the exact protected adapter")
         ordinary = event_name == "schedule" and scoped_retry.retained is None
-    with (
-        _ordinary_immutable_scope(api, ordinary),
-        _requested_callback_cost(api, event_name, event) as phase,
-    ):
-        return _service_after_identity(
-            api,
-            event_name=event_name,
-            event=event,
-            implementation=implementation,
-            run_id=run_id,
-            output=output,
-            now=now,
-            diagnostics=diagnostics,
-            scoped_retry=scoped_retry,
-            current_run=current_run,
-            service_attempt=service_attempt,
-            default_branch=default_branch,
-            phase=phase,
-        )
+        retained = event_name == "schedule" and scoped_retry.has_retained_observation
+    previous_reader = api._scoped_reader_revision
+    api._scoped_reader_revision = implementation if retained else None
+    try:
+        with (
+            _ordinary_immutable_scope(api, ordinary),
+            _retained_immutable_scope(api, retained),
+            _requested_callback_cost(api, event_name, event) as phase,
+        ):
+            objects = api._ordinary_objects
+            if ordinary and objects is not None and scoped_retry is not None:
+                birth = scoped_retry.birth
+                if birth.repository == api.repository == PRODUCER_REPOSITORY:
+                    objects.verified_scoped_reader = implementation
+                    objects.selected_original = objects.materialize_base_for = Candidate(
+                        birth.base,
+                        birth.tested,
+                        birth.pr,
+                        birth.head,
+                        "renovate[bot]",
+                        "Bot",
+                        "pull_request",
+                    )
+            return _service_after_identity(
+                api,
+                event_name=event_name,
+                event=event,
+                implementation=implementation,
+                run_id=run_id,
+                output=output,
+                now=now,
+                diagnostics=diagnostics,
+                scoped_retry=scoped_retry,
+                current_run=current_run,
+                service_attempt=service_attempt,
+                default_branch=default_branch,
+                phase=phase,
+            )
+    finally:
+        api._scoped_reader_revision = previous_reader
 
 
 def _service_after_identity(
@@ -3899,6 +4156,7 @@ def _service_after_identity(
     with phase("history_restore"), api.observation_budget():
         previous = previous_state(api, implementation, default_branch, now, history=history)
     from .recovery import (
+        AccountingAdmissionIncomplete,
         RecoveryProofDeferred,
         RecoveryRefused,
         RecoveryRefusedAfterObservation,
@@ -4307,9 +4565,14 @@ def _service_after_identity(
             api.check_scheduled_work()
             errors.append(f"PR {candidate.number}: fresh binding refused: {error}")
 
-    def defer_candidate_proof(message: str) -> None:
+    def defer_candidate_proof(message: str, *, scheduled_diagnostic: str | None = None) -> None:
         api.defer_scheduled_work()
-        api.check_scheduled_work(state=dependency_state)
+        try:
+            api.check_scheduled_work(state=dependency_state)
+        except ScheduledBudgetDeferred as error:
+            if scheduled_diagnostic is None:
+                raise
+            raise ScheduledBudgetDeferred(error.state, diagnostic=scheduled_diagnostic) from error
         errors.append(message)
 
     def record_scoped_spend() -> None:
@@ -4626,7 +4889,14 @@ def _service_after_identity(
                 )
         except RecoveryProofDeferred as error:
             dependency_state = error.dependency_state
-            defer_candidate_proof(f"PR {number}: retained-original proof deferred: {error}")
+            defer_candidate_proof(
+                f"PR {number}: retained-original proof deferred: {error}",
+                scheduled_diagnostic=(
+                    f"PR {number}: {_RETAINED_ADMISSION_DIAGNOSTIC}"
+                    if type(error.__cause__) is AccountingAdmissionIncomplete
+                    else None
+                ),
+            )
             return False
         except (EligibilityError, RecoveryRefused) as error:
             if isinstance(error, RecoveryRefusedAfterObservation):
@@ -4642,27 +4912,31 @@ def _service_after_identity(
         from . import fresh_binding
 
         number = pr["number"]
-        try:
-            if (
-                scoped_retry is not None
-                and number == scoped_retry.birth.pr
-                and target_revision(api, default_branch) != scoped_retry.birth.base
-            ):
-                evaluate_retained(number, scoped_retry.birth.run)
+        with ExitStack() as proof:
+            try:
+                if (
+                    scoped_retry is not None
+                    and number == scoped_retry.birth.pr
+                    and target_revision(api, default_branch) != scoped_retry.birth.base
+                ):
+                    evaluate_retained(number, scoped_retry.birth.run)
+                    return
+                fresh = fresh_binding.scheduled(api, pr, implementation, now=now)
+                if fresh is not None:
+                    evaluate_fresh(fresh)
+                    return
+                if probe_retained(api, number, default_branch, source_head=pr["head"]["sha"]):
+                    evaluate_retained(number, None)
+                    return
+                proof.enter_context(_ordinary_ancestry_scope(api, number))
+                candidate = pr_candidate(api, number)
+            except (EligibilityError, RecoveryRefused):
+                api.check_scheduled_work()
+                errors.append(
+                    f"PR {number}: merge candidate unavailable; scheduled rotation rechecks"
+                )
                 return
-            fresh = fresh_binding.scheduled(api, pr, implementation, now=now)
-            if fresh is not None:
-                evaluate_fresh(fresh)
-                return
-            if probe_retained(api, number, default_branch, source_head=pr["head"]["sha"]):
-                evaluate_retained(number, None)
-                return
-            candidate = pr_candidate(api, number)
-        except (EligibilityError, RecoveryRefused):
-            api.check_scheduled_work()
-            errors.append(f"PR {number}: merge candidate unavailable; scheduled rotation rechecks")
-            return
-        evaluate_candidate(candidate)
+            evaluate_candidate(candidate)
 
     def can_start_candidate() -> bool:
         return api.requests < min(250, api.request_limit) and time.monotonic() < api.deadline - 150
@@ -4674,7 +4948,9 @@ def _service_after_identity(
         except ScheduledBudgetDeferred as error:
             if error.state is not None:
                 dependency_state = error.state
-            errors.append(f"{label}: scheduled proof deferred at the visit budget")
+            errors.append(
+                error.diagnostic or f"{label}: scheduled proof deferred at the visit budget"
+            )
             return False
         return True
 

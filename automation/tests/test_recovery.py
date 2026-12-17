@@ -2205,7 +2205,7 @@ class RecoveryTests(unittest.TestCase):
         root = Path(subject.__file__).resolve().parents[3]
         closure = set(subject.READER_CLOSURE)
         scoped = set(subject.SCOPED_READER_CLOSURE)
-        self.assertEqual((len(closure), len(scoped)), (28, 10))
+        self.assertEqual((len(closure), len(scoped)), (28, 11))
         self.assertTrue(closure.isdisjoint(scoped))
         self.assertTrue(
             {
@@ -2269,11 +2269,15 @@ class RecoveryTests(unittest.TestCase):
                     and isinstance(node.test, ast.Name)
                     and node.test.id == "TYPE_CHECKING"
                 )
-                type_only = ast.parse("from .scoped_retry import ScopedRetry").body[0]
+                type_only = ast.parse(
+                    "from .scoped_retry import ScopedRetry\nfrom .retained_quote import ColdProof"
+                ).body
+                type_only_nodes = {ast.dump(stmt) for stmt in type_only}
                 scoped_imports = [
-                    stmt for stmt in guarded.body if ast.dump(stmt) == ast.dump(type_only)
+                    stmt for stmt in guarded.body if ast.dump(stmt) in type_only_nodes
                 ]
-                self.assertEqual(len(scoped_imports), 1)
+                self.assertEqual({ast.dump(stmt) for stmt in scoped_imports}, type_only_nodes)
+                self.assertEqual(len(scoped_imports), 2)
                 scoped_imports.append(gates[0].body[4])
             if path == fresh_binding:
                 # The fresh wait entry point alone uses this separately authenticated helper.

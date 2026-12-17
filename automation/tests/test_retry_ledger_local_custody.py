@@ -114,12 +114,12 @@ class LocalCustodyTests(unittest.TestCase):
         owner.controller.set_policy(Policy(model.GENERATION), owner.meter(self.meter))
         return owner
 
-    def selected(self, run: int) -> scoped.Selection:
+    def selected(self, run: int, *, binding: core.Binding | None = None) -> scoped.Selection:
         scope = replace(model.SCOPE, run=run)
         approval = core.Admission(
             core.Writer(scope, run + 100),
             f"{run:064x}",
-            model.binding(),
+            model.binding() if binding is None else binding,
             model.GENERATION,
             self.now + timedelta(seconds=100),
             self.now + timedelta(seconds=110),
@@ -274,6 +274,115 @@ class LocalCustodyTests(unittest.TestCase):
         with self.assertRaisesRegex(core.Refused, "spent"):
             ctl.enroll(later, meter)
         self.assertEqual(self.images(), before)
+
+    def test_settled_original_charge_denies_both_routes(self) -> None:
+        # Fixed original run 300, tested d*40, and SHA-256 of PR 31 and head c*40.
+        expected_keys = (
+            "run:300",
+            "subject:84ca3e53b674a22ab16c80dfff85fdcae108bb343dedfeeda7641cf6d0397590",
+            "tested:" + "d" * 40,
+        )
+        ordinary = model.binding()
+        retained = replace(
+            model.binding(route=core.Route.RETAINED_ORIGINAL),
+            live_base="a" * 40,
+        )
+        self.assertEqual(ordinary.original, retained.original)
+        self.assertEqual(ordinary.original_run, retained.original_run)
+        self.assertEqual(ordinary.original_attempt, retained.original_attempt)
+        self.assertEqual(ordinary.allowance_keys, retained.allowance_keys)
+        self.assertEqual(ordinary.allowance_keys, expected_keys)
+        self.assertEqual(retained.allowance_keys, expected_keys)
+        self.assertNotEqual(ordinary.live_base, retained.live_base)
+        self.assertNotEqual(ordinary.digest, retained.digest)
+
+        # The reverse order is a protected-ledger control with separately
+        # qualified bindings. It does not model main moving back to P.
+        for first_binding, later_binding in ((ordinary, retained), (retained, ordinary)):
+            for paid in (False, True):
+                with self.subTest(first=first_binding.route, later=later_binding.route, paid=paid):
+                    self.setUp()  # Independent custody for each counterfactual.
+                    owner = self.open()
+                    ctl, meter = owner.controller, owner.meter(self.meter)
+                    first = self.selected(100, binding=first_binding)
+                    self.install(owner, first)
+                    sender = self.host(owner, first, meter)
+                    request = self.request(first)
+                    self.assertEqual(request.allowance_keys, expected_keys)
+                    charges: tuple[core.ChargeRecord, ...] = ()
+                    if paid:
+                        self.assertTrue(sender.observe_claim(request, meter))
+                        ack = sender.claim(request)
+                        assert ack is not None
+                        self.assertEqual(ack.request, request)
+                        live = sender.verify_claim(ack, ack.entry, "a" * 64)
+                        assert live is not None
+                        self.assertEqual(live.charge, ack.charge)
+                        self.assertEqual(live.admission, first.admission)
+                        charges = (ack.charge,)
+
+                    close = ctl.close(first.proof.scope, meter)
+                    self.covered[close.scope] = first.admission.writer, first.admission.invocation
+                    self.assertEqual(ctl.settle(close, meter), charges)
+                    # Verify the exact settlement entry, so the later refusal
+                    # cannot be attributed to an outstanding first intent.
+                    minimum = close.entry
+                    if paid:
+                        minimum = next_entry(
+                            close.entry,
+                            encode(
+                                {
+                                    "kind": "settle",
+                                    "scope": asdict(close.scope),
+                                    "close": asdict(close.entry),
+                                }
+                            ),
+                        )
+                    challenge = "b" * 64
+                    self.assertEqual(
+                        ctl.read_closed(close, minimum, challenge, meter),
+                        core.VerifiedClosed(close, minimum, charges, True, challenge),
+                    )
+
+                    later = self.selected(101, binding=later_binding)
+                    later_req = replace(self.request(later), nonce="e" * 64)
+                    self.assertEqual(first.proof.cutover, later.proof.cutover)
+                    self.assertEqual(first.admission.generation, later.admission.generation)
+                    self.assertEqual(first.lineage, later.lineage)
+                    self.assertEqual(request.allowance_keys, later_req.allowance_keys)
+                    self.assertEqual(later_req.allowance_keys, expected_keys)
+                    self.assertNotEqual(request.invocation, later_req.invocation)
+                    self.protected = later
+                    self.assertEqual(owner.refresh_selection(meter), later)
+                    if paid:
+                        before = self.images()
+                        with self.assertRaisesRegex(
+                            core.Refused,
+                            "^scoped enrollment conflicts with an outstanding or spent allowance$",
+                        ):
+                            ctl.enroll(later, meter)
+                        refused = ctl.route(later, self.limits)
+                        with self.assertRaisesRegex(
+                            core.Refused, "no current unspent scoped enrollment"
+                        ):
+                            refused.admit(later.proof, meter)
+                        self.assertIsNone(refused.claim(later_req))
+                        challenge = "c" * 64
+                        self.assertEqual(
+                            ctl.read_closed(close, minimum, challenge, meter),
+                            core.VerifiedClosed(close, minimum, charges, True, challenge),
+                        )
+                        self.assertEqual(self.images(), before)
+                    else:
+                        ctl.enroll(later, meter)
+                        allowed = self.host(owner, later, meter)
+                        self.assertTrue(allowed.observe_claim(later_req, meter))
+                        ack = allowed.claim(later_req)
+                        assert ack is not None
+                        self.assertEqual(ack.request, later_req)
+                        verified = allowed.verify_claim(ack, minimum, "d" * 64)
+                        assert verified is not None
+                        self.assertEqual(verified.charge, ack.charge)
 
     def test_revocation_between_read_and_prepare_and_untrusted_subject(self) -> None:
         owner = self.open()

@@ -406,7 +406,7 @@ def _dispatch(
             "independent retry admission is unavailable"
         ) from error
     if qualified is None:
-        raise recovery.AccountingPreclaimDeferred("independent retry admission did not complete")
+        raise recovery.AccountingAdmissionIncomplete()
     if (
         type(qualified) is not QualifiedAdmission
         or type(qualified.admission) is not accounting.Admission

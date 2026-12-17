@@ -92,6 +92,7 @@ READER_CLOSURE = (
 # Additional dependencies of the opt-in scoped sender. The shared admission
 # reader and generic recovery never load this closure.
 SCOPED_READER_CLOSURE = (
+    "automation/src/boxferry_ci/retained_quote.py",
     "automation/src/boxferry_ci/retry_ledger.py",
     "automation/src/boxferry_ci/retry_ledger_local_custody.py",
     "automation/src/boxferry_ci/retry_ledger_records.py",
@@ -207,6 +208,13 @@ class AccountingPreclaimDeferred(RecoveryRefused):
     """The selected route deferred before there was any ledger claim."""
 
 
+class AccountingAdmissionIncomplete(AccountingPreclaimDeferred):
+    """The admission callback completed without supplying an admission."""
+
+    def __init__(self) -> None:
+        super().__init__("independent retry admission did not complete")
+
+
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -320,7 +328,7 @@ def inventory(
     head = core.revision(revision)
     tree = (
         api.get(f"git/trees/{head}?recursive=1")
-        if api._ordinary_objects is None
+        if api._ordinary_objects is None and api._retained_objects is None
         else core.immutable_tree(api, head)
     )
     entries = tree.get("tree")
@@ -351,6 +359,9 @@ def required_file(
 ) -> bytes:
     if path not in tree:
         raise RecoveryRefused(f"recovery requires the regular tracked file {path}")
+    profile = api._retained_quote
+    if profile is not None and not profile.final and profile.api is api:
+        profile.files[(sha, path)] = tree[path]
     cache = api._retained_content if mode in {"100644", "100755"} else None
     key = (api.repository, sha, path)
     pinned = None if cache is None else cache.get(key)
@@ -495,6 +506,7 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
     canonical.deadline = api.deadline
     canonical.requests = api.requests
     canonical.request_limit = api.request_limit
+    canonical._retained_quote = api._retained_quote
     if api._ordinary_objects is not None:
         canonical._ordinary_objects = api._ordinary_objects
         canonical._scheduled_work = api._scheduled_work
@@ -547,7 +559,11 @@ def scoped_reader_closure(api: core.GitHub, implementation: str) -> None:
 
     if api.repository != core.PRODUCER_REPOSITORY:
         raise RecoveryRefused("scoped reader closure requires the canonical producer")
-    with core._ordinary_immutable_scope(api, False), scoped_proof_window(api, api.deadline):
+    with (
+        core._ordinary_immutable_scope(api, False),
+        core._retained_immutable_scope(api, False),
+        scoped_proof_window(api, api.deadline),
+    ):
         # This runs before the selected visit's immutable cache. Reserve the
         # complete cold inventory and Contents sequence, even on a refusal.
         requests = 1 + len(SCOPED_READER_CLOSURE)
@@ -881,7 +897,8 @@ class ServiceContext:
 def effect_floor(api: core.GitHub, implementation: str) -> datetime:
     """Use C's immutable date as an enforced policy floor, never creation/age evidence."""
     repository = core.PRODUCER_REPOSITORY
-    floors = api._ordinary_objects.effect_floors if api._ordinary_objects is not None else None
+    objects = api._retained_objects or api._ordinary_objects
+    floors = objects.effect_floors if objects is not None else None
     key = repository, implementation
     if floors is not None:
         core.revision(implementation)
@@ -2408,7 +2425,7 @@ class RecoveryRefusedAfterObservation(RecoveryRefused):
 
 
 class RecoveryProofDeferred(core.ProofDeadline):
-    """The known pre-dispatch proof ran out of budget after observing ages."""
+    """A known pre-dispatch proof deferral with the latest observed ages."""
 
     def __init__(self, reason: str, dependency_state: dict[str, Any]) -> None:
         super().__init__(reason)
