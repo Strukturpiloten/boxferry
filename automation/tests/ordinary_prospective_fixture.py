@@ -23,6 +23,7 @@ from boxferry_ci import retry_accounting as ledger
 from boxferry_ci import retry_ledger_approval_source as approval
 from boxferry_ci import retry_ledger_local_custody as local
 from boxferry_ci import retry_subject_selection as subject
+from boxferry_ci.retry_ledger_scoped_bridge import LocalExecution
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,7 @@ class ProspectiveOrdinaryFixture:
         self.confirmed: list[ledger.VerifiedClaim] = []
         self.opened: list[int] = []
         self.lost_reply = False
+        self.stock_execution: LocalExecution | None = None
 
     def allocate(self) -> None:
         case = self.case
@@ -325,18 +327,34 @@ class ProspectiveOrdinaryFixture:
             self.initiations.append(api.requests)
             self.confirmed.append(witness)
 
-        # The real local owner is a frozen lifetime record. Instrument the
-        # underlying request-initiation port without replacing its decision.
+        execution = self.stock_execution
+        if execution is None:
+            cutoff_observer = patch.object(
+                self.lane.bridge,
+                "owner",
+                replace(self.lane.bridge.owner, consume_initiation=initiate),
+            )
+        else:
+            stock_cutoff = execution.cutoff
+
+            def observe_cutoff(
+                decision: local._Initiation,
+                witness: ledger.VerifiedClaim,
+                receiver: recovery.ServiceContext,
+                meter: retry_routes.RequestMeter,
+                api: core.GitHub,
+            ) -> None:
+                stock_cutoff(decision, witness, receiver, meter, api)
+                self.initiations.append(api.requests)
+                self.confirmed.append(witness)
+
+            cutoff_observer = patch.object(execution, "cutoff", side_effect=observe_cutoff)
         with (
             patch.object(retry_evidence, "prove_boxferry_age_failure", side_effect=age),
             patch.object(recovery, "active_queue_protection", side_effect=protection),
             patch.object(recovery, "authority", side_effect=policy),
             patch.object(case.api, "open", side_effect=opener),
-            patch.object(
-                self.lane.bridge,
-                "owner",
-                replace(self.lane.bridge.owner, consume_initiation=initiate),
-            ),
+            cutoff_observer,
         ):
             state = self.lane.visit(
                 close,
