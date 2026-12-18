@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -29,6 +30,7 @@ from boxferry_ci import (
     fresh_binding,
     recovery,
     retry_cutover,
+    retry_ledger,
     retry_ledger_scoped,
     retry_ledger_sqlite,
     retry_routes,
@@ -1477,7 +1479,16 @@ class ScopedServiceTests(unittest.TestCase):
     def test_intent_refusal_keeps_mirror_and_never_reaches_ledger_claim(self) -> None:
         chosen, _ = self.setup_subject(retained=False)
         self.intent_result = False
-        state, _ = self.visit(chosen)
+        # This control isolates the intent refusal from elapsed local SQLite time.
+        # Keep the service, authorization and UTC clocks live.
+        now = core.time.monotonic()
+        local_clock = SimpleNamespace(monotonic=lambda: now)
+        with (
+            patch.object(retry_ledger, "time", local_clock),
+            patch.object(local, "time", local_clock),
+            patch.object(retry_ledger_sqlite, "time", local_clock),
+        ):
+            state, _ = self.visit(chosen)
         self.assertIn(
             "scoped claim intent is not durable", " ".join(state["infrastructure_errors"])
         )
@@ -1485,6 +1496,7 @@ class ScopedServiceTests(unittest.TestCase):
             state["recovery_frontier"]["pending"], [{"run_id": WRITER, "run_attempt": 1}]
         )
         self.assertEqual(self.writes, ["admit"])
+        self.assertEqual(self.hops, [("admit", 3), ("intent", 0)])
         self.assertEqual(len(self.pending), 1)
         self.assertEqual(len(self.debits), 0)
         self.assertNotIn(RAW_POST, self.api.posts)
