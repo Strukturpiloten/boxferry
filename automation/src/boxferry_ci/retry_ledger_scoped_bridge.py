@@ -15,8 +15,9 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock, get_ident
-from typing import Protocol
+from typing import TYPE_CHECKING, Never, Protocol
 
+from . import recovery, retry_cutover, retry_selection
 from . import retry_accounting as ledger
 from . import retry_ledger_local_custody as local
 from . import retry_ledger_sqlite as disk
@@ -25,6 +26,9 @@ from . import retry_subject_selection as subject
 from .retry_ledger_records import Policy, require
 from .retry_ledger_scoped import Bound, LiveScopedHost, Selection
 from .retry_routes import QualifiedAdmission, RequestMeter, RouteProof
+
+if TYPE_CHECKING:
+    from . import eligibility as core
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,12 @@ class BridgePorts:
     covers_senders: Callable[
         [ledger.RunScope, tuple[ledger.Writer, str] | None, RequestMeter], bool
     ]
+
+
+@dataclass(frozen=True)
+class _AppointedExecution:
+    execution: LocalExecution
+    receiver: Callable[[], recovery.ServiceContext | None]
 
 
 COLD_RETAINED_LIMITS = ledger.Limits(
@@ -187,6 +197,7 @@ class _LiveHost:
         setup: _Setup,
         selected: Selection,
         owner: local.ScopedLifetime,
+        appointed: _AppointedExecution | None = None,
     ) -> None:
         self._sender, self._parent = sender, parent
         self._started = False
@@ -196,6 +207,7 @@ class _LiveHost:
         self._live = meter
         self._admission_meter: RequestMeter | None = None
         self._owner = owner
+        self._appointed = appointed
         self._initiation = local._Initiation(selected)
         self._evidence_lock = Lock()
         self._ack: ledger.ClaimAck | None = None
@@ -218,6 +230,7 @@ class _LiveHost:
     def admit(self, proof: RouteProof, meter: RequestMeter) -> QualifiedAdmission:
         require(meter is self._parent and not self._started, "scoped host is single-use")
         self._started = True
+        self._require_appointment()
         setup = self._setup.meter()
         self._admission_meter = setup
         try:
@@ -233,11 +246,19 @@ class _LiveHost:
             self._ready and meter is self._parent,
             "scoped host lacks confirmed admission or its route meter",
         )
+        self._require_appointment()
         return self._sender.observe_claim(request, self._meter)
+
+    def _require_appointment(self) -> None:
+        if self._appointed is not None:
+            self._appointed.execution.check(
+                self._initiation.selection.admission, self._appointed.receiver()
+            )
 
     def claim(self, request: ledger.ClaimRequest) -> ledger.ClaimAck | None:
         if not self._ready:
             return None
+        self._require_appointment()
         ack = self._sender.claim(request)
         if ack is not None:
             with self._evidence_lock:
@@ -261,7 +282,11 @@ class _LiveHost:
                     and challenge != self._first.challenge
                 ):
                     self._final = result
-            return result
+        if result is not None and self._appointed is not None:
+            self._appointed.execution.witness(
+                self._initiation, ack, minimum, challenge, result, self._appointed.receiver()
+            )
+        return result
 
     def consume_initiation(self, final_proof: RouteProof, /) -> None:
         with self._evidence_lock:
@@ -276,7 +301,21 @@ class _LiveHost:
                 "local initiation lacks this live final proof and debit",
             )
             assert witness is not None
-            self._owner.consume_initiation(self._initiation, witness, self._meter)
+            if self._appointed is None:
+                self._owner.consume_initiation(self._initiation, witness, self._meter)
+                return
+        from . import eligibility as core
+
+        appointed = self._appointed
+        window = core._RETAINED_RETRY_WINDOW.get()
+        receiver = appointed.receiver()
+        require(
+            window is not None and receiver is not None,
+            "local execution requires its live receiver and precharged transport window",
+        )
+        assert window is not None and receiver is not None
+        appointed.execution.cutoff(self._initiation, witness, receiver, self._meter, window.client)
+        appointed.execution.take_sink(appointed.receiver())
 
     def close_writer(self, scope: ledger.RunScope) -> None:
         return None
@@ -341,6 +380,9 @@ class ScopedLocalHostBridge:
         )
         self._lock = Lock()
         self._request: _RequestedSelection | None = None
+        self._selection_started = False
+        self._local_selected = False
+        self._appointed: _AppointedExecution | None = None
         self.owner = local.open_scoped_lifetime(
             placement,
             anchor_path,
@@ -352,6 +394,45 @@ class ScopedLocalHostBridge:
             maintenance,
         )
         self._minimum = self.owner.controller.set_policy(policy, self.owner.meter(maintenance))
+        self._generation = policy.generation
+
+    def execution_ports(self) -> ExecutionPorts:
+        """Return the exact read and custody handles for a protected launcher."""
+        return ExecutionPorts(self._auth, self.owner)
+
+    def appoint_local_execution(
+        self,
+        execution: LocalExecution | None,
+        receiver: Callable[[], recovery.ServiceContext | None],
+        /,
+    ) -> None:
+        """Select one externally appointed invocation permanently on this bridge.
+
+        The receiver accessor must be pure and return the actual stock receiver.
+        Once selected, even a missing or rejected appointment leaves stock-only
+        admission unavailable on this bridge.
+        """
+        require(self._lock.acquire(blocking=False), "scoped bridge selection is busy")
+        try:
+            require(not self._local_selected, "local execution was already selected on this bridge")
+            require(
+                not self._selection_started,
+                "local execution must be selected before the first scoped selection",
+            )
+            self._local_selected = True
+            require(
+                type(execution) is LocalExecution
+                and execution.uses(self._auth, self.owner)
+                and execution.scope.boundary.minimum == self.minimum
+                and execution.scope.boundary.generation == self._generation
+                and execution.scope.deadline == self.issue_deadline
+                and callable(receiver),
+                "local execution lacks the exact bridge, boot minimum, generation or deadline",
+            )
+            assert execution is not None
+            self._appointed = _AppointedExecution(execution, receiver)
+        finally:
+            self._lock.release()
 
     @property
     def minimum(self) -> ledger.Checkpoint:
@@ -495,7 +576,25 @@ class ScopedLocalHostBridge:
         assert requested is not None
         grant, proof = requested.grant, requested.proof
         challenge = secrets.token_hex(32)
-        approval = self._auth(challenge, meter)
+        appointed = self._appointed
+        receiver = None
+        if self._local_selected:
+            require(
+                appointed is not None and appointed.execution.uses(self._auth, self.owner),
+                "scoped bridge has no appointed local execution on its exact lifetime",
+            )
+            assert appointed is not None
+            receiver = appointed.receiver()
+            require(receiver is not None, "local execution lacks the exact live receiver")
+            assert receiver is not None
+            retry_selection.require_subject_settlement(
+                receiver, grant.subject_boundary, proof.scope, prior=grant.settlement
+            )
+            approval = appointed.execution.read_approval(
+                challenge, receiver, meter, live_receiver=appointed.receiver
+            )
+        else:
+            approval = self._auth(challenge, meter)
         if approval is None:
             return None
         require(type(approval) is ApprovedSelection, "protected selection approval is malformed")
@@ -596,6 +695,13 @@ class ScopedLocalHostBridge:
         )
         if requested.revalidate_price is not None:
             requested.revalidate_price()
+        if appointed is not None:
+            require(
+                receiver is not None and appointed.receiver() is receiver,
+                "local execution lacks the exact live receiver",
+            )
+            assert receiver is not None
+            appointed.execution.authorize(approval, receiver, challenge)
         return selected
 
     def host(
@@ -683,7 +789,9 @@ class ScopedLocalHostBridge:
         tail = _plus(self._bounds.scoped.admission, limits.before_claim)
         setup = _Setup(live_meter, self._entry, tail, deadline).meter()
         require(self._lock.acquire(blocking=False), "scoped bridge selection is busy")
+        appointed = self._appointed
         try:
+            self._selection_started = True
             self._request = requested
             try:
                 selected = self.owner.refresh_selection(setup)
@@ -694,10 +802,24 @@ class ScopedLocalHostBridge:
             sender = self.owner.controller.route(selected, limits)
             if revalidate_price is not None:
                 revalidate_price()
+            if appointed is not None:
+                receiver = appointed.receiver()
+                appointed.execution.check(selected.admission, receiver)
+                setup.check_deadline()
+                require(
+                    appointed.receiver() is receiver,
+                    "local execution lacks the exact live receiver",
+                )
             self.owner.controller.enroll(selected, setup)
             setup.check_deadline()
         except sqlite3.Error as error:
+            if appointed is not None:
+                appointed.execution.fence()
             raise OSError("protected scoped enrollment reply is unavailable") from error
+        except BaseException:
+            if appointed is not None:
+                appointed.execution.fence()
+            raise
         finally:
             self._lock.release()
         return _LiveHost(
@@ -712,4 +834,547 @@ class ScopedLocalHostBridge:
             ),
             selected,
             self.owner,
+            appointed,
         )
+
+
+@dataclass(frozen=True)
+class RetainedScope:
+    preparation: str
+    publisher: ledger.RunScope
+    artifact: int
+    archive_expires_at: datetime
+
+
+@dataclass(frozen=True)
+class LocalScope:
+    proposer: ledger.Writer
+    boundary: retry_cutover.SubjectBoundary
+    expires: datetime
+    deadline: float
+    retained: RetainedScope | None = None
+
+    @property
+    def slot(self) -> str:
+        # Keep the canonical original's slot across writer, path and lineage changes.
+        return f"{self.proposer.scope.repository_id}-{self.boundary.original_run}"
+
+
+@dataclass(frozen=True)
+class Principal:
+    scope: LocalScope
+    boot: bytes
+    invocation: str
+
+
+@dataclass(frozen=True)
+class Reply:
+    challenge: str
+    proof: bytes
+
+
+@dataclass(frozen=True)
+class Visit:
+    selection: Selection
+    receiver: recovery.ServiceContext
+    observer: object
+    settlement: retry_cutover.SubjectSettlement
+    bridge_challenge: str
+
+    def require_receiver(self) -> None:
+        observer = self.receiver.claim_observer
+        require(
+            observer is not None
+            and observer is self.observer
+            and observer.subject_settlement is self.settlement
+            and (self.receiver.run_id, self.receiver.attempt)
+            == (self.settlement.receiver.run, self.settlement.receiver.attempt)
+            and datetime.now(UTC)
+            < min(observer.deadline, self.settlement.expires_at, self.selection.admission.deadline)
+            and time.monotonic() < self.settlement.visit_deadline
+            and self.receiver.can_effect is False
+            and self.receiver.can_prepare is False,
+            "local assignment no longer has the exact receiver and admission",
+        )
+        retry_selection.require_subject_settlement(
+            self.receiver, self.settlement.boundary, self.settlement.receiver, prior=self.settlement
+        )
+
+
+def bind_visit(
+    principal: Principal,
+    approved: ApprovedSelection,
+    receiver: recovery.ServiceContext,
+    bridge_challenge: str,
+) -> Visit:
+    require(type(approved) is ApprovedSelection, "local protected approval is malformed")
+    grant, selected = approved.grant, approved.selection
+    admitted, boundary = selected.admission, principal.scope.boundary
+    require(
+        grant.writer == admitted.writer == principal.scope.proposer
+        and selected.proof.scope == principal.scope.proposer.scope
+        and grant.invocation == admitted.invocation == principal.invocation,
+        "local assignment proposer or invocation differs",
+    )
+    require(
+        grant.subject_boundary == boundary
+        and approved.record.digest == selected.proof.cutover == boundary.record
+        and admitted.generation == boundary.generation
+        and selected.lineage == boundary.minimum.lineage
+        and selected.deadline == grant.deadline == principal.scope.deadline
+        and datetime.now(UTC)
+        < admitted.deadline
+        <= admitted.leaf_expires_at
+        <= principal.scope.expires,
+        "local assignment boot floor, generation or lease differs",
+    )
+    retained = principal.scope.retained
+    route = ledger.Route.ORDINARY if retained is None else ledger.Route.RETAINED_ORIGINAL
+    require(
+        admitted.binding == selected.proof.binding
+        and admitted.binding.route is grant.route is route
+        and admitted.binding.original == boundary.original
+        and admitted.binding.original_run == boundary.original_run
+        and admitted.binding.original_attempt == boundary.original_attempt
+        and admitted.binding.original_workflow_id == boundary.original_workflow
+        and admitted.binding.target_branch == boundary.branch
+        and approved.live.birth.challenge == bridge_challenge,
+        "local assignment original, route or protected challenge differs",
+    )
+    if retained is not None:
+        (receipt,) = admitted.binding.receipts
+        # Stock R verification pins the repository and registered workflow to
+        # this exact W scope. The receipt and retained target identify R itself.
+        publisher = replace(
+            admitted.writer.scope,
+            caller_sha=admitted.binding.live_base,
+            implementation=receipt.reader,
+            run=receipt.publisher_run,
+            attempt=receipt.publisher_attempt,
+        )
+        require(
+            grant.preparation is not None
+            and grant.preparation.prepared
+            == admitted.binding.preparation
+            == receipt.proof
+            == retained.preparation
+            and publisher == retained.publisher
+            and receipt.artifact == retained.artifact
+            and selected.proof.retained_archive_expires_at == retained.archive_expires_at
+            and datetime.now(UTC) < retained.archive_expires_at,
+            "local assignment retained preparation, receipt or archive lease differs",
+        )
+    settlement = retry_selection.require_subject_settlement(
+        receiver, boundary, admitted.writer.scope, prior=grant.settlement
+    )
+    observer = receiver.claim_observer
+    assert observer is not None
+    return Visit(selected, receiver, observer, settlement, bridge_challenge)
+
+
+class ExecutionOwner(Protocol):
+    """Trusted, in-process channel. All operations must be bounded and I/O-free.
+
+    The owner authenticates the launcher, boot, current exclusive allocation,
+    proposer, scope, and fresh challenge independently. It refuses revoked or
+    stale evidence, and verifies the whole immutable visit and exact live
+    receiver against its independently retained expected view. The reply is
+    opaque here; only this installed owner can authenticate it.
+    """
+
+    def require_current(self, execution: LocalExecution, /) -> Principal: ...
+
+    def challenge(self, execution: LocalExecution, visit: Visit, /) -> str:
+        """Bind an independent nonce to this authenticated stock read."""
+        ...
+
+    def answer(self, execution: LocalExecution, challenge: str, visit: Visit, /) -> Reply: ...
+
+    def verify(
+        self, execution: LocalExecution, reply: Reply, challenge: str, visit: Visit, /
+    ) -> Reply: ...
+
+
+@dataclass(frozen=True)
+class ExecutionPorts:
+    """Only trusted host code may bind these handles from the same stock bridge."""
+
+    read: AuthenticateSelection
+    lifetime: local.ScopedLifetime
+
+
+class LocalExecution:
+    """One process, protected approval, two stock witnesses and one stock cutoff."""
+
+    def __init__(
+        self, owner: ExecutionOwner, principal: Principal, ports: ExecutionPorts | None
+    ) -> None:
+        require(
+            type(principal) is Principal
+            and type(principal.scope) is LocalScope
+            and type(principal.scope.proposer) is ledger.Writer
+            and type(principal.scope.boundary) is retry_cutover.SubjectBoundary
+            and birth_proof._utc(principal.scope.expires)
+            and type(principal.scope.deadline) is float
+            and math.isfinite(principal.scope.deadline)
+            and type(principal.boot) is bytes
+            and bool(principal.boot)
+            and birth_proof._sha(principal.invocation, 64),
+            "local execution appointment is malformed",
+        )
+        self._owner = owner
+        self._principal = principal
+        self._ports = ports
+        self._process = os.getpid()
+        self._lock = Lock()
+        self._consumed = False
+        self._read_started = False
+        self._approval: ApprovedSelection | None = None
+        self._receiver: recovery.ServiceContext | None = None
+        self._live_receiver: Callable[[], recovery.ServiceContext | None] | None = None
+        self._bridge_challenge: str | None = None
+        self._approval_meter: RequestMeter | None = None
+        self._visit: Visit | None = None
+        self._challenge: str | None = None
+        self.attestation: Reply | None = None
+        self._decision: local._Initiation | None = None
+        self._ack: ledger.ClaimAck | None = None
+        self._first: ledger.VerifiedClaim | None = None
+        self._final: ledger.VerifiedClaim | None = None
+        self._cutoff: local._Initiation | None = None
+        self._window: core._RetryPostWindow | None = None
+
+    @property
+    def owner(self) -> ExecutionOwner:
+        return self._owner
+
+    @property
+    def principal(self) -> Principal:
+        return self._principal
+
+    @property
+    def scope(self) -> LocalScope:
+        return self.principal.scope
+
+    @property
+    def invocation(self) -> str:
+        return self.principal.invocation
+
+    @property
+    def selected(self) -> Selection | None:
+        return self._visit.selection if self._visit is not None else None
+
+    def __reduce__(self) -> Never:
+        raise ledger.Refused("local execution cannot be serialized")
+
+    def fence(self) -> None:
+        self._consumed = True
+
+    @contextmanager
+    def _operation(self) -> Generator[None]:
+        # A callback that reenters and swallows the refusal still fences the
+        # outer operation. Failed and ambiguous boundaries never re-arm.
+        if not self._lock.acquire(blocking=False):
+            self.fence()
+            raise ledger.Refused("local execution operation is already in progress")
+        try:
+            yield
+        except BaseException:
+            self.fence()
+            raise
+        finally:
+            self._lock.release()
+
+    def _require_live_receiver(self) -> None:
+        if self._live_receiver is not None:
+            require(
+                self._live_receiver() is self._receiver,
+                "local execution lacks the exact live receiver",
+            )
+            require(not self._consumed, "local execution is fenced")
+
+    def _current(self) -> None:
+        require(os.getpid() == self._process, "local execution belongs to another process")
+        require(not self._consumed, "local execution is fenced")
+        self._require_live_receiver()
+        principal = self.principal
+        current = self.owner.require_current(self)
+        self._require_live_receiver()
+        require(
+            type(current) is Principal and current is principal and self.principal is principal,
+            "local owner channel is unavailable",
+        )
+        scope = principal.scope
+        retained = scope.retained
+        now = datetime.now(UTC)
+        require(not self._consumed, "local execution is fenced")
+        require(
+            now < scope.expires
+            and (retained is None or now < retained.archive_expires_at)
+            and time.monotonic() < scope.deadline,
+            "local execution appointment has expired",
+        )
+
+    def require_current(self) -> None:
+        with self._operation():
+            self._current()
+
+    def uses(self, read: AuthenticateSelection, lifetime: local.ScopedLifetime, /) -> bool:
+        ports = self._ports
+        return type(ports) is ExecutionPorts and ports.read is read and ports.lifetime is lifetime
+
+    def _approve_before_deadline(self, meter: RequestMeter) -> None:
+        meter.check_deadline()
+        self._require_live_receiver()
+        require(not self._consumed, "local execution is fenced")
+
+    def read_approval(
+        self,
+        challenge: str,
+        receiver: recovery.ServiceContext | None,
+        meter: RequestMeter,
+        *,
+        live_receiver: Callable[[], recovery.ServiceContext | None] | None = None,
+    ) -> ApprovedSelection | None:
+        """Bind the stock receiver slot for this read and all later owner callbacks."""
+        with self._operation():
+            require(not self._consumed, "local execution is fenced")
+            ports = self._ports
+            require(
+                not self._read_started
+                and type(ports) is ExecutionPorts
+                and type(ports.lifetime) is local.ScopedLifetime
+                and type(receiver) is recovery.ServiceContext
+                and birth_proof._sha(challenge, 64),
+                "local protected approval is unavailable",
+            )
+            assert ports is not None and receiver is not None
+            self._read_started = True
+            self._receiver, self._live_receiver = receiver, live_receiver
+            self._current()
+            approved = ports.read(challenge, meter)
+            self._current()
+            visit = (
+                None
+                if approved is None
+                else bind_visit(self.principal, approved, receiver, challenge)
+            )
+            meter.check_deadline()
+            self._current()
+            self._approve_before_deadline(meter)
+            if approved is None:
+                self.fence()
+                return None
+            assert visit is not None
+            visit.require_receiver()
+            self._approval, self._bridge_challenge = approved, challenge
+            self._approval_meter = meter
+            return approved
+
+    def authorize(
+        self,
+        approved: ApprovedSelection,
+        receiver: recovery.ServiceContext,
+        bridge_challenge: str,
+        challenge: str | None = None,
+    ) -> None:
+        with self._operation():
+            self._current()
+            meter = self._approval_meter
+            require(
+                self._approval is not None
+                and meter is not None
+                and self._visit is None
+                and self._bridge_challenge == bridge_challenge,
+                "local challenge was unavailable or already attempted",
+            )
+            assert meter is not None
+            visit = bind_visit(self.principal, approved, receiver, bridge_challenge)
+            require(
+                approved is self._approval and receiver is self._receiver,
+                "local protected approval or receiver differed from the current read",
+            )
+            self._approve_before_deadline(meter)
+            if challenge is None:
+                challenge = self.owner.challenge(self, visit)
+                self._current()
+                visit.require_receiver()
+                self._approve_before_deadline(meter)
+            require(
+                birth_proof._sha(challenge, 64) and challenge != bridge_challenge,
+                "local challenge was unavailable or already attempted",
+            )
+            reply = self.owner.answer(self, challenge, visit)
+            self._current()
+            self._verify(reply, challenge, visit)
+            self._approve_before_deadline(meter)
+            require(
+                approved is self._approval and receiver is self._receiver,
+                "local protected approval or receiver differed from the current read",
+            )
+            self._visit, self._challenge, self.attestation = visit, challenge, reply
+
+    def _verify(self, reply: Reply, challenge: str, visit: Visit) -> None:
+        require(
+            type(reply) is Reply
+            and reply.challenge == challenge
+            and type(reply.proof) is bytes
+            and bool(reply.proof),
+            "local owner attestation integrity differs",
+        )
+        visit.require_receiver()
+        proof = reply.proof
+        authenticated = self.owner.verify(self, reply, challenge, visit)
+        self._current()
+        require(
+            authenticated is reply and reply.challenge == challenge and reply.proof == proof,
+            "local owner did not authenticate the exact reply",
+        )
+        visit.require_receiver()
+
+    def _check(self, admitted: ledger.Admission, receiver: recovery.ServiceContext | None) -> None:
+        self._current()
+        visit, challenge, reply = self._visit, self._challenge, self.attestation
+        require(
+            visit is not None
+            and reply is not None
+            and challenge is not None
+            and visit.selection.admission == admitted
+            and receiver is visit.receiver,
+            "local assignment no longer has the exact receiver and admission",
+        )
+        assert visit is not None and challenge is not None and reply is not None
+        self._verify(reply, challenge, visit)
+        require(
+            self._visit is visit and self._challenge == challenge and self.attestation is reply,
+            "local assignment no longer has the exact receiver and admission",
+        )
+
+    def check(self, admitted: ledger.Admission, receiver: recovery.ServiceContext | None) -> None:
+        with self._operation():
+            self._check(admitted, receiver)
+
+    def witness(
+        self,
+        decision: local._Initiation,
+        ack: ledger.ClaimAck,
+        minimum: ledger.Checkpoint,
+        challenge: str,
+        evidence: ledger.VerifiedClaim,
+        receiver: recovery.ServiceContext | None,
+    ) -> None:
+        """Bind each already verified stock witness to this invocation and decision."""
+        with self._operation():
+            require(type(evidence) is ledger.VerifiedClaim, "local execution lacks a stock witness")
+            self._check(evidence.admission, receiver)
+            require(
+                type(decision) is local._Initiation
+                and type(ack) is ledger.ClaimAck
+                and decision.selection is self.selected
+                and decision.consumed is False
+                and type(minimum) is ledger.Checkpoint
+                and minimum.covers(self.scope.boundary.minimum)
+                and evidence.checkpoint.covers(minimum)
+                and evidence.checkpoint.covers(evidence.charge.entry)
+                and evidence.charge == ack.charge
+                and evidence.writer_open is True
+                and ledger.matches_admission(evidence.charge.request, evidence.admission)
+                and birth_proof._sha(challenge, 64)
+                and evidence.challenge == challenge,
+                "local execution lacks an exact live debit witness",
+            )
+            if self._first is None:
+                self._first, self._decision, self._ack = evidence, decision, ack
+            else:
+                require(
+                    self._final is None
+                    and self._decision is decision
+                    and self._ack is ack
+                    and minimum == self._first.checkpoint
+                    and challenge != self._first.challenge,
+                    "local execution lacks a fresh paired witness for this decision",
+                )
+                self._final = evidence
+
+    def cutoff(
+        self,
+        decision: local._Initiation,
+        witness: ledger.VerifiedClaim,
+        receiver: recovery.ServiceContext,
+        meter: RequestMeter,
+        api: core.GitHub,
+    ) -> None:
+        from . import eligibility as core
+
+        with self._operation():
+            require(type(witness) is ledger.VerifiedClaim, "local execution lacks a stock witness")
+            self._check(witness.admission, receiver)
+            ports = self._ports
+            require(
+                ports is not None
+                and self._cutoff is None
+                and decision is self._decision
+                and witness is self._final
+                and decision.selection is self.selected
+                and decision.consumed is False,
+                "local execution cutoff differs from the signed selection",
+            )
+            assert ports is not None
+            window = core._RETAINED_RETRY_WINDOW.get()
+            original_run = witness.admission.binding.original_run
+            path = f"/repos/{api.repository}/actions/runs/{original_run}/rerun-failed-jobs"
+            require(
+                window is not None
+                and window.client is api
+                and api.repository == witness.admission.writer.scope.repository
+                and window.path == path,
+                "local execution requires the exact precharged transport window",
+            )
+            assert window is not None
+            self._check_transport(window)
+            ports.lifetime.consume_initiation(decision, witness, meter)
+            self._check(witness.admission, receiver)
+            self._check_transport(window)
+            require(
+                decision.consumed is True and decision.selection is self.selected,
+                "local execution lacks the stock ordered cutoff",
+            )
+            self._cutoff = decision
+            self._window = window
+
+    @staticmethod
+    def _check_transport(window: core._RetryPostWindow) -> None:
+        from . import eligibility as core
+
+        require(
+            core._RETAINED_RETRY_WINDOW.get() is window,
+            "local execution requires the exact precharged transport window",
+        )
+        window.client._retry_post_timeout(window)
+        window.client.check_scheduled_work()
+
+    def take_sink(self, receiver: recovery.ServiceContext | None) -> None:
+        """Consume inside stock retry authorization, before its final timeout clamp."""
+        with self._operation():
+            cutoff, window = self._cutoff, self._window
+            require(
+                cutoff is not None
+                and cutoff is self._decision
+                and cutoff.consumed is True
+                and cutoff.selection is self.selected
+                and not self._consumed
+                and window is not None,
+                "local inert sink lacks the ordered cutoff",
+            )
+            assert cutoff is not None and window is not None
+            self._check_transport(window)
+            self._check(cutoff.selection.admission, receiver)
+            self._check_transport(window)
+            self._require_live_receiver()
+            require(
+                self._cutoff is cutoff
+                and cutoff.consumed is True
+                and cutoff.selection is self.selected,
+                "local inert sink lacks the ordered cutoff",
+            )
+            self.fence()

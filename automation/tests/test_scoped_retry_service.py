@@ -1044,6 +1044,30 @@ class ScopedServiceTests(unittest.TestCase):
                     [("GET", f"/repos/{self.api.repository}/{route}", 200)],
                 )
 
+    def test_scoped_source_gate_refuses_missing_appointed_bridge(self) -> None:
+        path = "automation/src/boxferry_ci/retry_ledger_scoped_bridge.py"
+        self.assertIn(path, recovery.SCOPED_READER_CLOSURE)
+        self.assertNotIn(path, recovery.READER_CLOSURE)
+        tree_route = f"git/trees/{C}?recursive=1"
+        tree = deepcopy(self.api.responses[tree_route])
+        tree["tree"] = [row for row in tree["tree"] if row["path"] != path]
+        self.api.responses[tree_route] = tree
+        client = core.GitHub(self.api.repository, "fixture")
+        first = len(self.requests_seen)
+        with self.assertRaisesRegex(
+            recovery.RecoveryRefused, "^scoped reader closure lacks a regular source file$"
+        ):
+            recovery.scoped_reader_closure(client, C)
+        prefix = f"/repos/{self.api.repository}/"
+        before_bridge = recovery.SCOPED_READER_CLOSURE[: recovery.SCOPED_READER_CLOSURE.index(path)]
+        expected = [prefix + tree_route] + [
+            f"{prefix}contents/{member}?ref={C}" for member in before_bridge
+        ]
+        self.assertEqual(client.requests, len(expected))
+        self.assertEqual(
+            self.requests_seen[first:], [("GET", location, 200) for location in expected]
+        )
+
     def test_scoped_service_refuses_coherent_wrong_bridge_before_restoration(self) -> None:
         self.check_scoped_service_source_substitution("retry_ledger_scoped_bridge.py")
 
