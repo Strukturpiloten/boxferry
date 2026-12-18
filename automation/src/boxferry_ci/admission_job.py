@@ -212,14 +212,13 @@ def check_receipt_registration(api: core.GitHub) -> None:
         raise core.EligibilityError("BoxFerry admission receipt listener registration changed")
 
 
-def exact_receipt_publisher(
+def _receipt_publisher_attempt(
     api: core.GitHub,
     run: dict[str, Any],
     *,
-    terminal_unusable: bool = False,
-    registration_verified: bool = False,
-) -> tuple[object, ...]:
-    """Bind the completed attempt for a receipt or a terminal publication prefix."""
+    terminal_unusable: bool,
+    registration_verified: bool,
+) -> dict[str, Any]:
     check_receipt_publisher_origin(api, run)
     allowed = TERMINAL_UNUSABLE if terminal_unusable else ("success",)
     if run.get("status") != "completed" or run.get("conclusion") not in allowed:
@@ -228,10 +227,69 @@ def exact_receipt_publisher(
         check_receipt_registration(api)
     exact = api.get(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}")
     check_receipt_publisher_origin(api, exact)
+    return exact
+
+
+def exact_receipt_publisher(
+    api: core.GitHub,
+    run: dict[str, Any],
+    *,
+    terminal_unusable: bool = False,
+    registration_verified: bool = False,
+) -> tuple[object, ...]:
+    """Bind the completed attempt for a receipt or a terminal publication prefix."""
+    exact = _receipt_publisher_attempt(
+        api, run, terminal_unusable=terminal_unusable, registration_verified=registration_verified
+    )
     identity = tuple(run.get(field) for field in PUBLISHER_FIELDS)
     if identity != tuple(exact.get(field) for field in PUBLISHER_FIELDS):
         raise core.EligibilityError("BoxFerry admission receipt exact publisher attempt changed")
     return identity
+
+
+def _queue_publisher_snapshot(run: dict[str, Any], *, include_time: bool = True) -> str:
+    # Preserve JSON types even in the nested repository and workflow values.
+    try:
+        return json.dumps(
+            {
+                field: run[field]
+                for field in PUBLISHER_FIELDS
+                if include_time or field != "updated_at"
+            },
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (KeyError, TypeError, ValueError, RecursionError) as error:
+        raise core.EligibilityError("BoxFerry queue publisher snapshot is incomplete") from error
+
+
+def _queue_receipt_publisher(
+    api: core.GitHub,
+    run: dict[str, Any],
+    cutoff: datetime,
+    status_created: datetime,
+) -> tuple[tuple[object, ...], dict[str, Any] | None]:
+    """Acquire the attempt for the newest status of an authenticated queue poll."""
+    exact = _receipt_publisher_attempt(
+        api, run, terminal_unusable=False, registration_verified=False
+    )
+    identity = tuple(run.get(field) for field in PUBLISHER_FIELDS)
+    if identity == tuple(exact.get(field) for field in PUBLISHER_FIELDS):
+        return identity, None
+    if run.get("updated_at") == exact.get("updated_at") or _queue_publisher_snapshot(
+        run, include_time=False
+    ) != _queue_publisher_snapshot(exact, include_time=False):
+        raise core.EligibilityError("BoxFerry admission receipt exact publisher attempt changed")
+    completions = tuple(
+        fresh_binding.provider_second(row.get("updated_at")) for row in (run, exact)
+    )
+    if max(completions) > cutoff:
+        raise core.EligibilityError("BoxFerry queue publisher completion is after the poll cutoff")
+    check_receipt_status_time(exact, status_created)
+    if status_created > min(completions):
+        raise core.EligibilityError("BoxFerry admission status is outside its publisher execution")
+    return identity, exact
 
 
 def check_receipt_status_time(run: dict[str, Any], status_created: datetime) -> None:
