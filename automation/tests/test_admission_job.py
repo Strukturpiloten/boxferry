@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import unittest
+from collections.abc import Callable
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import test_eligibility_merged_queue as merged
 import test_recovery as authored
@@ -150,6 +152,31 @@ def enrolled_files(authority: str) -> dict[str, bytes]:
 
 def held_files() -> dict[str, bytes]:
     return fixture_files(checkout_files(), A, held=True)
+
+
+def boxferry_merged_api() -> merged.MergedAPI:
+    api = merged.MergedAPI()
+    old_repo = api.repository
+    api.repository = subject.REPOSITORY
+    api.responses[""] = {
+        **SIDE,
+        "owner": {"id": fresh_binding.OWNER_ID},
+        "default_branch": "main",
+    }
+    api.responses["branches/main"] = {"name": "main", "protected": True}
+    api.responses[f"compare/{merged.B}...{merged.N}"] = {
+        "status": "ahead",
+        "merge_base_commit": {"sha": merged.B},
+    }
+    api.source.update(repository=SIDE, head_repository=SIDE, pull_requests=[])
+    number = merged.FIXTURE["pr"]["number"]
+    pr = api.responses[f"pulls/{number}"]
+    pr["head"]["repo"] = SIDE
+    pr["base"]["repo"] = SIDE
+    status = api.responses[f"commits/{merged.N}/statuses?per_page=100"][0]
+    status["target_url"] = status["target_url"].replace(old_repo, subject.REPOSITORY)
+    status["created_at"] = "2026-11-23T07:51:23Z"
+    return api
 
 
 class AdmissionJobTests(unittest.TestCase):
@@ -630,27 +657,9 @@ class AdmissionJobTests(unittest.TestCase):
         )
 
     def test_exact_new_caller_preserves_queue_no_action_after_adoption(self) -> None:
-        api = merged.MergedAPI()
-        old_repo = api.repository
-        api.repository = subject.REPOSITORY
-        api.responses[""] = {
-            **SIDE,
-            "owner": {"id": fresh_binding.OWNER_ID},
-            "default_branch": "main",
-        }
-        api.responses["branches/main"] = {"name": "main", "protected": True}
-        api.responses[f"compare/{merged.B}...{merged.N}"] = {
-            "status": "ahead",
-            "merge_base_commit": {"sha": merged.B},
-        }
+        api = boxferry_merged_api()
         source = api.source
-        source.update(repository=SIDE, head_repository=SIDE, pull_requests=[])
-        pr = api.responses["pulls/209"]
-        pr["head"]["repo"] = SIDE
-        pr["base"]["repo"] = SIDE
         status = api.responses[f"commits/{merged.N}/statuses?per_page=100"][0]
-        status["target_url"] = status["target_url"].replace(old_repo, subject.REPOSITORY)
-        status["created_at"] = "2026-11-23T07:51:23Z"
         publisher: dict[str, Any] = {**merged.FIXTURE["receipt_run"], "repository": SIDE}
         payload: dict[str, Any] = {
             **deepcopy(merged.FIXTURE["receipt_state"]),
@@ -681,6 +690,182 @@ class AdmissionJobTests(unittest.TestCase):
         api._admission_receipt_bases.clear()
         with self.assertRaisesRegex(core.EligibilityError, "not the reviewed caller"):
             core.merged_queue_completion(api, source, merged.C, "main", merged.NOW, absent)
+
+
+class AdoptedQueueTransitionTests(unittest.TestCase):
+    def verified_old_queue_receipt(
+        self, api: merged.MergedAPI, old_reference: list[dict[str, str]], tested_at: datetime
+    ) -> core.VerifiedCandidateReceipt:
+        publisher = {
+            **deepcopy(merged.FIXTURE["receipt_run"]),
+            "repository": SIDE,
+            "head_repository": SIDE,
+            "referenced_workflows": old_reference,
+        }
+        state = deepcopy(merged.FIXTURE["receipt_state"])
+        state.update(repository=subject.REPOSITORY, implementation_revision=A)
+        publisher_id = publisher["id"]
+        if type(publisher_id) is not int:
+            self.fail("The old receipt fixture requires an exact publisher run ID")
+        api.add(publisher, state)
+        complete_enrolled_publisher(api, publisher_id)
+        receipt = core.verified_candidate_receipt(
+            api,
+            merged.N,
+            A,
+            "main",
+            tested_at,
+            expected_base_sha=merged.B,
+            require_exact_attempt=True,
+            require_explicit_live_artifact=True,
+            require_queue_scope=True,
+            strict_discovery=True,
+            allow_retained=False,
+        )
+        if receipt is None:
+            self.fail("The old reader must verify the queue admission before completion")
+        self.assertEqual(receipt.report, state["reports"][merged.N])
+        self.assertEqual((receipt.run_id, receipt.run_attempt), (publisher_id, 1))
+        self.assertIsNotNone(receipt.artifact_identity)
+        return receipt
+
+    def test_old_queue_admission_cannot_close_mixed_reader_callback(self) -> None:
+        base, head, adopted = merged.B, merged.N, merged.C
+        held = held_files()
+        proposed, protected = Path("/fixtures/proposed"), Path("/fixtures/protected")
+        git = GitFixture(proposed, protected)
+        git.heads = {proposed: adopted, protected: base}
+        git.files[protected] = {
+            path: (b"100644", held[path]) for path in (admission.MANIFEST_PATH, subject.POLICY)
+        }
+        context = admission.AdmissionContext(
+            "merge_group", subject.REPOSITORY, head, adopted, base, head, base, base
+        )
+        selection = admission.resolve_admission(context, proposed, protected, reader=git)
+        self.assertEqual(selection.policy_automation_sha, A)
+        self.assertEqual(selection.proposed_automation_sha, adopted)
+        self.assertEqual((selection.candidate_sha, selection.policy_sha), (head, base))
+
+        for implementation, reason in (
+            (A, "merged queue lacks the exact immutable reader reference"),
+            (adopted, "merged queue lacks a passing exact-source queue receipt"),
+        ):
+            with self.subTest(listener="held" if implementation == A else "adopted"):
+                api = boxferry_merged_api()
+                api.files(base, held)
+                api.files(head, enrolled_files(adopted))
+                source = api.source
+                recovery.reader_reference(source, adopted)
+                pr = api.get(f"pulls/{merged.FIXTURE['pr']['number']}")
+                landed_at = core.utc(pr["merged_at"])
+                tested_at = core.utc(source["updated_at"])
+                self.assertLess(tested_at, landed_at)
+
+                old_reference = [{"path": f"{core.SHARED_WORKFLOW_PATH}@{A}", "sha": A}]
+                receipt = self.verified_old_queue_receipt(api, old_reference, tested_at)
+                self.assertEqual(
+                    (receipt.report["pull_request"], receipt.report["source_head_sha"]),
+                    (pr["number"], pr["head"]["sha"]),
+                )
+
+                api.prior.update(repository=SIDE, referenced_workflows=old_reference)
+                api.previous.update(repository=subject.REPOSITORY, implementation_revision=A)
+                api.previous["reruns"] = {authored.H: RUN}
+                api.add(api.prior, api.previous)
+                (prior_artifact,) = api.responses[
+                    f"actions/runs/{api.prior['id']}/artifacts?per_page=100"
+                ]["artifacts"]
+                api.current.update(
+                    repository=SIDE,
+                    head_repository=SIDE,
+                    head_sha=base if implementation == A else head,
+                    created_at=(
+                        landed_at + timedelta(seconds=-1 if implementation == A else 1)
+                    ).isoformat(),
+                    updated_at=merged.NOW.isoformat(),
+                    referenced_workflows=[
+                        {
+                            "path": f"{core.SHARED_WORKFLOW_PATH}@{implementation}",
+                            "sha": implementation,
+                        }
+                    ],
+                )
+                statuses_path = f"commits/{head}/statuses?per_page=100"
+                statuses = deepcopy(api.responses[statuses_path])
+                archives = api.archives.copy()
+
+                def request(
+                    method: str,
+                    path: str,
+                    data: dict[str, Any] | None = None,
+                    *,
+                    floor: str = api.floor.isoformat(),
+                    transport: Callable[[str, str, dict[str, Any] | None], object] = api.request,
+                ) -> object:
+                    if method == "GET" and path == f"/repos/{subject.REPOSITORY}/git/commits/{A}":
+                        return {"sha": A, "committer": {"date": floor}}
+                    if (
+                        method == "GET"
+                        and path == f"/repos/{subject.REPOSITORY}/compare/{A}...{adopted}"
+                    ):
+                        return {"status": "ahead", "merge_base_commit": {"sha": A}}
+                    if method == "POST":
+                        self.assertEqual(path, "/graphql")
+                        assert data is not None
+                        self.assertTrue(data["query"].startswith("query("))
+                        self.assertIn("mergeQueue(branch:$branch)", data["query"])
+                    return transport(method, path, data)
+
+                with (
+                    tempfile.TemporaryDirectory() as temporary,
+                    patch.object(api, "request", side_effect=request) as wire,
+                    patch.object(api, "items", wraps=api.items) as items,
+                    patch.object(api, "get", wraps=api.get) as read,
+                    patch.object(api, "artifact", wraps=api.artifact) as download,
+                    patch.object(core, "evaluate") as evaluate,
+                    patch.object(core, "rerun_ready") as retry,
+                    patch.object(recovery, "recover") as recover,
+                    patch.object(recovery, "recover_retained") as recover_retained,
+                ):
+                    output = Path(temporary) / core.STATE_FILE
+                    with self.assertRaises(core.EligibilityError) as refusal:
+                        core.service(
+                            api,
+                            event_name="workflow_run",
+                            event={
+                                "action": "completed",
+                                "workflow_run": {
+                                    "id": source["id"],
+                                    "run_attempt": 1,
+                                    "head_sha": head,
+                                },
+                            },
+                            implementation=implementation,
+                            run_id=api.current["id"],
+                            run_attempt=1,
+                            output=output,
+                            now=merged.NOW,
+                        )
+                    self.assertEqual(str(refusal.exception), reason)
+                    self.assertFalse(output.exists())
+                self.assertEqual(
+                    sum(entry.args[:2] == ("POST", "/graphql") for entry in wire.call_args_list),
+                    1,
+                )
+                self.assertEqual(
+                    items.call_args_list.count(call(statuses_path)), int(implementation == adopted)
+                )
+                self.assertEqual(
+                    read.call_args_list.count(call(f"actions/runs/{receipt.run_id}")),
+                    int(implementation == adopted),
+                )
+                self.assertIn(call(prior_artifact["id"]), download.call_args_list)
+                self.assertNotIn(call(receipt.artifact_id), download.call_args_list)
+                for effect in (evaluate, retry, recover, recover_retained):
+                    effect.assert_not_called()
+                self.assertEqual(api.responses[statuses_path], statuses)
+                self.assertEqual(api.archives, archives)
+                self.assertEqual(api.posts, [])
 
 
 class AdmissionFixtureTests(unittest.TestCase):
