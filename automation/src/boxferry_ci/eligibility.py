@@ -32,7 +32,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -1267,11 +1267,58 @@ def service_revision(run: dict[str, Any]) -> str | None:
     return next(iter(sources)) if len(sources) == 1 else None
 
 
+@dataclass
+class _InitialAncestryProofs:
+    api: GitHub
+    pairs: set[tuple[str, str]] = field(default_factory=set)
+    token: Token[_InitialAncestryProofs | None] | None = None
+
+
+_INITIAL_ANCESTRY: ContextVar[_InitialAncestryProofs | None] = ContextVar(
+    "initial_eligibility_ancestry", default=None
+)
+
+
+@contextmanager
+def _initial_ancestry_proofs(api: GitHub) -> Generator[None]:
+    proofs = _InitialAncestryProofs(api)
+    proofs.token = _INITIAL_ANCESTRY.set(proofs)
+    try:
+        yield
+    finally:
+        token = proofs.token
+        proofs.token = None
+        proofs.pairs.clear()
+        assert token is not None
+        _INITIAL_ANCESTRY.reset(token)
+
+
+def _owned_initial_ancestry_proofs(api: GitHub) -> _InitialAncestryProofs | None:
+    proofs = _INITIAL_ANCESTRY.get()
+    if proofs is None or proofs.api is not api:
+        return None
+    token = proofs.token
+    if token is None:
+        return None
+    try:
+        _INITIAL_ANCESTRY.reset(token)
+    except (ValueError, RuntimeError):
+        # A copy cannot reset the owner's token, even while the owner rotates it.
+        return None
+    proofs.token = _INITIAL_ANCESTRY.set(proofs)
+    return proofs
+
+
 def source_ancestor(api: GitHub, source: str, implementation: str) -> bool:
     """Prove historical shared source ancestry in BoxFerry, never the consumer."""
     if not SHA.fullmatch(source) or not SHA.fullmatch(implementation):
         return False
     if source == implementation:
+        return True
+    proofs = _owned_initial_ancestry_proofs(api)
+    pair = source, implementation
+    if proofs is not None and pair in proofs.pairs:
+        api.check_deadline()
         return True
     cost = _ACTIVE_CALLBACK_COST.get()
     before = None
@@ -1312,11 +1359,14 @@ def source_ancestor(api: GitHub, source: str, implementation: str) -> bool:
     merge_base = comparison.get("merge_base_commit")
     status = comparison.get("status")
     is_ancestor = (
-        status in {"ahead", "identical"}
-        and isinstance(merge_base, dict)
-        and merge_base.get("sha") == source
+        status == "ahead" and isinstance(merge_base, dict) and merge_base.get("sha") == source
     )
-    if is_ancestor and status == "ahead" and timely_elapsed is not None and cost is not None:
+    if is_ancestor and proofs is not None and proofs.token is not None:
+        api.check_deadline()
+        # The initial observation page considers at most 30 distinct runs.
+        if len(proofs.pairs) < 30:
+            proofs.pairs.add(pair)
+    if is_ancestor and timely_elapsed is not None and cost is not None:
         try:
             cost.record_restore_positive((source, implementation), timely_elapsed)
         except Exception:
@@ -4153,7 +4203,7 @@ def _service_after_identity(
 
     run_number = current_run.get("run_number")
     history = ObservationHistory(prior_expected=type(run_number) is int and run_number > 1)
-    with phase("history_restore"), api.observation_budget():
+    with phase("history_restore"), api.observation_budget(), _initial_ancestry_proofs(api):
         previous = previous_state(api, implementation, default_branch, now, history=history)
     from .recovery import (
         AccountingAdmissionIncomplete,

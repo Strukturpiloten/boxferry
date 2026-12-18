@@ -532,9 +532,8 @@ class RequestedCallbackCostTests(unittest.TestCase):
                     self.assertFalse(core.source_ancestor(client, OLDER, IMPLEMENTATION))
                     self.assertFalse(core.source_ancestor(client, IMPLEMENTATION, OLDER))
                     self.assertFalse(core.source_ancestor(client, OLDER, IMPLEMENTATION))
-                    # Preserve the existing proof rule. A distinct pair with
-                    # identical status is excluded from affirmative metrics.
-                    self.assertTrue(core.source_ancestor(client, OLDER, IMPLEMENTATION))
+                    # Distinct immutable SHAs cannot have an identical comparison.
+                    self.assertFalse(core.source_ancestor(client, OLDER, IMPLEMENTATION))
                     self.assertTrue(core.source_ancestor(client, OLDER, IMPLEMENTATION))
                     self.assertFalse(core.source_ancestor(client, "8" * 40, IMPLEMENTATION))
                     with (
