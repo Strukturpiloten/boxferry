@@ -15,6 +15,7 @@ from unittest.mock import call, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
+from test_admission_job import held_files
 from test_dependencies import cargo_metadata, cargo_record
 from test_eligibility import (
     API,
@@ -318,7 +319,8 @@ class ScheduledScanTests(unittest.TestCase):
     def test_unmarked_protected_caller_probe_is_shared_by_pr_and_queue(self) -> None:
         self.set_pulls(17)
         self.set_queue()
-        caller = (Path(__file__).resolve().parents[2] / CALLER).read_bytes()
+        # This protected base remains unmarked even when the checkout adopts v2.
+        caller = held_files()[CALLER]
         path = f"contents/{CALLER}?ref={BASE}"
         self.api.responses[path] = {
             "type": "file",
