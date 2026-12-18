@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from urllib.request import Request
 
 import test_eligibility as fixtures
+from test_admission_job import held_files
 from test_retry_cutover import CutoverAPI
 
 from boxferry_ci import admission_job, retry_cutover, retry_evidence
@@ -48,7 +49,8 @@ class OrdinaryReceiptWaitTests(unittest.TestCase):
             "full_name": fixtures.REPOSITORY,
         }
         self.api.responses[f"compare/{fixtures.BASE}...main"] = {"status": "identical"}
-        self.caller = (Path(__file__).resolve().parents[2] / admission_job.CALLER).read_bytes()
+        # This event base models an unmarked caller even after consumer adoption.
+        self.caller = held_files()[admission_job.CALLER]
         self.api.files(fixtures.BASE, {admission_job.CALLER: self.caller})
         self.elapsed = 0.0
         self.opens: list[tuple[str, float, float]] = []
