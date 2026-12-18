@@ -19,7 +19,6 @@ from unittest.mock import patch
 import test_recovery as authored
 import test_retry_cutover as cutover
 from test_admission_job import (
-    ROOT,
     SIDE,
     A,
     B,
@@ -28,6 +27,7 @@ from test_admission_job import (
     N,
     complete_enrolled_publisher,
     enrolled_files,
+    held_files,
 )
 from test_dependencies import cargo_metadata, cargo_record
 
@@ -371,7 +371,7 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         get.assert_not_called()
 
     def test_adoption_candidate_cannot_select_new_scope_on_legacy_base(self) -> None:
-        self.api.files(B, {admission_job.CALLER: (ROOT / admission_job.CALLER).read_bytes()})
+        self.api.files(B, {admission_job.CALLER: held_files()[admission_job.CALLER]})
         self.api.files(N, enrolled_files(C))
         state = self.visit(1, "pull_request")
         self.assertNotIn(core.ADMISSION_RECEIPT_CONTEXT, state["reports"][N])

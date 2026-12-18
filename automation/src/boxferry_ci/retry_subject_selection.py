@@ -10,7 +10,9 @@ import math
 import os
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from threading import RLock
@@ -22,6 +24,7 @@ from . import retry_accounting as accounting
 from . import retry_subject as subject_proof
 
 if TYPE_CHECKING:
+    from . import retained_quote
     from .retry_ledger_scoped_bridge import InitiatingScopedClaimHost, ScopedLocalHostBridge
     from .scoped_preparation import WriterEvidence
 
@@ -34,6 +37,39 @@ RETAINED_LIMITS = accounting.Limits(
     accounting.Cost(5, 8),
     accounting.Cost(2, 4.5),
 )
+
+
+ORDINARY_LIMITS = accounting.Limits(
+    accounting.Cost(181, 87.5),
+    accounting.Cost(163, 68.5),
+    accounting.Cost(160, 65),
+    accounting.Cost(5, 8),
+    accounting.Cost(2, 4.5),
+)
+_ORDINARY_SETUP = accounting.Cost(13, 14)
+_ORDINARY_FINAL_REQUESTS = (
+    ORDINARY_LIMITS.before_reproof.requests - ORDINARY_LIMITS.before_confirmation.requests
+)
+_ORDINARY_ENROLLED_ROUTES = (accounting.Route.ORDINARY, accounting.Route.RETAINED_ORIGINAL)
+
+
+def _one_protected_hop[T](
+    meter: retry_routes.RequestMeter, read: Callable[[retry_routes.RequestMeter], T]
+) -> T:
+    attempts = 0
+    paid = False
+
+    def charge() -> float:
+        nonlocal attempts, paid
+        attempts += 1
+        _require(attempts == 1, "ordinary protected proof exceeded its one-hop read")
+        timeout = meter.charge()
+        paid = True
+        return timeout
+
+    result = read(retry_routes.RequestMeter(charge, meter.check_deadline, meter.require_headroom))
+    _require(attempts == 1 and paid, "ordinary protected proof lacks one exact paid read")
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +323,76 @@ def _history_proof(
     )
 
 
+@dataclass(slots=True)
+class _OrdinaryAdmission:
+    bridge: ScopedLocalHostBridge
+    grant: ScopedSubjectGrant
+    proof: retry_routes.RouteProof
+    meter: retry_routes.RequestMeter
+    owner: tuple[int, int, object | None]
+    token: Token[_OrdinaryAdmission | None] | None = None
+    attempted: bool = False
+
+
+_ORDINARY_ADMISSION: ContextVar[_OrdinaryAdmission | None] = ContextVar(
+    "ordinary_admission", default=None
+)
+
+
+@contextmanager
+def _ordinary_admission(
+    bridge: ScopedLocalHostBridge,
+    grant: ScopedSubjectGrant,
+    proof: retry_routes.RouteProof,
+    meter: retry_routes.RequestMeter,
+) -> Generator[None]:
+    from .retry_ledger_scoped_bridge import _visit_owner
+
+    _require(_ORDINARY_ADMISSION.get() is None, "ordinary reservation cannot be nested")
+    admission = _OrdinaryAdmission(bridge, grant, proof, meter, _visit_owner())
+    admission.token = _ORDINARY_ADMISSION.set(admission)
+    try:
+        yield
+    finally:
+        token = admission.token
+        admission.token = None
+        assert token is not None
+        _ORDINARY_ADMISSION.reset(token)
+
+
+def _require_ordinary_admission(
+    bridge: ScopedLocalHostBridge,
+    grant: ScopedSubjectGrant,
+    proof: retry_routes.RouteProof,
+    *,
+    meter: retry_routes.RequestMeter | None = None,
+) -> None:
+    from .retry_ledger_scoped_bridge import _visit_owner
+
+    visit = _ORDINARY_ADMISSION.get()
+    message = "ordinary reservation requires the verified live admission scope"
+    _require(
+        visit is not None
+        and visit.token is not None
+        and visit.owner == _visit_owner()
+        and visit.bridge is bridge
+        and visit.grant is grant
+        and visit.proof is proof,
+        message,
+    )
+    assert visit is not None and visit.token is not None
+    # A copied Context carries the value, but cannot reset the original token.
+    try:
+        _ORDINARY_ADMISSION.reset(visit.token)
+    except ValueError as error:
+        raise subject_proof.Refused(message) from error
+    visit.token = _ORDINARY_ADMISSION.set(visit)
+    _require(not visit.attempted, "ordinary reservation host already attempted")
+    if meter is not None:
+        _require(meter is visit.meter, "ordinary reservation host meter changed")
+        visit.attempted = True
+
+
 def live_deadline(grant: ScopedSubjectGrant) -> float:
     _require(
         type(grant.deadline) in {int, float}
@@ -354,7 +460,9 @@ class ScopedSubjectSelection:
         *,
         context: recovery.ServiceContext,
     ) -> ScopedSubjectGrant:
-        deadline = self._protected_bridge().issue_deadline
+        bridge = self._protected_bridge()
+        bridge.require_priced_route(route)
+        deadline = bridge.issue_deadline
         _require(
             type(deadline) is float and math.isfinite(deadline) and time.monotonic() < deadline,
             "scoped retry lacks the original authenticated issue deadline",
@@ -389,6 +497,11 @@ class ScopedSubjectSelection:
         context: recovery.ServiceContext,
         for_route: bool,
     ) -> ScopedSubjectGrant:
+        if self._bridge is not None and self._bridge.ordinary_only:
+            _require(
+                self._proof_cost.requests == 2,
+                "ordinary reservation requires exactly two protected proof requests",
+            )
         with self._lock:
             _require(os.getpid() == self._pid and not self._issued, "scoped selection already used")
             self._issued = True
@@ -409,6 +522,7 @@ class ScopedSubjectSelection:
         context: recovery.ServiceContext,
         prior: retry_cutover.SubjectSettlement | None = None,
         read_bound: float | None = None,
+        cold: retained_quote.ColdProof | None = None,
     ) -> ScopedSubjectGrant:
         _require(
             type(birth) is subject_proof.Subject
@@ -464,8 +578,14 @@ class ScopedSubjectSelection:
         meter = retry_routes.RequestMeter(charge, check, reserve)
         reserve(self._proof_cost)
         check()
+        ordinary = self._bridge is not None and self._bridge.ordinary_only
+
+        def read[T](operation: Callable[[retry_routes.RequestMeter], T]) -> T:
+            return _one_protected_hop(meter, operation) if ordinary else operation(meter)
+
         try:
-            record = self._controller.read_record(birth, meter, until)
+            with cold.port() if cold is not None else nullcontext():
+                record = read(lambda hop: self._controller.read_record(birth, hop, until))
         except OSError as error:
             raise recovery.AccountingPreclaimDeferred(
                 "protected subject record read unavailable"
@@ -486,11 +606,21 @@ class ScopedSubjectSelection:
             and route in record.routes,
             "protected subject selection differs from the original birth",
         )
+        if ordinary:
+            _require(
+                route is accounting.Route.ORDINARY and record.routes == _ORDINARY_ENROLLED_ROUTES,
+                "ordinary reservation requires the exact enrolled route tuple",
+            )
         subject_proof._validate_catalog(catalog)
         _require(time.monotonic() < until, "scoped proof deadline expired")
         challenge = secrets.token_hex(32)
         try:
-            live = self._controller.read_live(record, challenge, route, live_base, meter, until)
+            with cold.port() if cold is not None else nullcontext():
+                live = read(
+                    lambda hop: self._controller.read_live(
+                        record, challenge, route, live_base, hop, until
+                    )
+                )
         except OSError as error:
             raise recovery.AccountingPreclaimDeferred(
                 "protected live subject read unavailable"
@@ -612,7 +742,10 @@ class ScopedSubjectSelection:
         context: recovery.ServiceContext,
         retained_evidence: WriterEvidence | None = None,
         retained_cost: accounting.Cost | None = None,
+        cold_proof: retained_quote.ColdProof | None = None,
     ) -> None:
+        from . import retry_ledger_scoped_bridge
+
         with self._lock:
             _require(
                 os.getpid() == self._pid
@@ -624,6 +757,7 @@ class ScopedSubjectSelection:
             _require(self._issued_for_route, "scoped proof-only grant cannot dispatch")
             self._used = True
         bridge = self._protected_bridge()
+        bridge.require_priced_route(grant.route)
         _require(grant.deadline == bridge.issue_deadline, "protected issue deadline changed")
         birth = grant.birth.subject
         _require(api.repository == birth.repository, "scoped grant belongs to another repository")
@@ -647,7 +781,7 @@ class ScopedSubjectSelection:
             )
         else:
             _require(
-                retained_evidence is None and retained_cost is None,
+                retained_evidence is None and retained_cost is None and cold_proof is None,
                 "ordinary scoped dispatch cannot use retained evidence",
             )
         _check_route(grant, initial)
@@ -665,6 +799,36 @@ class ScopedSubjectSelection:
             "scoped route lacks authenticated observation enrollment",
         )
         assert observer is not None
+        ordinary = bridge.ordinary_only
+        objects = api._ordinary_objects
+        digests = api._retained_reader_digests
+
+        def require_ordinary_reader() -> None:
+            if not ordinary:
+                return
+            _require(
+                objects is not None
+                and api._ordinary_objects is objects
+                and objects.verified_scoped_reader == grant.original_reader
+                and objects.selected_original is not None
+                and accounting.Graph.from_candidate(objects.selected_original)
+                == initial.binding.original
+                and digests is not None
+                and api._retained_reader_digests is digests
+                and len(digests) == len(recovery.READER_CLOSURE)
+                and {key[2] for key in digests} == set(recovery.READER_CLOSURE)
+                and all(
+                    key[:2] == (core.PRODUCER_REPOSITORY, grant.original_reader)
+                    and key[3] == "100644"
+                    and subject_proof._sha(key[4])
+                    and type(digest) is bytes
+                    and len(digest) == 32
+                    for key, digest in digests.items()
+                ),
+                "ordinary reservation requires the exact same-visit scoped and common readers",
+            )
+
+        require_ordinary_reader()
 
         def require_settlement() -> None:
             retry_selection.require_subject_settlement(
@@ -673,8 +837,18 @@ class ScopedSubjectSelection:
 
         require_settlement()
         deadline = live_deadline(grant)
+        cold_module = None
+        if cold_proof is not None:
+            _require(
+                api._scoped_reader_revision is not None
+                and api._scoped_reader_revision == initial.scope.implementation,
+                "cold retained source has not been verified",
+            )
+            from . import retained_quote as cold_module
 
-        def prove(meter: retry_routes.RequestMeter) -> None:
+        def prove(
+            meter: retry_routes.RequestMeter, cold: retained_quote.ColdProof | None = None
+        ) -> None:
             _require(
                 self._prove(
                     birth,
@@ -685,6 +859,7 @@ class ScopedSubjectSelection:
                     context=context,
                     prior=grant.settlement,
                     read_bound=min(api.deadline, live_deadline(grant)),
+                    cold=cold,
                 )
                 == grant,
                 "protected scoped subject changed",
@@ -692,15 +867,76 @@ class ScopedSubjectSelection:
 
         qualified: retry_routes.QualifiedAdmission | None = None
         admitted_host: InitiatingScopedClaimHost | None = None
+        active_cold: retained_quote.ColdProof | None = None
+        cold_quote = getattr(bridge, "cold_retained_quote", None)
+        cold_host = getattr(bridge, "cold_retained_host", None)
+        cold_scope = getattr(bridge, "cold_retained_visit", None)
+        visit_type = getattr(retry_ledger_scoped_bridge, "ColdRetainedVisit", None)
 
         def admit(
             proof: retry_routes.RouteProof, meter: retry_routes.RequestMeter
         ) -> retry_routes.QualifiedAdmission | None:
-            nonlocal qualified, admitted_host
+            nonlocal active_cold
             prove(meter)
             require_settlement()
+            require_ordinary_reader()
+            if ordinary:
+                with _ordinary_admission(bridge, grant, proof, meter):
+                    return admit_selected(proof, meter, None)
+            with ExitStack() as ports:
+                offer = None
+                if (
+                    cold_module is not None
+                    and type(cold_proof) is cold_module.ColdProof
+                    and cold_proof.api is api
+                    and cold_proof.matches(initial, grant)
+                    and self._proof_cost.requests == 2
+                    and callable(cold_quote)
+                    and callable(cold_host)
+                    and callable(cold_scope)
+                    and callable(visit_type)
+                ):
+
+                    def revalidate() -> bool:
+                        return cold_proof.matches(initial, grant)
+
+                    visit = visit_type(grant, proof, meter, bridge.issue_deadline, revalidate)
+                    ports.enter_context(
+                        cold_module._enrollment(
+                            visit, cold_proof, grant, proof, meter, bridge.issue_deadline
+                        )
+                    )
+                    ports.enter_context(cold_scope(visit))
+                    try:
+                        offer = cold_quote(grant, proof, cold_module.LIMITS)
+                    except OSError as error:
+                        raise recovery.AccountingPreclaimDeferred(
+                            "cold retained admission quote unavailable"
+                        ) from error
+                    if offer is None:
+                        ports.close()
+                    else:
+                        _require(
+                            type(offer) is ScopedAdmissionQuote
+                            and type(offer.setup) is accounting.Cost
+                            and type(offer.before_claim) is accounting.Cost
+                            and offer
+                            == ScopedAdmissionQuote(
+                                cold_module.SETUP, cold_module.LIMITS.before_claim
+                            ),
+                            "cold retained bridge returned different qualified limits",
+                        )
+                        active_cold = cold_proof
+                return admit_selected(proof, meter, offer)
+
+        def admit_selected(
+            proof: retry_routes.RouteProof,
+            meter: retry_routes.RequestMeter,
+            offer: ScopedAdmissionQuote | None,
+        ) -> retry_routes.QualifiedAdmission | None:
+            nonlocal qualified, admitted_host
             try:
-                quote = bridge.admission_quote(grant, proof)
+                quote = bridge.admission_quote(grant, proof) if offer is None else offer
             except OSError as error:
                 raise recovery.AccountingPreclaimDeferred(
                     "scoped admission quote unavailable"
@@ -709,7 +945,21 @@ class ScopedSubjectSelection:
                 type(quote) is ScopedAdmissionQuote
                 and type(quote.setup) is accounting.Cost
                 and type(quote.before_claim) is accounting.Cost
-                and (retained_cost is None or quote.before_claim == retained_cost)
+                and (
+                    retained_cost is None
+                    or active_cold is not None
+                    or quote.before_claim == retained_cost
+                )
+                and (
+                    ordinary
+                    or objects is None
+                    or objects.verified_scoped_reader is None
+                    or quote.before_claim.requests >= RETAINED_LIMITS.before_claim.requests
+                )
+                and (
+                    not ordinary
+                    or quote == ScopedAdmissionQuote(_ORDINARY_SETUP, ORDINARY_LIMITS.before_claim)
+                )
                 and meter.require_headroom is not None,
                 "scoped setup and claim lack an exact bounded quote",
             )
@@ -727,7 +977,14 @@ class ScopedSubjectSelection:
                 ) from error
             require_settlement()
             try:
-                host = bridge.host(grant, proof, deadline, meter)
+                if active_cold is None:
+                    host = bridge.host(grant, proof, deadline, meter)
+                else:
+                    _require(
+                        active_cold.matches(initial, grant), "cold retained working set changed"
+                    )
+                    assert callable(cold_host) and cold_module is not None
+                    host = cold_host(grant, proof, deadline, meter, cold_module.LIMITS)
                 if host is None:
                     return None
                 _require(
@@ -751,6 +1008,7 @@ class ScopedSubjectSelection:
                 and type(verdict.checkpoint) is accounting.Checkpoint
                 and type(verdict.limits) is accounting.Limits
                 and verdict.limits.before_claim == quote.before_claim
+                and (not ordinary or verdict.limits == ORDINARY_LIMITS)
                 and type(verdict.admission.writer) is accounting.Writer
                 and subject_proof._id(verdict.admission.writer.job)
                 and _scope(verdict.admission.writer.scope, birth)
@@ -767,7 +1025,11 @@ class ScopedSubjectSelection:
             )
             if retained_cost is not None:
                 _require(
-                    _retained_limits(verdict.limits),
+                    (
+                        _retained_limits(verdict.limits)
+                        if active_cold is None
+                        else cold_module is not None and verdict.limits == cold_module.LIMITS
+                    ),
                     "retained host limits do not cover the protected claim and reproof phases",
                 )
             stage = retry_selection.bind_scoped_claim(
@@ -784,20 +1046,31 @@ class ScopedSubjectSelection:
             return replace(verdict, ledger=guarded, witness=guarded)
 
         def reprove() -> retry_routes.RouteProof:
-            updated = final()
-            _check_route(grant, updated)
-            prove(final_meter)
-            require_settlement()
-            assert qualified is not None
-            retry_selection.bind_scoped_claim(
-                context,
-                updated,
-                qualified,
-                enrollment_cutover=observer.cutover,
-                subject_record=grant.authority_record,
-                subject_lineage=grant.lineage,
-            )
-            return updated
+            require_ordinary_reader()
+            previous = api.request_limit
+            if ordinary:
+                # The canonical clone inherits the live ceiling. Both redirect hops
+                # and the subsequent protected grant reads use this same counter.
+                api.request_limit = min(previous, api.requests + _ORDINARY_FINAL_REQUESTS)
+            try:
+                with active_cold.reproof() if active_cold is not None else nullcontext():
+                    updated = final()
+                    _check_route(grant, updated)
+                    prove(final_meter, active_cold)
+                require_ordinary_reader()
+                require_settlement()
+                assert qualified is not None
+                retry_selection.bind_scoped_claim(
+                    context,
+                    updated,
+                    qualified,
+                    enrollment_cutover=observer.cutover,
+                    subject_record=grant.authority_record,
+                    subject_lineage=grant.lineage,
+                )
+                return updated
+            finally:
+                api.request_limit = previous
 
         def attempt() -> None:
             record_attempt()

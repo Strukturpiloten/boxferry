@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -23,6 +23,7 @@ class RetainedObservation:
     authority: PreparationAuthority
     preparation: ledger.RunScope
     before_claim: ledger.Cost
+    cold_read_cost: ledger.Cost | None = None
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,10 @@ class ScopedRetry:
     birth: subject.Subject
     selection: selection.ScopedSubjectSelection
     retained: RetainedObservation | None = None
+
+    @property
+    def has_retained_observation(self) -> bool:
+        return type(self.retained) is RetainedObservation
 
     def dispatch(
         self,
@@ -339,6 +344,9 @@ def dispatch(
         with reader_scope(api):
             with retry_routes.scoped_proof_window(api, selection.live_deadline(grant)):
                 initial = prove()
+            # Final reproof always pays for both immutable ancestry reads again.
+            if api._ordinary_objects is not None:
+                api._ordinary_objects.ancestry = None
             scoped.selection.dispatch(
                 grant,
                 api,
@@ -372,6 +380,13 @@ def dispatch_retained(
         and choice.before_claim.seconds >= selection.RETAINED_LIMITS.before_claim.seconds,
         "retained scoped route lacks the qualified request quote",
     )
+    cold_enabled = (
+        type(choice.cold_read_cost) is ledger.Cost and choice.cold_read_cost.requests == 1
+    )
+    if cold_enabled and (
+        api._scoped_reader_revision is None or api._scoped_reader_revision != implementation
+    ):
+        raise recovery.RecoveryRefused("cold retained source has not been verified")
     birth = scoped.birth
     original = core.Candidate(
         birth.base, birth.tested, birth.pr, birth.head, "renovate[bot]", "Bot", "pull_request"
@@ -482,20 +497,35 @@ def dispatch_retained(
                 latest = evidence.dependency_state
                 return evidence
 
-            with retry_routes.scoped_proof_window(api, deadline):
+            cold = None
+            if cold_enabled:
+                from .retained_quote import ColdProof
+
+                cold = ColdProof(api, original, target)
+            with (
+                retry_routes.scoped_proof_window(api, deadline),
+                cold.tracking() if cold is not None else nullcontext(),
+            ):
                 initial_evidence = prove(None)
                 initial = route_proof(initial_evidence)
+                if cold is not None and not cold.bind(snapshots, initial, grant, initial_evidence):
+                    cold = None
+
+            def final() -> retry_routes.RouteProof:
+                core._refresh_retained_immutable_inventory(api)
+                return route_proof(prove(initial_evidence))
 
             scoped.selection.dispatch(
                 grant,
                 api,
                 initial,
-                lambda: route_proof(prove(initial_evidence)),
+                final,
                 record_spend,
                 record_spend,
                 context=context,
                 retained_evidence=initial_evidence,
                 retained_cost=choice.before_claim,
+                cold_proof=cold,
             )
     except (recovery.RecoveryProofDeferred, recovery.RecoveryRefusedAfterObservation):
         raise

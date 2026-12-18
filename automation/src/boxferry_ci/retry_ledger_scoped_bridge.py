@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import math
+import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable
+from asyncio import current_task
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Lock
+from threading import Lock, get_ident
 from typing import Protocol
 
 from . import retry_accounting as ledger
@@ -54,6 +58,50 @@ class BridgePorts:
     ]
 
 
+COLD_RETAINED_LIMITS = ledger.Limits(
+    ledger.Cost(152, 87.5),
+    ledger.Cost(134, 68.5),
+    ledger.Cost(131, 65),
+    ledger.Cost(5, 8),
+    ledger.Cost(2, 4.5),
+)
+_COLD_RETAINED_SETUP = ledger.Cost(13, 14)
+
+
+@dataclass(frozen=True, slots=True)
+class ColdRetainedVisit:
+    """The trusted route's exact same-visit class proof and its pure drift check.
+
+    Revalidate the proved request shape, bounded ports and cache working set
+    without I/O. The route still enforces the class at every paid reproof hop.
+    The bridge can accept this evidence only under a separately opted-in owner.
+    """
+
+    grant: subject.ScopedSubjectGrant
+    proof: RouteProof
+    meter: RequestMeter
+    issue_deadline: float
+    revalidate: Callable[[], bool]
+
+
+def _visit_owner() -> tuple[int, int, object | None]:
+    try:
+        task = current_task()
+    except RuntimeError:
+        task = None
+    return os.getpid(), get_ident(), task
+
+
+@dataclass
+class _ColdWindow:
+    visit: ColdRetainedVisit
+    owner: tuple[int, int, object | None]
+    # This token binds the actual lexical Context. ContextVar values alone
+    # would also be visible to a synchronously copied Context.
+    token: Token[_ColdWindow | None] | None = None
+    attempted: bool = False
+
+
 class InitiatingScopedClaimHost(subject.ScopedClaimHost, Protocol):
     @property
     def initiation_deadline(self) -> float: ...
@@ -73,6 +121,7 @@ class _RequestedSelection:
     proof: RouteProof
     until: float
     expiry: datetime
+    revalidate_price: Callable[[], None] | None = None
 
     def tighten_expiry(self, expiry: datetime) -> None:
         monotonic = time.monotonic()
@@ -253,6 +302,8 @@ class ScopedLocalHostBridge:
         maintenance: RequestMeter,
         *,
         issue_deadline: float,
+        allow_cold_retained: bool = False,
+        approve_cold_retained: Callable[[ColdRetainedVisit], bool] | None = None,
     ) -> None:
         require(
             type(issue_deadline) is float
@@ -271,6 +322,22 @@ class ScopedLocalHostBridge:
         setup = self._entry + bounds.scoped.admission
         self._quote = subject.ScopedAdmissionQuote(
             ledger.Cost(setup.requests, setup.seconds), limits.before_claim
+        )
+        if self.ordinary_only:
+            require(
+                bounds.selection_authority.requests == 1
+                and self._quote.setup == subject._ORDINARY_SETUP,
+                "ordinary reservation requires the exact paid bridge setup",
+            )
+        self._cold_enabled = (
+            allow_cold_retained is True
+            and callable(approve_cold_retained)
+            and limits == subject.RETAINED_LIMITS
+            and self._quote.setup == _COLD_RETAINED_SETUP
+        )
+        self._approve_cold_retained = approve_cold_retained
+        self._cold_scope: ContextVar[_ColdWindow | None] = ContextVar(
+            "scoped_bridge_cold_retained", default=None
         )
         self._lock = Lock()
         self._request: _RequestedSelection | None = None
@@ -295,10 +362,132 @@ class ScopedLocalHostBridge:
         """The independent original monotonic deadline passed unchanged to issue."""
         return self._issue_deadline
 
+    @property
+    def ordinary_only(self) -> bool:
+        return type(self._limits) is ledger.Limits and self._limits == subject.ORDINARY_LIMITS
+
+    def require_priced_route(self, route: ledger.Route) -> None:
+        if self.ordinary_only:
+            require(
+                route is ledger.Route.ORDINARY, "ordinary reservation cannot price a retained route"
+            )
+
     def admission_quote(
         self, grant: subject.ScopedSubjectGrant, proof: RouteProof
     ) -> subject.ScopedAdmissionQuote:
+        self.require_priced_route(grant.route)
+        if self.ordinary_only:
+            subject._require_ordinary_admission(self, grant, proof)
+            subject._check_route(grant, proof)
         return self._quote
+
+    @contextmanager
+    def cold_retained_visit(self, visit: ColdRetainedVisit, /) -> Generator[None]:
+        """Scope the optional pure quote and exactly one host attempt to this visit."""
+        if not self._cold_enabled:
+            yield
+            return
+        require(self._cold_scope.get() is None, "nested cold retained pricing is unavailable")
+        require(type(visit) is ColdRetainedVisit, "cold retained pricing lacks an exact visit")
+        window = _ColdWindow(visit, _visit_owner())
+        window.token = self._cold_scope.set(window)
+        try:
+            yield
+        finally:
+            token = window.token
+            window.token = None
+            assert token is not None
+            self._cold_scope.reset(token)
+
+    def _active_cold_window(self) -> _ColdWindow | None:
+        window = self._cold_scope.get()
+        if window is None or window.owner != _visit_owner() or window.token is None:
+            return None
+        try:
+            self._cold_scope.reset(window.token)
+        except ValueError:
+            return None
+        # Restore the same binding immediately. This rotates only the private
+        # context token, without recording a quote or changing any approval.
+        window.token = self._cold_scope.set(window)
+        return window
+
+    def _matches_cold_visit(
+        self,
+        visit: ColdRetainedVisit,
+        grant: subject.ScopedSubjectGrant,
+        proof: RouteProof,
+        limits: ledger.Limits,
+    ) -> bool:
+        if not (
+            type(grant) is subject.ScopedSubjectGrant
+            and type(proof) is RouteProof
+            and type(limits) is ledger.Limits
+            and limits == COLD_RETAINED_LIMITS
+            and visit.grant is grant
+            and visit.proof is proof
+            and type(visit.meter) is RequestMeter
+            and type(visit.issue_deadline) is float
+            and type(grant.deadline) is float
+            and visit.issue_deadline == grant.deadline == self.issue_deadline
+            and grant.route is ledger.Route.RETAINED_ORIGINAL
+            and grant.subject_boundary.minimum == self.minimum
+        ):
+            return False
+        expiry = proof.retained_archive_expires_at
+        if type(expiry) is not datetime or expiry.tzinfo is not UTC or expiry <= _utc_now():
+            return False
+        try:
+            subject.live_deadline(grant)
+            subject._check_route(grant, proof)
+        except birth_proof.Refused:
+            return False
+        approve = self._approve_cold_retained
+        return (
+            approve is not None
+            and approve(visit) is True
+            and callable(visit.revalidate)
+            and visit.revalidate() is True
+        )
+
+    def cold_retained_quote(
+        self, grant: subject.ScopedSubjectGrant, proof: RouteProof, limits: ledger.Limits, /
+    ) -> subject.ScopedAdmissionQuote | None:
+        window = self._active_cold_window()
+        if (
+            window is None
+            or window.attempted
+            or not self._matches_cold_visit(window.visit, grant, proof, limits)
+        ):
+            return None
+        return subject.ScopedAdmissionQuote(_COLD_RETAINED_SETUP, COLD_RETAINED_LIMITS.before_claim)
+
+    def cold_retained_host(
+        self,
+        grant: subject.ScopedSubjectGrant,
+        proof: RouteProof,
+        deadline: float,
+        meter: RequestMeter,
+        limits: ledger.Limits,
+        /,
+    ) -> InitiatingScopedClaimHost | None:
+        window = self._active_cold_window()
+        require(
+            window is not None and not window.attempted, "cold retained host lacks its unused visit"
+        )
+        assert window is not None
+        window.attempted = True
+
+        def revalidate() -> None:
+            require(
+                self._active_cold_window() is window
+                and meter is window.visit.meter
+                and self._matches_cold_visit(window.visit, grant, proof, limits),
+                "cold retained price differs from the current exact visit",
+            )
+
+        revalidate()
+        return self._host(grant, proof, deadline, meter, COLD_RETAINED_LIMITS, revalidate)
 
     def _authenticate(self, meter: RequestMeter) -> Selection | None:
         requested = self._request
@@ -351,6 +540,7 @@ class ScopedLocalHostBridge:
             )
             and len(set(record.routes)) == len(record.routes)
             and expected.route in record.routes
+            and (not self.ordinary_only or record.routes == subject._ORDINARY_ENROLLED_ROUTES)
             and live.subject_boundary == expected.subject_boundary
             and live.route is expected.route
             and live.live_base == expected.live_base
@@ -404,6 +594,8 @@ class ScopedLocalHostBridge:
         requested.tighten_expiry(
             min(live.expires_at, admission.deadline, admission.leaf_expires_at)
         )
+        if requested.revalidate_price is not None:
+            requested.revalidate_price()
         return selected
 
     def host(
@@ -413,7 +605,25 @@ class ScopedLocalHostBridge:
         deadline: float,
         meter: RequestMeter,
     ) -> InitiatingScopedClaimHost | None:
+        require(
+            self._cold_scope.get() is None,
+            "full scoped host requires leaving cold retained pricing",
+        )
+        return self._host(grant, proof, deadline, meter, self._limits, None)
+
+    def _host(
+        self,
+        grant: subject.ScopedSubjectGrant,
+        proof: RouteProof,
+        deadline: float,
+        meter: RequestMeter,
+        limits: ledger.Limits,
+        revalidate_price: Callable[[], None] | None,
+    ) -> InitiatingScopedClaimHost | None:
         require(type(grant) is subject.ScopedSubjectGrant, "scoped bridge lacks an exact grant")
+        self.require_priced_route(grant.route)
+        if self.ordinary_only:
+            subject._require_ordinary_admission(self, grant, proof, meter=meter)
         subject._check_route(grant, proof)
         require(
             type(deadline) is float
@@ -429,7 +639,11 @@ class ScopedLocalHostBridge:
         else:
             require(expiry is None, "ordinary scoped proof contains a retained expiry")
         requested = _RequestedSelection(
-            grant, proof, deadline, min(grant.expires_at, expiry or grant.expires_at)
+            grant,
+            proof,
+            deadline,
+            min(grant.expires_at, expiry or grant.expires_at),
+            revalidate_price,
         )
         requested.tighten_expiry(requested.expiry)
         owner_meter = self.owner.meter(meter)
@@ -462,11 +676,11 @@ class ScopedLocalHostBridge:
         cost = self._quote
         reserve(
             ledger.Cost(
-                cost.setup.requests + cost.before_claim.requests,
-                cost.setup.seconds + cost.before_claim.seconds,
+                cost.setup.requests + limits.before_claim.requests,
+                cost.setup.seconds + limits.before_claim.seconds,
             )
         )
-        tail = _plus(self._bounds.scoped.admission, self._limits.before_claim)
+        tail = _plus(self._bounds.scoped.admission, limits.before_claim)
         setup = _Setup(live_meter, self._entry, tail, deadline).meter()
         require(self._lock.acquire(blocking=False), "scoped bridge selection is busy")
         try:
@@ -477,7 +691,9 @@ class ScopedLocalHostBridge:
                 self._request = None
             if selected is None:
                 return None
-            sender = self.owner.controller.route(selected, self._limits)
+            sender = self.owner.controller.route(selected, limits)
+            if revalidate_price is not None:
+                revalidate_price()
             self.owner.controller.enroll(selected, setup)
             setup.check_deadline()
         except sqlite3.Error as error:
@@ -491,7 +707,7 @@ class ScopedLocalHostBridge:
             _Setup(
                 live_meter,
                 self._bounds.scoped.admission,
-                self._limits.before_claim,
+                limits.before_claim,
                 requested.until,
             ),
             selected,

@@ -74,32 +74,82 @@ def complete_enrolled_publisher(api: authored.API, run_id: int) -> None:
     api.responses[f"actions/artifacts/{artifact['id']}"] = deepcopy(artifact)
 
 
-def projected_caller(raw: bytes) -> bytes:
-    renamed = raw.replace(
+# Exact held source and the only two reviewed caller edits. Qualify the
+# checkout before using it as a template for an independently pinned fixture.
+HELD_CALLER_SHA256 = "2b8cbd80d1648e9546a2edef1d8d35af1d487902669b6f71f51ded6235d77f5a"
+CALLER_EDITS = (
+    (
         b"  lockfile-release-age:\n    name: Dependency eligibility\n",
         b"  lockfile-release-age:\n"
         b"    name: ${{ (github.event_name == 'pull_request' "
         b"|| github.event_name == 'merge_group') "
         b"&& 'BoxFerry dependency admission v2' || 'Dependency eligibility' }}\n",
-    )
-    return renamed.replace(
-        b"\n  devcontainer-validation:\n",
-        b"      boxferry_admission_v2: true\n\n  devcontainer-validation:\n",
-    ).replace(b"\n\n      boxferry_admission_v2", b"\n      boxferry_admission_v2")
+    ),
+    (
+        b"\n\n  devcontainer-validation:\n",
+        b"\n      boxferry_admission_v2: true\n\n  devcontainer-validation:\n",
+    ),
+)
 
 
-def enrolled_files(authority: str) -> dict[str, bytes]:
+def checkout_files() -> dict[str, bytes]:
     paths = [
         *(ROOT / ".github/workflows").iterdir(),
         ROOT / admission.MANIFEST_PATH,
         ROOT / subject.POLICY,
     ]
-    files = {
-        path.relative_to(ROOT).as_posix(): path.read_bytes().replace(A.encode(), authority.encode())
-        for path in paths
-    }
-    files[subject.CALLER] = projected_caller(files[subject.CALLER])
+    files = {}
+    for path in paths:
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o111:
+            raise core.EligibilityError("fixture template requires regular nonexecutable files")
+        files[path.relative_to(ROOT).as_posix()] = path.read_bytes()
     return files
+
+
+def fixture_files(
+    source: dict[str, bytes], authority: str, *, held: bool = False
+) -> dict[str, bytes]:
+    pin, policy = admission.parse_manifest(source[admission.MANIFEST_PATH])
+    if policy != subject.POLICY:
+        raise core.EligibilityError("fixture template has a different admission policy")
+    expected = core.revision(authority).encode()
+    caller = source[subject.CALLER]
+    if pin == A:
+        if hashlib.sha256(caller).hexdigest() != HELD_CALLER_SHA256:
+            raise core.EligibilityError("fixture template is not the exact held caller")
+        for before, after in CALLER_EDITS:
+            caller = caller.replace(before, after, 1)
+    if not subject.reviewed_caller(caller, pin):
+        raise core.EligibilityError("fixture template is not the reviewed adopted caller")
+    checked = {**source, subject.CALLER: caller}
+    api = authored.API()
+    api.repository = subject.REPOSITORY
+    api.files(B, checked)
+    subject.workflow_catalog(api, B, B, pin)
+    rebound = {
+        path: raw.replace(pin.encode(), expected)
+        if path in subject.PINNED_WORKFLOWS or path == admission.MANIFEST_PATH
+        else raw
+        for path, raw in checked.items()
+    }
+    if held:
+        if authority != A:
+            raise core.EligibilityError("held fixture requires the held authority")
+        caller = rebound[subject.CALLER]
+        for before, after in CALLER_EDITS:
+            caller = caller.replace(after, before, 1)
+        if hashlib.sha256(caller).hexdigest() != HELD_CALLER_SHA256:
+            raise core.EligibilityError("held fixture did not reproduce the exact caller")
+        rebound[subject.CALLER] = caller
+    return rebound
+
+
+def enrolled_files(authority: str) -> dict[str, bytes]:
+    return fixture_files(checkout_files(), authority)
+
+
+def held_files() -> dict[str, bytes]:
+    return fixture_files(checkout_files(), A, held=True)
 
 
 class AdmissionJobTests(unittest.TestCase):
@@ -179,9 +229,11 @@ class AdmissionJobTests(unittest.TestCase):
         )
         canonical = {path: (ROOT / path).read_bytes() for path in recovery.READER_CLOSURE}
         self.api.files(C, canonical)
-        self.original = (ROOT / subject.CALLER).read_bytes()
+        self.held = held_files()
+        self.original = self.held[subject.CALLER]
         files = enrolled_files(C)
         self.adopted = files[subject.CALLER]
+        self.adopted_manifest = files[admission.MANIFEST_PATH]
         for sha in (B, N):
             self.api.files(sha, files)
         self.enterContext(patch.object(core, "build_opener", return_value=self.api))
@@ -487,17 +539,15 @@ class AdmissionJobTests(unittest.TestCase):
                 self.adopted.replace(b"contents: read", b"contents: write", 1), C
             )
         )
-        manifest = (ROOT / admission.MANIFEST_PATH).read_bytes()
+        manifest = self.held[admission.MANIFEST_PATH]
         self.assertEqual(admission.parse_manifest(manifest), (A, subject.POLICY))
-        self.assertEqual(
-            admission.parse_manifest(manifest.replace(A.encode(), C.encode())), (C, subject.POLICY)
-        )
+        self.assertEqual(admission.parse_manifest(self.adopted_manifest), (C, subject.POLICY))
         proposed, protected = Path("/fixtures/proposed"), Path("/fixtures/protected")
         git = GitFixture(proposed, protected)
         git.heads = {proposed: C, protected: B}
         git.files[protected] = {
             admission.MANIFEST_PATH: (b"100644", manifest),
-            subject.POLICY: (b"100644", (ROOT / subject.POLICY).read_bytes()),
+            subject.POLICY: (b"100644", self.held[subject.POLICY]),
         }
         for mode in ("pull_request", "merge_group"):
             with self.subTest(mode=mode):
@@ -631,3 +681,95 @@ class AdmissionJobTests(unittest.TestCase):
         api._admission_receipt_bases.clear()
         with self.assertRaisesRegex(core.EligibilityError, "not the reviewed caller"):
             core.merged_queue_completion(api, source, merged.C, "main", merged.NOW, absent)
+
+
+class AdmissionFixtureTests(unittest.TestCase):
+    def test_checkout_caller_matches_its_actual_manifest(self) -> None:
+        source = checkout_files()
+        pin, policy = admission.parse_manifest(source[admission.MANIFEST_PATH])
+        self.assertEqual(policy, subject.POLICY)
+        caller = source[subject.CALLER]
+        if pin == A:
+            self.assertEqual(hashlib.sha256(caller).hexdigest(), HELD_CALLER_SHA256)
+            self.assertFalse(subject.reviewed_caller(caller, pin))
+            self.assertIsNone(recovery.reader_shape(caller, pin))
+        else:
+            self.assertTrue(subject.reviewed_caller(caller, pin))
+            self.assertEqual(caller.count(b"boxferry_admission_v2: true"), 1)
+            with self.assertRaises(recovery.RecoveryRefused):
+                recovery.reader_shape(caller, pin)
+        fixture_files(source, C)
+
+    def test_held_and_distinct_adopted_inputs_build_identical_fixtures(self) -> None:
+        held = held_files()
+        distinct = "9" * 40
+        self.assertNotIn(distinct, (A, C))
+        adopted = fixture_files(held, distinct)
+        self.assertEqual(
+            admission.parse_manifest(adopted[admission.MANIFEST_PATH]), (distinct, subject.POLICY)
+        )
+        self.assertTrue(subject.reviewed_caller(adopted[subject.CALLER], distinct))
+        self.assertEqual(adopted[subject.CALLER].count(b"boxferry_admission_v2: true"), 1)
+        self.assertEqual(fixture_files(adopted, A, held=True), held)
+        expected = fixture_files(held, C)
+        self.assertEqual(fixture_files(adopted, C), expected)
+        self.assertEqual(enrolled_files(C), expected)
+        self.assertTrue(subject.reviewed_caller(expected[subject.CALLER], C))
+
+    def test_fixture_refuses_malformed_or_inconsistent_checkout_inputs(self) -> None:
+        held = held_files()
+        adopted = fixture_files(held, "9" * 40)
+        manifest = admission.MANIFEST_PATH
+        caller = subject.CALLER
+        workflow = core.WORKFLOW_PATH
+        for label, inputs, path, raw, reason in (
+            ("broken manifest", held, manifest, b"{", "valid UTF-8 JSON"),
+            (
+                "changed policy",
+                held,
+                manifest,
+                held[manifest].replace(subject.POLICY.encode(), b"scripts/other.json"),
+                "different admission policy",
+            ),
+            (
+                "unknown held caller",
+                held,
+                caller,
+                held[caller] + b"\n# changed\n",
+                "not the exact held caller",
+            ),
+            (
+                "adopted caller under held pin",
+                adopted,
+                manifest,
+                held[manifest],
+                "not the exact held caller",
+            ),
+            (
+                "held caller under adopted pin",
+                adopted,
+                caller,
+                held[caller],
+                "not the reviewed adopted caller",
+            ),
+            (
+                "duplicate v2 input",
+                adopted,
+                caller,
+                adopted[caller].replace(
+                    b"      boxferry_admission_v2: true\n",
+                    b"      boxferry_admission_v2: true\n      boxferry_admission_v2: true\n",
+                ),
+                "not the reviewed adopted caller",
+            ),
+            (
+                "wrong adopted pin",
+                adopted,
+                manifest,
+                adopted[manifest].replace(b"9" * 40, b"8" * 40),
+                "not the reviewed adopted caller",
+            ),
+            ("mixed listener pin", adopted, workflow, held[workflow], "workflow pin is ambiguous"),
+        ):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, reason):
+                fixture_files({**inputs, path: raw}, C)
