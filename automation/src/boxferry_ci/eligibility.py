@@ -37,6 +37,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from enum import IntFlag, auto
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
@@ -1447,11 +1448,41 @@ def decode_artifact(raw: bytes) -> dict[str, Any]:
     return value
 
 
+class _PublisherMismatch(IntFlag):
+    SEEN = auto()
+    CREATED_AT = auto()
+    UPDATED_AT = auto()
+
+
 @dataclass
 class ReceiptObservation:
     """Display-only observation from an existing, bounded receipt lookup."""
 
     outcome: str = "unknown"
+    _publisher_mismatch: _PublisherMismatch | None = None
+    _timed_out: bool = False
+
+    def _record_publisher_mismatch(self, latest: dict[str, Any], exact: dict[str, Any]) -> None:
+        mismatch = self._publisher_mismatch
+        if mismatch is None or (exact.get("status"), exact.get("conclusion")) != (
+            "completed",
+            "success",
+        ):
+            return
+        mismatch |= _PublisherMismatch.SEEN
+        for name, label in (
+            ("created_at", _PublisherMismatch.CREATED_AT),
+            ("updated_at", _PublisherMismatch.UPDATED_AT),
+        ):
+            first, second = latest.get(name), exact.get(name)
+            if (
+                type(first) is str
+                and type(second) is str
+                and max(len(first), len(second)) <= 64
+                and first != second
+            ):
+                mismatch |= label
+        self._publisher_mismatch = mismatch
 
 
 def complete_artifact_inventory(listing: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5794,6 +5825,9 @@ def verified_candidate_receipt(
                     api,
                     run,
                     registration_verified=registration_verified,
+                    observation=observation
+                    if not require_queue_scope and not allow_retained
+                    else None,
                 )
             registration_verified = True
         if queue_exact is not None:
@@ -6116,7 +6150,15 @@ def wait_for_candidate(
     if not isinstance(default_branch, str) or not default_branch:
         raise EligibilityError("repository has no authoritative default branch")
     while True:
-        probe = None if observation is None else ReceiptObservation()
+        probe = (
+            None
+            if observation is None
+            else ReceiptObservation(
+                _publisher_mismatch=(
+                    None if observation._publisher_mismatch is None else _PublisherMismatch(0)
+                )
+            )
+        )
         try:
             with api.receipt_budget(deadline=deadline):
                 if _queue_read is not None:
@@ -6160,7 +6202,12 @@ def wait_for_candidate(
                 observation.outcome = probe.outcome
             return report
         remaining = deadline - time.monotonic()
+        if probe is not None and observation is not None and probe._publisher_mismatch:
+            assert observation._publisher_mismatch is not None
+            observation._publisher_mismatch |= probe._publisher_mismatch
         if remaining <= 0:
+            if observation is not None:
+                observation._timed_out = True
             return receipt_timeout(head, expected_base_sha, expected_binding)
         if probe is not None and observation is not None:
             observation.outcome = probe.outcome
@@ -6410,6 +6457,21 @@ _RECEIPT_EVIDENCE = {
     "untrusted": "visible evidence did not establish a trusted exact receipt",
     "unknown": "no completed exact receipt was established by this visit",
 }
+_PUBLISHER_MISMATCH_SUMMARY = {
+    _PublisherMismatch.SEEN: (
+        "At least one poll rejected a completed publisher pair because its records disagreed."
+    ),
+    _PublisherMismatch.SEEN | _PublisherMismatch.CREATED_AT: (
+        "At least one poll rejected a completed publisher pair with different `created_at` values."
+    ),
+    _PublisherMismatch.SEEN | _PublisherMismatch.UPDATED_AT: (
+        "At least one poll rejected a completed publisher pair with different `updated_at` values."
+    ),
+    _PublisherMismatch.SEEN | _PublisherMismatch.CREATED_AT | _PublisherMismatch.UPDATED_AT: (
+        "Across the rejected completed publisher pairs, polls observed differences "
+        "in `created_at` and `updated_at`."
+    ),
+}
 
 
 def _policy_disposition(report: dict[str, Any]) -> str:
@@ -6577,10 +6639,17 @@ def wait_operator_summary(report: dict[str, Any], observation: ReceiptObservatio
     base = f"Base {_display_sha(report.get('base_sha'))}.\n\n"
     if "results" not in report:
         evidence = observation.outcome if observation.outcome != "exact" else "unknown"
+        mismatch = observation._publisher_mismatch
+        publisher_evidence = (
+            _PUBLISHER_MISMATCH_SUMMARY[mismatch] + "\n\n"
+            if observation._timed_out and mismatch
+            else ""
+        )
         return (
             header
             + base
             + f"Receipt evidence: {_RECEIPT_EVIDENCE[evidence]} before the waiter deadline.\n\n"
+            + publisher_evidence
             + "Dependency maturity and independent CI outcomes remain unknown to this waiter. "
             + "Callbacks and schedules can re-evaluate metadata. Any CI retry requires separate "
             + "authority and an exact eligible run.\n"
@@ -7073,6 +7142,13 @@ def main(argv: list[str] | None = None) -> int:
                         receipt_context = (
                             hosted_ordinary_context(*waiter_graph) if binding is None else None
                         )
+                    if (
+                        options.summary is not None
+                        and hosted_event == "pull_request"
+                        and binding is not None
+                        and not binding.allow_retained
+                    ):
+                        observation._publisher_mismatch = _PublisherMismatch(0)
                     payload = wait_for_candidate(
                         api,
                         options.candidate_sha,
@@ -7097,6 +7173,7 @@ def main(argv: list[str] | None = None) -> int:
             code = 0 if payload.get("status") == "pass" else 1
         rendered = summary(payload)
         if options.command == "wait" and time.monotonic() >= deadline:
+            observation._timed_out = True
             payload = receipt_timeout(options.candidate_sha, options.expected_base_sha, None)
             rendered = summary(payload)
             code = 1
