@@ -37,6 +37,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from enum import IntFlag, auto
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
@@ -1447,11 +1448,41 @@ def decode_artifact(raw: bytes) -> dict[str, Any]:
     return value
 
 
+class _PublisherMismatch(IntFlag):
+    SEEN = auto()
+    CREATED_AT = auto()
+    UPDATED_AT = auto()
+
+
 @dataclass
 class ReceiptObservation:
     """Display-only observation from an existing, bounded receipt lookup."""
 
     outcome: str = "unknown"
+    _publisher_mismatch: _PublisherMismatch | None = None
+    _timed_out: bool = False
+
+    def _record_publisher_mismatch(self, latest: dict[str, Any], exact: dict[str, Any]) -> None:
+        mismatch = self._publisher_mismatch
+        if mismatch is None or (exact.get("status"), exact.get("conclusion")) != (
+            "completed",
+            "success",
+        ):
+            return
+        mismatch |= _PublisherMismatch.SEEN
+        for name, label in (
+            ("created_at", _PublisherMismatch.CREATED_AT),
+            ("updated_at", _PublisherMismatch.UPDATED_AT),
+        ):
+            first, second = latest.get(name), exact.get(name)
+            if (
+                type(first) is str
+                and type(second) is str
+                and max(len(first), len(second)) <= 64
+                and first != second
+            ):
+                mismatch |= label
+        self._publisher_mismatch = mismatch
 
 
 def complete_artifact_inventory(listing: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5794,6 +5825,9 @@ def verified_candidate_receipt(
                     api,
                     run,
                     registration_verified=registration_verified,
+                    observation=observation
+                    if not require_queue_scope and not allow_retained
+                    else None,
                 )
             registration_verified = True
         if queue_exact is not None:
@@ -6116,7 +6150,15 @@ def wait_for_candidate(
     if not isinstance(default_branch, str) or not default_branch:
         raise EligibilityError("repository has no authoritative default branch")
     while True:
-        probe = None if observation is None else ReceiptObservation()
+        probe = (
+            None
+            if observation is None
+            else ReceiptObservation(
+                _publisher_mismatch=(
+                    None if observation._publisher_mismatch is None else _PublisherMismatch(0)
+                )
+            )
+        )
         try:
             with api.receipt_budget(deadline=deadline):
                 if _queue_read is not None:
@@ -6160,7 +6202,12 @@ def wait_for_candidate(
                 observation.outcome = probe.outcome
             return report
         remaining = deadline - time.monotonic()
+        if probe is not None and observation is not None and probe._publisher_mismatch:
+            assert observation._publisher_mismatch is not None
+            observation._publisher_mismatch |= probe._publisher_mismatch
         if remaining <= 0:
+            if observation is not None:
+                observation._timed_out = True
             return receipt_timeout(head, expected_base_sha, expected_binding)
         if probe is not None and observation is not None:
             observation.outcome = probe.outcome
@@ -6246,6 +6293,77 @@ def _summary_reason(value: object) -> str:
     return "Details unavailable; inspect the trusted eligibility receipt"
 
 
+def _dependency_result_lines(results: object, *, include_paths: bool) -> list[str]:
+    lines: list[str] = []
+    if not isinstance(results, list):
+        lines.append("Dependency result details unavailable.")
+    elif not results:
+        lines.append("No dependency result details were returned.")
+    else:
+        failed_results = []
+        waiting_results = []
+        actionable_count = 0
+        unavailable = False
+        fedora_age_waived = False
+        for result in results:
+            if not isinstance(result, dict) or result.get("status") not in (
+                "pass",
+                "waiting",
+                "failure",
+            ):
+                unavailable = True
+                continue
+            if result["status"] == "pass":
+                if result.get("age_policy") == "podman-fedora-45-digest-only":
+                    fedora_age_waived = True
+                continue
+            actionable_count += 1
+            bucket = failed_results if result["status"] == "failure" else waiting_results
+            if len(bucket) < _SUMMARY_RESULT_LIMIT:
+                bucket.append(result)
+        actionable = (failed_results + waiting_results)[:_SUMMARY_RESULT_LIMIT]
+        for result in actionable:
+            name = _summary_field(
+                result.get("name"),
+                r"(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9][A-Za-z0-9._/-]*",
+            )
+            version = _summary_field(
+                result.get("version"), r"(?:v?[0-9][A-Za-z0-9._+-]*|[a-f0-9]{40})", 64
+            )
+            identity = f"`{name}`" if name else "dependency (identity unavailable)"
+            if version:
+                identity += f" version `{version}`"
+            details = [f"{identity}: {result['status']}"]
+            if result["status"] != "pass":
+                details.append(_summary_reason(result.get("reason")))
+                retry = _summary_retry(result.get("retry_at"))
+                if retry:
+                    details.append(f"recheck after `{retry}`")
+            path = (
+                _summary_field(result.get("path"), r"[A-Za-z0-9._/-]+") if include_paths else None
+            )
+            if (
+                path
+                and not path.startswith("/")
+                and all(part not in {"", ".", ".."} for part in path.split("/"))
+            ):
+                details.append(f"file `{path}`")
+            lines.append("- " + "; ".join(details) + ".")
+        if fedora_age_waived:
+            lines.append(
+                "The 72-hour observation hold was waived for an isolated PodmanLens "
+                "Fedora 45 digest update. The canonical tag and exact index were verified."
+            )
+        if unavailable:
+            lines.append("Dependency result details unavailable.")
+        elif not actionable:
+            lines.append("No waiting or failed dependency results were returned.")
+        omitted = actionable_count - len(actionable)
+        if omitted > 0:
+            lines.append(f"- {omitted} additional waiting or failed dependency results omitted.")
+    return lines
+
+
 def _wait_summary(payload: dict[str, object]) -> str:
     status = payload.get("status")
     if not isinstance(status, str) or status not in {"pass", "waiting", "failure"}:
@@ -6262,7 +6380,8 @@ def _wait_summary(payload: dict[str, object]) -> str:
                         "Completion callbacks and schedules can evaluate later; "
                         "this source binding does not authorize an automatic rerun."
                         if payload.get("binding_capability") == "fresh-pr-base-v1"
-                        else "Service events and scheduled rechecks retry automatically."
+                        else "Service events or a schedule can recheck eligibility. "
+                        "Rerunning CI requires separate authority and an exact eligible run."
                     ),
                 ]
             )
@@ -6270,73 +6389,7 @@ def _wait_summary(payload: dict[str, object]) -> str:
             lines.append(_summary_reason(payload["reason"]) + ".")
     else:
         lines.append("Eligibility receipt returned.")
-        results = payload["results"]
-        if not isinstance(results, list):
-            lines.append("Dependency result details unavailable.")
-        elif not results:
-            lines.append("No dependency result details were returned.")
-        else:
-            failed_results = []
-            waiting_results = []
-            actionable_count = 0
-            unavailable = False
-            fedora_age_waived = False
-            for result in results:
-                if not isinstance(result, dict) or result.get("status") not in (
-                    "pass",
-                    "waiting",
-                    "failure",
-                ):
-                    unavailable = True
-                    continue
-                if result["status"] == "pass":
-                    if result.get("age_policy") == "podman-fedora-45-digest-only":
-                        fedora_age_waived = True
-                    continue
-                actionable_count += 1
-                bucket = failed_results if result["status"] == "failure" else waiting_results
-                if len(bucket) < _SUMMARY_RESULT_LIMIT:
-                    bucket.append(result)
-            actionable = (failed_results + waiting_results)[:_SUMMARY_RESULT_LIMIT]
-            for result in actionable:
-                name = _summary_field(
-                    result.get("name"),
-                    r"(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9][A-Za-z0-9._/-]*",
-                )
-                version = _summary_field(
-                    result.get("version"), r"(?:v?[0-9][A-Za-z0-9._+-]*|[a-f0-9]{40})", 64
-                )
-                identity = f"`{name}`" if name else "dependency (identity unavailable)"
-                if version:
-                    identity += f" version `{version}`"
-                details = [f"{identity}: {result['status']}"]
-                if result["status"] != "pass":
-                    details.append(_summary_reason(result.get("reason")))
-                    retry = _summary_retry(result.get("retry_at"))
-                    if retry:
-                        details.append(f"recheck after `{retry}`")
-                path = _summary_field(result.get("path"), r"[A-Za-z0-9._/-]+")
-                if (
-                    path
-                    and not path.startswith("/")
-                    and all(part not in {"", ".", ".."} for part in path.split("/"))
-                ):
-                    details.append(f"file `{path}`")
-                lines.append("- " + "; ".join(details) + ".")
-            if fedora_age_waived:
-                lines.append(
-                    "The 72-hour observation hold was waived for an isolated PodmanLens "
-                    "Fedora 45 digest update. The canonical tag and exact index were verified."
-                )
-            if unavailable:
-                lines.append("Dependency result details unavailable.")
-            elif not actionable:
-                lines.append("No waiting or failed dependency results were returned.")
-            omitted = actionable_count - len(actionable)
-            if omitted > 0:
-                lines.append(
-                    f"- {omitted} additional waiting or failed dependency results omitted."
-                )
+        lines.extend(_dependency_result_lines(payload["results"], include_paths=True))
     rendered = "\n".join(lines) + "\n"
     if len(rendered.encode("utf-8")) > _SUMMARY_BYTE_LIMIT:
         return header + "\nDependency results omitted because the display limit was exceeded.\n"
@@ -6354,10 +6407,18 @@ def summary(payload: dict[str, Any]) -> str:
         "",
     ]
     for head, report in payload["reports"].items():
-        retry = (
-            f"; next automatic recheck after {report['retry_at']}" if report.get("retry_at") else ""
-        )
-        lines.append(f"- PR #{report['pull_request']}, `{head}`: {report['status']}{retry}.")
+        retry = _summary_retry(report.get("retry_at"))
+        recheck = f"; earliest metadata recheck after `{retry}`" if retry else ""
+        lines.append(f"- PR #{report['pull_request']}, `{head}`: {report['status']}{recheck}.")
+        if report["status"] == "waiting":
+            last_hold = _latest_age_hold(report)
+            if last_hold is not None:
+                lines.append(
+                    f"  Latest known age threshold: `{last_hold}`. Other eligibility checks apply."
+                )
+            if "results" in report:
+                details = _dependency_result_lines(report["results"], include_paths=False)
+                lines.extend(f"  {row}" for row in details)
         if report.get("protected_queue_required") is True:
             lines.append(
                 "  Historical hint/base metadata only; the original immutable waiter must "
@@ -6395,6 +6456,21 @@ _RECEIPT_EVIDENCE = {
     "publishing": "a publisher was still running; no usable receipt was verified",
     "untrusted": "visible evidence did not establish a trusted exact receipt",
     "unknown": "no completed exact receipt was established by this visit",
+}
+_PUBLISHER_MISMATCH_SUMMARY = {
+    _PublisherMismatch.SEEN: (
+        "At least one poll rejected a completed publisher pair because its records disagreed."
+    ),
+    _PublisherMismatch.SEEN | _PublisherMismatch.CREATED_AT: (
+        "At least one poll rejected a completed publisher pair with different `created_at` values."
+    ),
+    _PublisherMismatch.SEEN | _PublisherMismatch.UPDATED_AT: (
+        "At least one poll rejected a completed publisher pair with different `updated_at` values."
+    ),
+    _PublisherMismatch.SEEN | _PublisherMismatch.CREATED_AT | _PublisherMismatch.UPDATED_AT: (
+        "Across the rejected completed publisher pairs, polls observed differences "
+        "in `created_at` and `updated_at`."
+    ),
 }
 
 
@@ -6530,24 +6606,28 @@ class OperatorObservations:
         self.refused[number] = reason
 
 
+def _latest_age_hold(report: dict[str, Any]) -> str | None:
+    results = report.get("results")
+    if not isinstance(results, list):
+        return None
+    return max(
+        (
+            timestamp
+            for item in results
+            if isinstance(item, dict)
+            and item.get("status") == "waiting"
+            and isinstance(reason := item.get("reason"), str)
+            and reason in _HOLD_REASONS
+            and (timestamp := _summary_retry(item.get("retry_at"))) is not None
+        ),
+        key=utc,
+        default=None,
+    )
+
+
 def _wait_recheck(report: dict[str, Any]) -> str:
     next_time = _summary_retry(report.get("retry_at"))
-    results = report.get("results")
-    last_hold = None
-    if isinstance(results, list):
-        last_hold = max(
-            (
-                timestamp
-                for item in results
-                if isinstance(item, dict)
-                and item.get("status") == "waiting"
-                and isinstance(reason := item.get("reason"), str)
-                and reason in _HOLD_REASONS
-                and (timestamp := _summary_retry(item.get("retry_at"))) is not None
-            ),
-            key=utc,
-            default=None,
-        )
+    last_hold = _latest_age_hold(report)
     next_recheck = f" Next metadata recheck `{next_time}`." if next_time else ""
     latest_hold = f" Last known age hold `{last_hold}`." if last_hold else ""
     return next_recheck + latest_hold
@@ -6559,10 +6639,17 @@ def wait_operator_summary(report: dict[str, Any], observation: ReceiptObservatio
     base = f"Base {_display_sha(report.get('base_sha'))}.\n\n"
     if "results" not in report:
         evidence = observation.outcome if observation.outcome != "exact" else "unknown"
+        mismatch = observation._publisher_mismatch
+        publisher_evidence = (
+            _PUBLISHER_MISMATCH_SUMMARY[mismatch] + "\n\n"
+            if observation._timed_out and mismatch
+            else ""
+        )
         return (
             header
             + base
             + f"Receipt evidence: {_RECEIPT_EVIDENCE[evidence]} before the waiter deadline.\n\n"
+            + publisher_evidence
             + "Dependency maturity and independent CI outcomes remain unknown to this waiter. "
             + "Callbacks and schedules can re-evaluate metadata. Any CI retry requires separate "
             + "authority and an exact eligible run.\n"
@@ -7055,6 +7142,13 @@ def main(argv: list[str] | None = None) -> int:
                         receipt_context = (
                             hosted_ordinary_context(*waiter_graph) if binding is None else None
                         )
+                    if (
+                        options.summary is not None
+                        and hosted_event == "pull_request"
+                        and binding is not None
+                        and not binding.allow_retained
+                    ):
+                        observation._publisher_mismatch = _PublisherMismatch(0)
                     payload = wait_for_candidate(
                         api,
                         options.candidate_sha,
@@ -7079,6 +7173,7 @@ def main(argv: list[str] | None = None) -> int:
             code = 0 if payload.get("status") == "pass" else 1
         rendered = summary(payload)
         if options.command == "wait" and time.monotonic() >= deadline:
+            observation._timed_out = True
             payload = receipt_timeout(options.candidate_sha, options.expected_base_sha, None)
             rendered = summary(payload)
             code = 1

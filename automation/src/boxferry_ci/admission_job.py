@@ -236,6 +236,7 @@ def exact_receipt_publisher(
     *,
     terminal_unusable: bool = False,
     registration_verified: bool = False,
+    observation: core.ReceiptObservation | None = None,
 ) -> tuple[object, ...]:
     """Bind the completed attempt for a receipt or a terminal publication prefix."""
     exact = _receipt_publisher_attempt(
@@ -243,6 +244,8 @@ def exact_receipt_publisher(
     )
     identity = tuple(run.get(field) for field in PUBLISHER_FIELDS)
     if identity != tuple(exact.get(field) for field in PUBLISHER_FIELDS):
+        if observation is not None and not terminal_unusable:
+            observation._record_publisher_mismatch(run, exact)
         raise core.EligibilityError("BoxFerry admission receipt exact publisher attempt changed")
     return identity
 

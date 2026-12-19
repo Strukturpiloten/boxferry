@@ -9,14 +9,14 @@ import os
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from contextvars import copy_context
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, tzinfo
 from functools import partial
 from pathlib import Path
-from typing import Any, Concatenate
+from typing import Any, Concatenate, Self
 from unittest.mock import patch
 from urllib.request import Request
 
@@ -35,7 +35,7 @@ from test_admission_job import (
 )
 from test_dependencies import cargo_metadata, cargo_record
 
-from boxferry_ci import admission_job, fresh_binding, recovery
+from boxferry_ci import admission_job, fresh_binding, recovery, retry_evidence
 from boxferry_ci import eligibility as core
 
 
@@ -47,6 +47,28 @@ class QueuePollTrace:
     absent: int = 0
     elapsed: float = 0
     direct_zip: bool = False
+
+
+@dataclass(frozen=True)
+class OrdinaryWaitTrace:
+    code: int
+    stdout: str
+    stderr: str
+    summary: str
+    calls: tuple[tuple[str, int, float, float], ...]
+    sleeps: tuple[float, ...]
+
+
+_REJECTED_PAIR = "At least one poll rejected a completed publisher pair"
+_TIMEOUT_NOTES = {
+    "created_at": f"{_REJECTED_PAIR} with different `created_at` values.",
+    "updated_at": f"{_REJECTED_PAIR} with different `updated_at` values.",
+    "both": (
+        "Across the rejected completed publisher pairs, polls observed differences "
+        "in `created_at` and `updated_at`."
+    ),
+    "generic": f"{_REJECTED_PAIR} because its records disagreed.",
+}
 
 
 class AdmissionReceiptContextTests(unittest.TestCase):
@@ -294,6 +316,8 @@ class AdmissionReceiptContextTests(unittest.TestCase):
                     {"pass": 0, "infrastructure": 2}.get(expected, 1),
                 )
             text = summary.read_text()
+            if role == "merge_group":
+                self.assertTrue(all(note not in text for note in _TIMEOUT_NOTES.values()))
             self.assertEqual(self.api.posts, posts)
             urls = [entry.args[0].full_url for entry in open_provider.call_args_list]
             self.assertEqual(client.requests, len(urls))
@@ -474,6 +498,300 @@ class AdmissionReceiptContextTests(unittest.TestCase):
 
     def test_pr_statuses_hosted_wait_and_completed_receipt_reuse(self) -> None:
         self.writer_waiter_reuse("pull_request")
+
+    def ordinary_timeout_read(
+        self,
+        polls: tuple[str, ...],
+        *,
+        with_summary: bool = True,
+        attempt: int = 1,
+        expire_after_render: bool = False,
+        expire_after_refusal: bool = False,
+        timeout: int = 11,
+    ) -> OrdinaryWaitTrace:
+        routes = self.queue_poll_routes()[:9]
+        latest = self.api.responses["actions/runs/2001"]
+        exact = self.api.responses["actions/runs/2001/attempts/1"]
+        start = core.utc(latest["updated_at"]) + timedelta(seconds=2)
+        client = core.GitHub(self.api.repository, "fixture")
+        outgoing = self.api.open
+        renderer = core.summary
+        stdout, stderr = io.StringIO(), io.StringIO()
+        calls: list[tuple[str, int, float, float]] = []
+        sleeps: list[float] = []
+        posts = self.api.posts.copy()
+        elapsed = 0.0
+        requested = -1
+
+        class Wall(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> Self:
+                instant = (start + timedelta(seconds=elapsed)).astimezone(tz)
+                return cls.combine(instant.date(), instant.timetz())
+
+        def sleep(seconds: float) -> None:
+            nonlocal elapsed
+            sleeps.append(seconds)
+            elapsed += seconds
+
+        def open_response(request: Request, timeout: float) -> io.BytesIO:
+            nonlocal requested
+            url = request.full_url
+            self.assertEqual(request.get_method(), "GET")
+            calls.append((url, client.requests, elapsed, timeout))
+            if url == routes[0]:
+                requested += 1
+                if polls[requested] == "missing":
+                    return io.BytesIO(b"[]")
+            if url == routes[4]:
+                response = exact.copy()
+                change = polls[requested]
+                if change in {"created_at", "updated_at"}:
+                    response[change] = (core.utc(latest[change]) + timedelta(seconds=1)).isoformat()
+                elif change == "generic":
+                    response["run_number"] += 1
+                elif change == "unfinished":
+                    response.update(status="in_progress", conclusion=None)
+                else:
+                    self.assertEqual(change, "exact")
+                return io.BytesIO(json.dumps(response).encode())
+            return outgoing(request, timeout)
+
+        def render(report: dict[str, Any]) -> str:
+            nonlocal elapsed
+            text = renderer(report)
+            if expire_after_render and "results" in report:
+                self.assertLess(elapsed, timeout)
+                elapsed = float(timeout)
+            return text
+
+        def finish_refusal[**P](
+            read: Callable[P, dict[str, Any] | None],
+        ) -> Callable[P, dict[str, Any] | None]:
+            def at_poll_end(*args: P.args, **kwargs: P.kwargs) -> dict[str, Any] | None:
+                nonlocal elapsed
+                try:
+                    return read(*args, **kwargs)
+                except core.EligibilityError:
+                    self.assertEqual(requested, len(polls) - 1)
+                    self.assertLess(elapsed, timeout)
+                    elapsed = float(timeout)
+                    raise
+
+            return at_poll_end
+
+        with tempfile.TemporaryDirectory() as temporary:
+            event = Path(temporary) / "event.json"
+            summary_path = Path(temporary) / "summary.md"
+            event.write_text(
+                json.dumps(
+                    {
+                        "pull_request": {
+                            "number": 17,
+                            "base": {"ref": "main", "sha": B},
+                            "head": {"sha": H},
+                        }
+                    }
+                )
+            )
+            args = [
+                "wait",
+                "--repository",
+                self.api.repository,
+                "--implementation-revision",
+                C,
+                "--candidate-sha",
+                N,
+                "--expected-base-sha",
+                B,
+                "--timeout",
+                str(timeout),
+            ]
+            if with_summary:
+                args.extend(("--summary", str(summary_path)))
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GITHUB_ACTIONS": "true",
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_REPOSITORY": self.api.repository,
+                        "GITHUB_SHA": N,
+                        "GITHUB_EVENT_PATH": str(event),
+                        "GITHUB_RUN_ATTEMPT": str(attempt),
+                        "GITHUB_RUN_ID": "50",
+                        "GH_TOKEN": "fixture",
+                    },
+                    clear=True,
+                ),
+                patch.object(core, "GitHub", return_value=client),
+                patch.object(core, "build_opener", return_value=self.api),
+                patch.object(self.api, "open", side_effect=open_response),
+                patch.object(core, "time", monotonic=lambda: elapsed, sleep=sleep),
+                patch.object(core, "datetime", Wall),
+                patch.object(core, "summary", side_effect=render)
+                if expire_after_render
+                else nullcontext(),
+                patch.object(
+                    core, "candidate_receipt", side_effect=finish_refusal(core.candidate_receipt)
+                )
+                if expire_after_refusal
+                else nullcontext(),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                code = core.main(args)
+            self.assertEqual(summary_path.is_file(), with_summary)
+            human = summary_path.read_text() if with_summary else ""
+
+        self.assertEqual(self.api.posts, posts)
+        self.assertEqual(client.requests, len(calls))
+        self.assertEqual([charge for _, charge, _, _ in calls], list(range(1, len(calls) + 1)))
+        self.assertEqual(requested + 1, len(polls))
+        if polls:
+            self.assertEqual(next(i for i, row in enumerate(calls) if row[0] == routes[0]), 13)
+            lengths = {"missing": 1, "exact": 9}
+            expected = [url for poll in polls for url in routes[: lengths.get(poll, 5)]]
+            self.assertEqual([url for url, _, _, _ in calls[13:]], expected)
+        else:
+            self.assertEqual(calls, [])
+        return OrdinaryWaitTrace(
+            code, stdout.getvalue(), stderr.getvalue(), human, tuple(calls), tuple(sleeps)
+        )
+
+    def assert_ordinary_timeout_note(
+        self, trace: OrdinaryWaitTrace, note: str | None, sleeps: tuple[float, ...]
+    ) -> None:
+        self.assertEqual(trace.code, 1)
+        self.assertEqual(trace.stdout, core.summary(core.receipt_timeout(N, B, None)))
+        self.assertEqual(trace.stderr, "")
+        self.assertNotIn(retry_evidence.HOLD_MARKER, trace.stdout)
+        self.assertEqual(trace.sleeps, sleeps)
+        for label, sentence in _TIMEOUT_NOTES.items():
+            self.assertEqual(trace.summary.count(sentence), int(label == note))
+        latest = self.api.responses["actions/runs/2001"]
+        for field in ("created_at", "updated_at"):
+            self.assertNotIn(latest[field], trace.summary)
+            self.assertNotIn(
+                (core.utc(latest[field]) + timedelta(seconds=1)).isoformat(), trace.summary
+            )
+        self.assertNotIn(self.api.repository, trace.summary)
+        self.assertNotIn(
+            "BoxFerry admission receipt exact publisher attempt changed", trace.summary
+        )
+
+    def test_ordinary_timeout_reports_only_observed_completed_pair_disagreements(self) -> None:
+        self.visit(1, "pull_request")
+        for polls, note, sleeps in (
+            (("created_at",), "created_at", (1,)),
+            (("updated_at",), "updated_at", (1,)),
+            (("generic",), "generic", (1,)),
+            (("unfinished",), None, (1,)),
+            (("missing",), None, (1,)),
+            (("missing", "created_at"), "created_at", (10, 1)),
+            (("updated_at", "missing"), "updated_at", (10, 1)),
+            (("created_at", "updated_at"), "both", (10, 1)),
+            ((), None, ()),
+        ):
+            with self.subTest(polls=polls):
+                timeout = 11 if len(polls) == 2 else len(polls)
+                trace = self.ordinary_timeout_read(polls, timeout=timeout)
+                self.assert_ordinary_timeout_note(trace, note, sleeps)
+                silent = self.ordinary_timeout_read(polls, timeout=timeout, with_summary=False)
+                self.assertEqual(
+                    trace,
+                    OrdinaryWaitTrace(
+                        silent.code,
+                        silent.stdout,
+                        silent.stderr,
+                        trace.summary,
+                        silent.calls,
+                        silent.sleeps,
+                    ),
+                )
+        final = self.ordinary_timeout_read(("missing", "created_at"), expire_after_refusal=True)
+        self.assert_ordinary_timeout_note(final, "created_at", (10,))
+
+    def test_ordinary_timeout_diagnostic_excludes_later_attempts(self) -> None:
+        self.visit(1, "pull_request")
+        ordinary = self.ordinary_timeout_read(("updated_at",), timeout=1)
+        later = self.ordinary_timeout_read(("updated_at",), attempt=2, timeout=1)
+        self.assert_ordinary_timeout_note(ordinary, "updated_at", (1,))
+        self.assert_ordinary_timeout_note(later, None, (1,))
+        self.assertEqual(later.calls, ordinary.calls)
+
+    def test_ordinary_timeout_witness_is_hidden_by_any_timely_authentic_report(self) -> None:
+        for status in ("pass", "waiting", "failure"):
+            with self.subTest(status=status):
+                self.setUp()
+                state = self.visit(1, "pull_request", status)
+                if status == "waiting":
+                    report = state["reports"][N]
+                    first = core.utc(state["observed_at"]) - timedelta(hours=1)
+                    retry = (first + timedelta(hours=72)).isoformat()
+                    report.update(
+                        retry_at=retry,
+                        retry_eligible=True,
+                        results=[
+                            {
+                                "name": "example",
+                                "version": "1.2.3",
+                                "path": "Cargo.lock",
+                                "status": "waiting",
+                                "retry_eligible": True,
+                                "retry_at": retry,
+                                "evidence_at": first.isoformat(),
+                                "age_evidence": "registry-publication",
+                                "reason": "72-hour publication or artifact observation hold",
+                            }
+                        ],
+                    )
+                    raw = authored.archive(state, core.STATE_FILE)
+                    self.api.archives[12001] = raw
+                    (artifact,) = self.api.responses["actions/runs/2001/artifacts?per_page=100"][
+                        "artifacts"
+                    ]
+                    artifact.update(
+                        size_in_bytes=len(raw), digest=f"sha256:{hashlib.sha256(raw).hexdigest()}"
+                    )
+                    complete_enrolled_publisher(self.api, 2001)
+                exact = self.ordinary_timeout_read(("exact",))
+                recovered = self.ordinary_timeout_read(("created_at", "exact"))
+                self.assertEqual(
+                    (recovered.code, recovered.stdout, recovered.stderr, recovered.summary),
+                    (exact.code, exact.stdout, exact.stderr, exact.summary),
+                )
+                self.assertEqual(recovered.code, 0 if status == "pass" else 1)
+                self.assertIn(f"Dependency eligibility: {status}", recovered.stdout)
+                self.assertIn("Eligibility receipt returned.", recovered.summary)
+                self.assertEqual(recovered.sleeps, (10,))
+                markers = [
+                    line
+                    for line in recovered.stdout.splitlines()
+                    if line.startswith(retry_evidence.HOLD_MARKER)
+                ]
+                if status == "waiting":
+                    (marker,) = markers
+                    observed = json.loads(marker.removeprefix(retry_evidence.HOLD_MARKER))
+                    self.assertEqual(
+                        observed["digest"], retry_evidence.report_digest(state["reports"][N])
+                    )
+                else:
+                    self.assertEqual(markers, [])
+
+    def test_ordinary_timeout_diagnostic_survives_cli_deadline_demotion(self) -> None:
+        self.visit(1, "pull_request")
+        polls = ("updated_at", "exact")
+        late = self.ordinary_timeout_read(polls, expire_after_render=True)
+        self.assert_ordinary_timeout_note(late, "updated_at", (10,))
+        self.assertNotIn("Eligibility receipt returned.", late.summary)
+        silent = self.ordinary_timeout_read(polls, with_summary=False, expire_after_render=True)
+        self.assertEqual(
+            (late.code, late.stdout, late.stderr), (silent.code, silent.stdout, silent.stderr)
+        )
+        self.assertEqual((late.calls, late.sleeps), (silent.calls, silent.sleeps))
+        unmarked = self.ordinary_timeout_read(("exact",), expire_after_render=True)
+        self.assert_ordinary_timeout_note(unmarked, None, ())
 
     def test_queue_statuses_hosted_wait_and_completed_receipt_reuse(self) -> None:
         self.writer_waiter_reuse("merge_group")
