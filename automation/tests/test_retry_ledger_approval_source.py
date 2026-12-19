@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import time
 import unittest
 import zipfile
@@ -824,12 +825,16 @@ class ApprovalTests(unittest.TestCase):
     def test_challenged_bridge_refuses_coherent_alternate_writer_before_enrollment(self) -> None:
         self.check_nested_selection_window()
 
+        # Keep the quote cutoff and outer receipt reserve exactly representable.
+        # The real monotonic epoch can round (now + quote + reserve) - reserve up.
+        now = 1024.0
         for name, request_delta, time_delta in (
             ("one_request_short", -1, 1),
             ("one_second_short", 0, -1),
             ("exact_time_cutoff", 0, 0),
+            ("one_ulp_time_headroom", 0, math.ulp(now)),
         ):
-            with self.subTest(case=name):
+            with self.subTest(case=name), patch.object(core.time, "monotonic", return_value=now):
                 custody, api, host_bridge, expected, issued = self._open_bridge()
                 proof = expected.selection.proof
                 quote = host_bridge.admission_quote(issued, proof)
@@ -837,25 +842,31 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(quote.before_claim, ledger.Cost(195, 87.5))
                 route_requests = quote.setup.requests + quote.before_claim.requests
                 route_seconds = quote.setup.seconds + quote.before_claim.seconds
-                now = time.monotonic()
+                cutoff = now + route_seconds
+                proof_deadline = cutoff + time_delta
                 api.request_limit = (
                     api.requests + route_requests + core.RECEIPT_SERVICE_REQUESTS + request_delta
                 )
-                api.deadline = now + route_seconds + core.RECEIPT_SERVICE_SECONDS + time_delta
+                api.deadline = proof_deadline + core.RECEIPT_SERVICE_SECONDS
                 before, charged, reads = custody.images(), api.requests, len(self.calls)
-                # Isolate the exact preflight arithmetic from scheduler timing.
                 with (
-                    patch.object(core.time, "monotonic", return_value=now),
                     patch.object(
                         disk.sqlite3, "connect", wraps=disk.sqlite3.connect
                     ) as connections,
                     self._selected_service_meter(api) as meter,
-                    self.assertRaisesRegex(
-                        recovery.AccountingPreclaimDeferred,
-                        "^accounting cannot leave required headroom$",
-                    ),
                 ):
-                    host_bridge.host(issued, proof, self.deadline, meter)
+                    self.assertEqual(api.deadline, proof_deadline)
+                    if name == "one_ulp_time_headroom":
+                        self.assertEqual(api.deadline, math.nextafter(cutoff, math.inf))
+                        reserve = meter.require_headroom
+                        assert reserve is not None
+                        reserve(ledger.Cost(route_requests, route_seconds))
+                    else:
+                        with self.assertRaisesRegex(
+                            recovery.AccountingPreclaimDeferred,
+                            "^accounting cannot leave required headroom$",
+                        ):
+                            host_bridge.host(issued, proof, self.deadline, meter)
                 self.assertEqual(
                     (api.requests, len(self.calls), connections.call_count), (charged, reads, 0)
                 )
