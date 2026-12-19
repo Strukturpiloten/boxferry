@@ -42,7 +42,7 @@ class TransitionLane(retained.RetainedOwnerFixture):
         # Install the existing ordinary owner harness without a second receiver
         # setup or a second lifetime. Retained's generic bridge has full pricing.
         with patch.object(self, "setup_receiver"):
-            self.ordinary = ordinary.ProspectiveOrdinaryFixture(self, case=self)
+            self.ordinary = self.make_ordinary()
         self.ordinary.lane.bridge = self.bridge
         self.ordinary.lane.approval = self.source
         self.ordinary.lane.view = self.view
@@ -53,6 +53,9 @@ class TransitionLane(retained.RetainedOwnerFixture):
         self.api.add(self.writer_row)
         self.api.responses[f"actions/runs/{joined.WRITER}/attempts/1"] = self.writer_row.copy()
         self.subject.writer_created = instant
+
+    def make_ordinary(self) -> ordinary.ProspectiveOrdinaryFixture:
+        return ordinary.ProspectiveOrdinaryFixture(self, case=self)
 
     def _retain_graph(self) -> None:
         if self.moved:

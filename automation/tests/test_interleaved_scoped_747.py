@@ -107,8 +107,14 @@ class LegacyStockOwner:
 class InterleavedOwner(prospective.ProspectiveOrdinaryFixture):
     """Reuse the actual approval builder with per-visit retained provider facts."""
 
-    def __init__(self, owner: unittest.TestCase, *, ordinary_quote: bool = True) -> None:
-        super().__init__(owner, ordinary_quote=ordinary_quote)
+    def __init__(
+        self,
+        owner: unittest.TestCase,
+        *,
+        case: joined.OrdinaryJoinedTests | None = None,
+        ordinary_quote: bool = True,
+    ) -> None:
+        super().__init__(owner, case=case, ordinary_quote=ordinary_quote)
         self.receipt: core.VerifiedCandidateReceipt | None = None
         self.appoint_bounded_transport = True
         self.legacy_stock_owner = False

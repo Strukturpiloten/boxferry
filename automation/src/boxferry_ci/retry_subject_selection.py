@@ -10,7 +10,7 @@ import math
 import os
 import secrets
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
@@ -487,6 +487,37 @@ class ScopedSubjectSelection:
             )
         return bridge
 
+    def _bind_retained_receiver(
+        self,
+        api: core.GitHub,
+        context: recovery.ServiceContext,
+        current: Mapping[str, object],
+        implementation: str,
+        branch: str,
+        /,
+    ) -> None:
+        if self._bridge is not None:
+            try:
+                self._protected_bridge()._bind_retained_receiver(
+                    api, context, current, implementation, branch
+                )
+            except (accounting.Refused, subject_proof.Refused) as error:
+                raise recovery.RecoveryRefused(str(error)) from error
+
+    def _release_retained_receiver(self, api: core.GitHub, /) -> None:
+        if self._bridge is None:
+            return
+        try:
+            bridge = self._protected_bridge()
+        except subject_proof.Refused:
+            return
+        bridge._release_retained_receiver(api)
+
+    def prepare_retained_successor(
+        self, api: core.GitHub, context: recovery.ServiceContext, live_base: str, /
+    ) -> None:
+        self._protected_bridge().prepare_retained_successor(api, context, live_base)
+
     def issue_for_route(
         self,
         subject: subject_proof.Subject,
@@ -498,7 +529,7 @@ class ScopedSubjectSelection:
     ) -> ScopedSubjectGrant:
         bridge = self._protected_bridge()
         bridge.require_priced_route(route)
-        deadline = bridge.issue_deadline
+        deadline = bridge.route_issue_deadline(route)
         _require(
             type(deadline) is float and math.isfinite(deadline) and time.monotonic() < deadline,
             "scoped retry lacks the original authenticated issue deadline",
@@ -533,7 +564,7 @@ class ScopedSubjectSelection:
         context: recovery.ServiceContext,
         for_route: bool,
     ) -> ScopedSubjectGrant:
-        if self._bridge is not None and self._bridge.ordinary_only:
+        if self._bridge is not None and self._bridge.uses_ordinary_pricing(route):
             _require(
                 self._proof_cost.requests == 2,
                 "ordinary reservation requires exactly two protected proof requests",
@@ -542,6 +573,8 @@ class ScopedSubjectSelection:
             _require(os.getpid() == self._pid and not self._issued, "scoped selection already used")
             self._issued = True
         grant = self._prove(subject, route, live_base, meter, deadline, context=context)
+        if for_route:
+            self._protected_bridge().require_route_grant(grant)
         with self._lock:
             self._grant = grant
             self._issued_for_route = for_route
@@ -580,6 +613,8 @@ class ScopedSubjectSelection:
             is retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
             "scoped proof lacks authenticated observation enrollment",
         )
+        if self._bridge is not None:
+            self._bridge.require_route_receiver(route, context)
         observer = context.claim_observer
         assert observer is not None
         observation = observer.subject_settlement
@@ -615,7 +650,7 @@ class ScopedSubjectSelection:
         meter = retry_routes.RequestMeter(charge, check, reserve)
         reserve(self._proof_cost)
         check()
-        ordinary = self._bridge is not None and self._bridge.ordinary_only
+        ordinary = self._bridge is not None and self._bridge.uses_ordinary_pricing(route)
 
         def read[T](operation: Callable[[retry_routes.RequestMeter], T]) -> T:
             return _one_protected_hop(meter, operation, final) if ordinary else operation(meter)
@@ -795,7 +830,10 @@ class ScopedSubjectSelection:
             self._used = True
         bridge = self._protected_bridge()
         bridge.require_priced_route(grant.route)
-        _require(grant.deadline == bridge.issue_deadline, "protected issue deadline changed")
+        _require(
+            grant.deadline == bridge.route_issue_deadline(grant.route),
+            "protected issue deadline changed",
+        )
         birth = grant.birth.subject
         _require(api.repository == birth.repository, "scoped grant belongs to another repository")
         if grant.route is accounting.Route.RETAINED_ORIGINAL:
@@ -836,7 +874,7 @@ class ScopedSubjectSelection:
             "scoped route lacks authenticated observation enrollment",
         )
         assert observer is not None
-        ordinary = bridge.ordinary_only
+        ordinary = bridge.uses_ordinary_pricing(grant.route)
         objects = api._ordinary_objects
         digests = api._retained_reader_digests
 
@@ -894,6 +932,8 @@ class ScopedSubjectSelection:
 
         def require_settlement() -> None:
             require_price()
+            bridge.require_route_receiver(grant.route, context)
+            bridge.require_route_transport(grant.route, api)
             retry_selection.require_subject_settlement(
                 context, grant.subject_boundary, grant.writer.scope, prior=grant.settlement
             )
@@ -973,10 +1013,11 @@ class ScopedSubjectSelection:
                     def revalidate() -> bool:
                         return cold_proof.matches(initial, grant)
 
-                    visit = visit_type(grant, proof, meter, bridge.issue_deadline, revalidate)
+                    issue_deadline = bridge.route_issue_deadline(grant.route)
+                    visit = visit_type(grant, proof, meter, issue_deadline, revalidate)
                     ports.enter_context(
                         cold_module._enrollment(
-                            visit, cold_proof, grant, proof, meter, bridge.issue_deadline
+                            visit, cold_proof, grant, proof, meter, issue_deadline
                         )
                     )
                     ports.enter_context(cold_scope(visit))

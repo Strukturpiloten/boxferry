@@ -8,15 +8,16 @@ import secrets
 import sqlite3
 import time
 from asyncio import current_task
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hmac import compare_digest, digest
 from pathlib import Path
-from threading import Lock, get_ident
+from threading import Lock, RLock, get_ident
 from typing import TYPE_CHECKING, Never, Protocol
+from weakref import ReferenceType, ref
 
 from . import recovery, retry_cutover, retry_selection
 from . import retry_accounting as ledger
@@ -122,6 +123,25 @@ COLD_RETAINED_LIMITS = ledger.Limits(
     ledger.Cost(2, 4.5),
 )
 _COLD_RETAINED_SETUP = ledger.Cost(13, 14)
+
+
+@dataclass(frozen=True)
+class _OrdinaryPredecessor:
+    lifetime: local.ScopedLifetime
+    admission: ledger.Admission
+    client: ReferenceType[core.GitHub]
+    receiver: ReferenceType[recovery.ServiceContext]
+    credential_key: bytes = field(repr=False)
+    credential: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _RetainedSuccessor:
+    appointment: _AppointedExecution
+    expectation: _RetainedExpectation
+    context: recovery.ServiceContext
+    observer: retry_selection._ClaimObserver
+    settlement: retry_cutover.SubjectSettlement
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +414,8 @@ class ScopedLocalHostBridge:
         approve_cold_retained: Callable[[ColdRetainedVisit], bool] | None = None,
         allow_bounded_ordinary: bool = False,
         allow_immutable_blob_batches: bool = False,
+        allow_retained_successor: bool = False,
+        retained_successor_authority: RetainedSuccessorAuthority | None = None,
     ) -> None:
         require(
             type(issue_deadline) is float
@@ -422,6 +444,23 @@ class ScopedLocalHostBridge:
             "immutable blob batches require bounded ordinary pricing",
         )
         self._immutable_blob_batches = allow_immutable_blob_batches is True
+        require(
+            (
+                allow_retained_successor is True
+                and self._bounded_ordinary
+                and type(retained_successor_authority) is RetainedSuccessorAuthority
+            )
+            or (allow_retained_successor is False and retained_successor_authority is None),
+            "retained succession requires its protected host and optimized ordinary predecessor",
+        )
+        self._retained_successor_enabled = allow_retained_successor is True
+        self._successor_authority = retained_successor_authority
+        self._lifetime_deadline = deadline
+        self._retained_selected = False
+        self._retained_poisoned = False
+        self._retained_successor: _RetainedSuccessor | None = None
+        self._predecessor: _OrdinaryPredecessor | None = None
+        self._predecessor_close: ledger.VerifiedClosed | None = None
         self._ports = ports
         self._entry = bounds.selection_authority + bounds.scoped.live_write
         setup = self._entry + bounds.scoped.admission
@@ -450,6 +489,8 @@ class ScopedLocalHostBridge:
         self._blob_visit_started = False
         self._local_selected = False
         self._appointed: _AppointedExecution | None = None
+        if retained_successor_authority is not None:
+            retained_successor_authority._bind(self)
         self.owner = local.open_scoped_lifetime(
             placement,
             anchor_path,
@@ -500,6 +541,259 @@ class ScopedLocalHostBridge:
             self._appointed = _AppointedExecution(execution, receiver)
         finally:
             self._lock.release()
+
+    def read_retained_predecessor(
+        self,
+        close: ledger.CloseRecord,
+        minimum: ledger.Checkpoint,
+        challenge: str,
+        meter: RequestMeter,
+        /,
+    ) -> ledger.VerifiedClosed | None:
+        """Observe the predecessor through the stock paid closure port."""
+        require(self._lock.acquire(blocking=False), "scoped bridge selection is busy")
+        try:
+            predecessor = self._predecessor
+            require(
+                self._retained_successor_enabled
+                and predecessor is not None
+                and predecessor.lifetime is self.owner
+                and minimum == self.minimum,
+                "retained successor lacks its optimized predecessor or original minimum",
+            )
+            assert predecessor is not None
+            is_predecessor = close.scope == predecessor.admission.writer.scope
+            result = self.owner.controller.read_closed(
+                close, minimum, challenge, meter, require_settled=is_predecessor
+            )
+            if result is not None and is_predecessor:
+                prior = self._predecessor_close
+                require(
+                    result.complete_senders is True
+                    and all(
+                        ledger.matches_admission(charge.request, predecessor.admission)
+                        for charge in result.charges
+                    )
+                    and (
+                        prior is None
+                        or (result.close, result.charges) == (prior.close, prior.charges)
+                    ),
+                    "retained predecessor closure or sender coverage changed",
+                )
+                self._predecessor_close = result
+            return result
+        finally:
+            self._lock.release()
+
+    def _bind_retained_receiver(
+        self,
+        api: core.GitHub,
+        context: recovery.ServiceContext,
+        current: Mapping[str, object],
+        implementation: str,
+        branch: str,
+        /,
+    ) -> None:
+        authority = self._successor_authority
+        if authority is None:
+            return
+
+        from . import eligibility as core
+
+        stock = core._RECONCILED_RETAINED_RECEIVER.get()
+        require(
+            stock is not None and stock[0] is api and stock[1] is context,
+            "retained receiver must come from stock reconciliation",
+        )
+        if not self._lock.acquire(blocking=False):
+            self._retained_poisoned = True
+            raise ledger.Refused("retained successor receiver reentered the bridge")
+        try:
+            expected = authority._for_receiver(self)
+            first, predecessor, closed = self._appointed, self._predecessor, self._predecessor_close
+            require(
+                first is not None
+                and predecessor is not None
+                and closed is not None
+                and predecessor.lifetime is self.owner,
+                "retained successor lacks the exact covered custody",
+            )
+            assert first is not None and predecessor is not None and closed is not None
+            expected.require_client(api)
+            scope = expected.principal.scope
+            writer = scope.proposer.scope
+            original = first.execution.scope
+            require(
+                expected.owner is not first.execution.owner
+                and expected.approval_source is not getattr(self._auth, "__self__", None)
+                and expected.principal.invocation != first.execution.invocation
+                and scope.boundary == original.boundary
+                and type(scope.retained) is RetainedScope
+                and scope.proposer.scope.slot != predecessor.admission.writer.scope.slot
+                and time.monotonic() < scope.deadline <= self._lifetime_deadline
+                and expected.live_base == writer.caller_sha == current.get("head_sha")
+                and writer.run == context.run_id == current.get("id")
+                and writer.attempt == context.attempt == current.get("run_attempt")
+                and writer.implementation == implementation
+                and scope.boundary.branch == branch
+                and api is not predecessor.client()
+                and not compare_digest(
+                    digest(predecessor.credential_key, api.token.encode(), "sha256"),
+                    predecessor.credential,
+                ),
+                "retained successor lacks an independent writer, route, or deadline",
+            )
+            observer = context.claim_observer
+            settled = None if observer is None else observer.subject_settlement
+            require(
+                type(context) is recovery.ServiceContext
+                and context is not predecessor.receiver()
+                and context.can_effect is False
+                and context.can_prepare is False
+                and context.retry_accounting is None
+                and type(observer) is retry_selection._ClaimObserver
+                and observer.visit is not None
+                and observer.visit() is context
+                and observer.process == os.getpid()
+                and observer.writer == writer
+                and (observer.cutover, observer.generation, observer.lineage)
+                == (scope.boundary.cutover, scope.boundary.generation, self.minimum.lineage)
+                and type(settled) is retry_cutover.SubjectSettlement
+                and settled.receiver == writer
+                and settled.boundary == scope.boundary
+                and datetime.now(UTC) < min(observer.deadline, settled.expires_at)
+                and time.monotonic() < settled.visit_deadline,
+                "retained successor lacks the exact reconciled receiver",
+            )
+            assert observer is not None and settled is not None
+            retired = tuple(
+                item
+                for item in settled.retirements
+                if item.close.scope == predecessor.admission.writer.scope
+            )
+            require(
+                len(retired) == 1
+                and retired[0].close == closed.close
+                and retired[0].charges == closed.charges,
+                "retained successor lacks the exact ordered predecessor closure",
+            )
+            require(not self._retained_poisoned, "retained successor receiver was fenced")
+            authority._publish_receiver(
+                self, expected, _RetainedReceiver(context, observer, settled)
+            )
+        finally:
+            self._lock.release()
+
+    def _release_retained_receiver(self, api: core.GitHub, /) -> None:
+        authority = self._successor_authority
+        if authority is not None:
+            authority._release(api)
+
+    def prepare_retained_successor(
+        self, api: core.GitHub, context: recovery.ServiceContext, live_base: str, /
+    ) -> None:
+        """Select the stock-bound W once, before issuing its retained grant."""
+        authority = self._successor_authority
+        if authority is None:
+            return
+        if not self._lock.acquire(blocking=False):
+            self._retained_poisoned = True
+            raise ledger.Refused("retained successor appointment reentered the bridge")
+        try:
+            if self._retained_selected:
+                self._retained_poisoned = True
+                raise ledger.Refused("retained successor appointment is unavailable")
+            self._retained_selected = True
+            expected, binding = authority._claim(self, context)
+            expected.require_transport(api)
+            require(expected.live_base == live_base, "retained successor live target changed")
+            ports = ExecutionPorts(expected.read, self.owner)
+            execution = LocalExecution(expected.owner, expected.principal, ports, retained=expected)
+            execution.require_current()
+            require(
+                not self._retained_poisoned and authority.receiver() is context,
+                "retained successor changed during appointment",
+            )
+            self._retained_successor = _RetainedSuccessor(
+                _AppointedExecution(execution, authority.receiver),
+                expected,
+                context,
+                binding.observer,
+                binding.settlement,
+            )
+        finally:
+            self._lock.release()
+
+    def require_route_receiver(
+        self, route: ledger.Route, context: recovery.ServiceContext, /
+    ) -> None:
+        successor = self._successor_for(route)
+        if successor is not None:
+            observer = context.claim_observer
+            require(
+                not self._retained_poisoned
+                and successor.appointment.execution.uses(successor.expectation.read, self.owner)
+                and successor.context is context
+                and successor.appointment.receiver() is context
+                and observer is successor.observer
+                and successor.observer.subject_settlement is successor.settlement,
+                "retained successor receiver or reconciliation changed",
+            )
+            successor.appointment.execution.require_current()
+            require(not self._retained_poisoned, "retained successor appointment was fenced")
+
+    def require_route_transport(self, route: ledger.Route, api: core.GitHub, /) -> None:
+        successor = self._successor_for(route)
+        if successor is None:
+            return
+        successor.expectation.require_transport(api)
+
+        from . import eligibility as core
+        from .scoped_retry import _STOCK_ORDINARY
+
+        predecessor = self._predecessor
+        require(
+            predecessor is not None
+            and api is not predecessor.client()
+            and api._ordinary_stock is None
+            and api._ordinary_objects is None
+            and core._ORDINARY_BLOB_VISIT.get() is None
+            and _STOCK_ORDINARY.get() is None,
+            "retained successor requires transport independent of the ordinary visit",
+        )
+
+    def _require_retained_grant(
+        self, successor: _RetainedSuccessor, grant: subject.ScopedSubjectGrant, /
+    ) -> None:
+        execution = successor.appointment.execution
+        require(
+            grant.writer == execution.scope.proposer
+            and grant.invocation == execution.invocation
+            and grant.deadline == execution.scope.deadline
+            and grant.live_base == successor.expectation.live_base
+            and grant.preparation is not None
+            and grant.preparation.publisher == successor.expectation.preparation
+            and grant.settlement is successor.settlement,
+            "retained grant differs from its independent appointment",
+        )
+        self.require_route_receiver(grant.route, successor.context)
+
+    def require_route_grant(self, grant: subject.ScopedSubjectGrant, /) -> None:
+        successor = self._successor_for(grant.route)
+        if successor is not None:
+            self._require_retained_grant(successor, grant)
+
+    def _successor_for(self, route: ledger.Route) -> _RetainedSuccessor | None:
+        return self._retained_successor if route is ledger.Route.RETAINED_ORIGINAL else None
+
+    def route_issue_deadline(self, route: ledger.Route) -> float:
+        successor = self._successor_for(route)
+        if successor is not None:
+            return successor.appointment.execution.scope.deadline
+        return self.issue_deadline
+
+    def uses_ordinary_pricing(self, route: ledger.Route) -> bool:
+        return self.ordinary_only and self._successor_for(route) is None
 
     @property
     def minimum(self) -> ledger.Checkpoint:
@@ -684,7 +978,7 @@ class ScopedLocalHostBridge:
         return execution
 
     def require_priced_route(self, route: ledger.Route) -> None:
-        if self.ordinary_only:
+        if self.uses_ordinary_pricing(route):
             require(
                 route is ledger.Route.ORDINARY, "ordinary reservation cannot price a retained route"
             )
@@ -696,7 +990,9 @@ class ScopedLocalHostBridge:
                 "generic ordinary reservation requires full price",
             )
 
-    def _require_stock_price(self, grant: subject.ScopedSubjectGrant, proof: RouteProof) -> None:
+    def _require_stock_price(
+        self, grant: subject.ScopedSubjectGrant, proof: RouteProof
+    ) -> core.GitHub:
         from .scoped_retry import _STOCK_ORDINARY, _OrdinaryProof
 
         visit = _STOCK_ORDINARY.get()
@@ -720,11 +1016,19 @@ class ScopedLocalHostBridge:
         assert visit is not None and appointed is not None
         appointed.execution.require_current()
         visit.require_reader()
+        return visit.api
 
     def admission_quote(
         self, grant: subject.ScopedSubjectGrant, proof: RouteProof
     ) -> subject.ScopedAdmissionQuote:
         self.require_priced_route(grant.route)
+        successor = self._successor_for(grant.route)
+        if successor is not None:
+            self._require_retained_grant(successor, grant)
+            subject._check_route(grant, proof)
+            return subject.ScopedAdmissionQuote(
+                self._quote.setup, subject.RETAINED_LIMITS.before_claim
+            )
         if self.ordinary_only:
             visit = subject._require_ordinary_admission(self, grant, proof)
             subject._check_route(grant, proof)
@@ -745,7 +1049,10 @@ class ScopedLocalHostBridge:
     @contextmanager
     def cold_retained_visit(self, visit: ColdRetainedVisit, /) -> Generator[None]:
         """Scope the optional pure quote and exactly one host attempt to this visit."""
-        if not self._cold_enabled:
+        successor = self._retained_successor
+        if not self._cold_enabled and (
+            successor is None or successor.expectation.approve_cold is None
+        ):
             yield
             return
         require(self._cold_scope.get() is None, "nested cold retained pricing is unavailable")
@@ -790,7 +1097,7 @@ class ScopedLocalHostBridge:
             and type(visit.meter) is RequestMeter
             and type(visit.issue_deadline) is float
             and type(grant.deadline) is float
-            and visit.issue_deadline == grant.deadline == self.issue_deadline
+            and visit.issue_deadline == grant.deadline == self.route_issue_deadline(grant.route)
             and grant.route is ledger.Route.RETAINED_ORIGINAL
             and grant.subject_boundary.minimum == self.minimum
         ):
@@ -803,13 +1110,17 @@ class ScopedLocalHostBridge:
             subject._check_route(grant, proof)
         except birth_proof.Refused:
             return False
-        approve = self._approve_cold_retained
-        return (
-            approve is not None
-            and approve(visit) is True
-            and callable(visit.revalidate)
-            and visit.revalidate() is True
-        )
+        successor = self._successor_for(grant.route)
+        if successor is None:
+            approve = self._approve_cold_retained
+        else:
+            self._require_retained_grant(successor, grant)
+            approve = successor.expectation.approve_cold
+        if approve is None or approve(visit) is not True:
+            return False
+        if successor is not None:
+            self._require_retained_grant(successor, grant)
+        return callable(visit.revalidate) and visit.revalidate() is True
 
     def cold_retained_quote(
         self, grant: subject.ScopedSubjectGrant, proof: RouteProof, limits: ledger.Limits, /
@@ -856,17 +1167,24 @@ class ScopedLocalHostBridge:
         assert requested is not None
         grant, proof = requested.grant, requested.proof
         challenge = secrets.token_hex(32)
-        appointed = self._appointed
+        successor = self._successor_for(grant.route)
+        appointed = self._appointed if successor is None else successor.appointment
         receiver = None
         if self._local_selected:
             require(
-                appointed is not None and appointed.execution.uses(self._auth, self.owner),
+                appointed is not None
+                and (
+                    appointed.execution.uses(self._auth, self.owner)
+                    if successor is None
+                    else appointed.execution.uses(successor.expectation.read, self.owner)
+                ),
                 "scoped bridge has no appointed local execution on its exact lifetime",
             )
             assert appointed is not None
             receiver = appointed.receiver()
             require(receiver is not None, "local execution lacks the exact live receiver")
             assert receiver is not None
+            self.require_route_receiver(grant.route, receiver)
             retry_selection.require_subject_settlement(
                 receiver, grant.subject_boundary, proof.scope, prior=grant.settlement
             )
@@ -886,7 +1204,7 @@ class ScopedLocalHostBridge:
             and type(selected.proof) is RouteProof
             and selected.proof == proof
             and type(selected.deadline) is float
-            and selected.deadline == expected.deadline == self.issue_deadline
+            and selected.deadline == expected.deadline == self.route_issue_deadline(grant.route)
             and selected.lineage == expected.lineage == self.minimum.lineage
             and expected.subject_boundary.minimum == self.minimum
             and expected.settlement.boundary == expected.subject_boundary
@@ -919,7 +1237,10 @@ class ScopedLocalHostBridge:
             )
             and len(set(record.routes)) == len(record.routes)
             and expected.route in record.routes
-            and (not self.ordinary_only or record.routes == subject._ORDINARY_ENROLLED_ROUTES)
+            and (
+                not self.uses_ordinary_pricing(expected.route)
+                or record.routes == subject._ORDINARY_ENROLLED_ROUTES
+            )
             and live.subject_boundary == expected.subject_boundary
             and live.route is expected.route
             and live.live_base == expected.live_base
@@ -998,6 +1319,8 @@ class ScopedLocalHostBridge:
         if self.ordinary_only:
             require(type(grant) is subject.ScopedSubjectGrant, "scoped bridge lacks an exact grant")
             self.require_priced_route(grant.route)
+            if self._successor_for(grant.route) is not None:
+                return self._host(grant, proof, deadline, meter, subject.RETAINED_LIMITS, None)
             visit = subject._require_ordinary_admission(self, grant, proof)
             return self._host(grant, proof, deadline, meter, visit.limits, visit.revalidate)
         return self._host(grant, proof, deadline, meter, self._limits, None)
@@ -1013,10 +1336,23 @@ class ScopedLocalHostBridge:
     ) -> InitiatingScopedClaimHost | None:
         require(type(grant) is subject.ScopedSubjectGrant, "scoped bridge lacks an exact grant")
         self.require_priced_route(grant.route)
-        if self.ordinary_only:
+        successor = self._successor_for(grant.route)
+        ordinary_client = None
+        if successor is not None:
+            require(
+                (limits == subject.RETAINED_LIMITS and revalidate_price is None)
+                or (
+                    limits == COLD_RETAINED_LIMITS
+                    and revalidate_price is not None
+                    and self._active_cold_window() is not None
+                ),
+                "retained successor lacks its full price or stock cold enrollment",
+            )
+            self._require_retained_grant(successor, grant)
+        elif self.ordinary_only:
             visit = subject._require_ordinary_admission(self, grant, proof, meter=meter)
             if limits == subject.BOUNDED_ORDINARY_LIMITS:
-                self._require_stock_price(grant, proof)
+                ordinary_client = self._require_stock_price(grant, proof)
             require(
                 visit.limits == limits
                 and visit.revalidate is revalidate_price
@@ -1034,7 +1370,7 @@ class ScopedLocalHostBridge:
         require(
             type(deadline) is float
             and deadline == subject.live_deadline(grant)
-            and grant.deadline == self.issue_deadline
+            and grant.deadline == self.route_issue_deadline(grant.route)
             and grant.subject_boundary.minimum == self.minimum,
             "scoped bridge lacks the exact original deadline or authenticated minimum",
         )
@@ -1089,7 +1425,7 @@ class ScopedLocalHostBridge:
         tail = _plus(self._bounds.scoped.admission, limits.before_claim)
         setup = _Setup(live_meter, self._entry, tail, deadline).meter()
         require(self._lock.acquire(blocking=False), "scoped bridge selection is busy")
-        appointed = self._appointed
+        appointed = self._appointed if successor is None else successor.appointment
         try:
             self._selection_started = True
             self._request = requested
@@ -1102,6 +1438,7 @@ class ScopedLocalHostBridge:
             sender = self.owner.controller.route(selected, limits)
             if revalidate_price is not None:
                 revalidate_price()
+            receiver = None
             if appointed is not None:
                 receiver = appointed.receiver()
                 appointed.execution.check(selected.admission, receiver)
@@ -1112,6 +1449,21 @@ class ScopedLocalHostBridge:
                 )
             self.owner.controller.enroll(selected, setup)
             setup.check_deadline()
+            if self._retained_successor_enabled and ordinary_client is not None:
+                require(
+                    self._predecessor is None and type(receiver) is recovery.ServiceContext,
+                    "optimized predecessor lacks its original receiver or is already recorded",
+                )
+                assert receiver is not None
+                key = secrets.token_bytes(32)
+                self._predecessor = _OrdinaryPredecessor(
+                    self.owner,
+                    selected.admission,
+                    ref(ordinary_client),
+                    ref(receiver),
+                    key,
+                    digest(key, ordinary_client.token.encode(), "sha256"),
+                )
         except sqlite3.Error as error:
             if appointed is not None:
                 appointed.execution.fence()
@@ -1295,6 +1647,14 @@ class ExecutionOwner(Protocol):
     ) -> Reply: ...
 
 
+class RetainedExecutionOwner(ExecutionOwner, Protocol):
+    """Use the staged slot's allocation as the retained invocation's withdrawal state."""
+
+    def retained_allocation(self, principal: Principal, /) -> RetainedOwnerAllocation | None:
+        """Return the allocation already held for this exact principal, without I/O."""
+        ...
+
+
 class StockTransportOwner(ExecutionOwner, Protocol):
     """Optional independent appointment evidence for the dedicated stock transport."""
 
@@ -1317,11 +1677,319 @@ class ExecutionPorts:
     lifetime: local.ScopedLifetime
 
 
+@dataclass(frozen=True)
+class _RetainedExpectation:
+    """One protected host's staged W and its independent approval source."""
+
+    authority: RetainedSuccessorAuthority
+    approval_source: object
+    owner: ExecutionOwner
+    principal: Principal
+    api: core.GitHub
+    live_base: str
+    preparation: ledger.RunScope
+    read: AuthenticateSelection
+    approve_cold: Callable[[ColdRetainedVisit], bool] | None
+    process: tuple[int, int, object | None]
+    key: bytes = field(repr=False)
+    credential: bytes = field(repr=False)
+
+    def matches_bearer(self, value: str) -> bool:
+        return compare_digest(digest(self.key, value.encode(), "sha256"), self.credential)
+
+    def require_client(self, api: core.GitHub, /) -> None:
+        from . import eligibility as core
+
+        require(
+            self.process == _visit_owner()
+            and type(api) is core.GitHub
+            and api is self.api
+            and api.repository == self.principal.scope.proposer.scope.repository
+            and self.matches_bearer(f"Bearer {api.token}"),
+            "retained successor lost its independently appointed transport",
+        )
+
+    def require_transport(self, api: core.GitHub, /) -> None:
+        self.authority._require_current(self)
+        self.require_client(api)
+
+
+@dataclass(frozen=True)
+class _RetainedReceiver:
+    context: recovery.ServiceContext
+    observer: retry_selection._ClaimObserver
+    settlement: retry_cutover.SubjectSettlement
+
+    def matches(self) -> bool:
+        return (
+            self.context.claim_observer is self.observer
+            and self.observer.subject_settlement is self.settlement
+            and self.observer.visit is not None
+            and self.observer.visit() is self.context
+            and (self.context.run_id, self.context.attempt)
+            == (self.settlement.receiver.run, self.settlement.receiver.attempt)
+            and self.context.can_effect is False
+            and self.context.can_prepare is False
+            and self.context.retry_accounting is None
+        )
+
+    def lease(self, scope: LocalScope) -> tuple[float, datetime]:
+        retained = scope.retained
+        assert retained is not None
+        return (
+            min(scope.deadline, self.settlement.visit_deadline),
+            min(
+                scope.expires,
+                retained.archive_expires_at,
+                self.observer.deadline,
+                self.settlement.expires_at,
+            ),
+        )
+
+    def is_current(self, scope: LocalScope) -> bool:
+        deadline, expires = self.lease(scope)
+        return self.matches() and _utc_now() < expires and time.monotonic() < deadline
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class RetainedOwnerAllocation:
+    """The host owner's withdrawal capability for one retained slot."""
+
+    _authority: RetainedSuccessorAuthority = field(repr=False)
+
+    def is_current(self) -> bool:
+        return os.getpid() == self._authority._process and not self._authority._revoked
+
+    def withdraw(self) -> None:
+        self._authority.revoke()
+
+
+class RetainedSuccessorAuthority:
+    """One owner-held staging slot, installed before dispatch and unavailable to routes."""
+
+    def __init__(self) -> None:
+        self._process = os.getpid()
+        self._lock = RLock()
+        self._bridge: ScopedLocalHostBridge | None = None
+        self._expected: _RetainedExpectation | None = None
+        self._claimed: _RetainedExpectation | None = None
+        self._receiver: _RetainedReceiver | None = None
+        self._used = False
+        self._revoked = False
+        self._send_started = False
+        self._send_committed = False
+        self._owner_allocation = RetainedOwnerAllocation(self)
+
+    @property
+    def owner_allocation(self) -> RetainedOwnerAllocation:
+        return self._owner_allocation
+
+    @contextmanager
+    def _ordered(self) -> Generator[None]:
+        require(self._lock.acquire(blocking=False), "retained authority staging is busy")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _bind(self, bridge: ScopedLocalHostBridge, /) -> None:
+        with self._ordered():
+            require(
+                os.getpid() == self._process and self._bridge is None,
+                "retained authority already bound",
+            )
+            self._bridge = bridge
+
+    def _stage(
+        self, expected: _RetainedExpectation, allocation: RetainedOwnerAllocation | None, /
+    ) -> None:
+        with self._ordered():
+            require(
+                allocation is self._owner_allocation,
+                "retained owner lacks the slot's ordered withdrawal allocation",
+            )
+            require(
+                os.getpid() == self._process
+                and self._bridge is not None
+                and not self._used
+                and not self._revoked
+                and self._expected is None
+                and type(expected) is _RetainedExpectation
+                and expected.authority is self,
+                "retained authority staging is unavailable",
+            )
+            self._expected = expected
+
+    def _for_receiver(self, bridge: ScopedLocalHostBridge, /) -> _RetainedExpectation:
+        with self._ordered():
+            require(
+                os.getpid() == self._process and self._bridge is bridge and not self._revoked,
+                "retained authority belongs to a different or revoked bridge",
+            )
+            if self._receiver is not None:
+                self.revoke()
+                raise ledger.Refused("retained successor receiver cannot be replaced")
+            expected = self._expected
+            require(
+                not self._used and expected is not None,
+                "retained successor lacks the protected host expectation",
+            )
+            assert expected is not None
+            return expected
+
+    def _publish_receiver(
+        self,
+        bridge: ScopedLocalHostBridge,
+        expected: _RetainedExpectation,
+        binding: _RetainedReceiver,
+        /,
+    ) -> None:
+        with self._ordered():
+            require(
+                self._bridge is bridge
+                and not self._revoked
+                and not self._used
+                and self._expected is expected
+                and self._receiver is None
+                and binding.is_current(expected.principal.scope)
+                and not self._revoked,
+                "retained successor receiver changed before binding",
+            )
+            self._receiver = binding
+
+    def receiver(self) -> recovery.ServiceContext | None:
+        """Read the slot as the protected approval's pure receiver accessor."""
+        expected = self._claimed or self._expected
+        binding = self._receiver
+        if (
+            not self._revoked
+            and expected is not None
+            and expected.process == _visit_owner()
+            and binding is not None
+        ):
+            if binding.is_current(expected.principal.scope) and not self._revoked:
+                return binding.context
+            self.revoke()
+        return None
+
+    def revoke(self) -> None:
+        """Order withdrawal against the local send without retracting a committed send."""
+        require(os.getpid() == self._process, "retained authority revocation is process-owned")
+        # A foreign thread waits only for local state, never for a provider or
+        # owner callback. Reentrant withdrawal can mark the decision immediately.
+        with self._lock:
+            self._revoked = True
+            self._receiver = None
+
+    def _commit_send(
+        self,
+        expected: _RetainedExpectation,
+        execution: LocalExecution,
+        window: core._RetryPostWindow,
+        bearer: str,
+        /,
+    ) -> float:
+        from . import eligibility as core
+
+        # No owner, opener or protected read runs inside this ordering.
+        with self._ordered():
+            if self._send_started:
+                if not self._send_committed:
+                    self.revoke()
+                raise ledger.Refused("retained send was already attempted")
+            self._send_started = True
+            bridge, binding, selected = self._bridge, self._receiver, execution.selected
+            require(
+                not self._revoked
+                and self._claimed is expected
+                and bridge is not None
+                and not bridge._retained_poisoned
+                and binding is not None
+                and execution.principal is expected.principal
+                and execution._retained is expected
+                and execution.uses(expected.read, bridge.owner)
+                and selected is not None
+                and selected.proof.binding.route is ledger.Route.RETAINED_ORIGINAL
+                and core._RETAINED_RETRY_WINDOW.get() is window
+                and execution.consumed_stock_cutoff(window, selected.proof, binding.context, None),
+                "retained send lacks the exact live consumed cutoff",
+            )
+            assert bridge is not None and binding is not None
+            api = window.client
+            expected.require_client(api)
+            require(
+                expected.matches_bearer(bearer) and binding.matches(),
+                "retained send lost its appointed credential or receiver",
+            )
+            deadline, expires = binding.lease(expected.principal.scope)
+            work = api._scheduled_work
+            if work is not None:
+                require(
+                    not work.deferred and api.requests < work.request_limit,
+                    "retained send lost its scheduled work budget",
+                )
+                deadline = min(deadline, work.deadline)
+            expires = min(expires, window.expires_at)
+            deadline = min(deadline, api.deadline, window.deadline)
+            # Project the UTC limit from the earlier monotonic sample so
+            # time spent sampling or pausing is never added to the lease.
+            sampled = time.monotonic()
+            deadline = min(deadline, sampled + (expires - _utc_now()).total_seconds())
+            timeout = min(core.MAX_API_SOCKET_SECONDS, deadline - time.monotonic())
+            require(
+                not self._revoked and self._receiver is binding and not bridge._retained_poisoned,
+                "retained receiver was revoked before send commitment",
+            )
+            require(0 < timeout, "retained retry authorization expired before send commitment")
+            self._send_committed = True
+            return timeout
+
+    def _release(self, api: core.GitHub, /) -> None:
+        expected = self._claimed or self._expected
+        if expected is not None and expected.api is api:
+            self.revoke()
+
+    def _claim(
+        self, bridge: ScopedLocalHostBridge, context: recovery.ServiceContext, /
+    ) -> tuple[_RetainedExpectation, _RetainedReceiver]:
+        with self._ordered():
+            require(
+                os.getpid() == self._process and self._bridge is bridge and not self._used,
+                "retained authority belongs to a different or consumed bridge",
+            )
+            self._used = True
+            expected, binding = self._expected, self._receiver
+            require(
+                expected is not None and binding is not None and self.receiver() is context,
+                "retained successor lacks the live stock receiver",
+            )
+            assert expected is not None and binding is not None
+            self._claimed = expected
+            self._expected = None
+            return expected, binding
+
+    def _require_current(self, expected: _RetainedExpectation, /) -> None:
+        bridge = self._bridge
+        require(
+            os.getpid() == self._process
+            and self._claimed is expected
+            and self.receiver() is not None
+            and bridge is not None
+            and not bridge._retained_poisoned,
+            "retained host expectation is unavailable or fenced",
+        )
+
+
 class LocalExecution:
     """One process, protected approval, two stock witnesses and one stock cutoff."""
 
     def __init__(
-        self, owner: ExecutionOwner, principal: Principal, ports: ExecutionPorts | None
+        self,
+        owner: ExecutionOwner,
+        principal: Principal,
+        ports: ExecutionPorts | None,
+        *,
+        retained: _RetainedExpectation | None = None,
     ) -> None:
         require(
             type(principal) is Principal
@@ -1339,6 +2007,7 @@ class LocalExecution:
         self._owner = owner
         self._principal = principal
         self._ports = ports
+        self._retained = retained
         self._process = os.getpid()
         self._lock = Lock()
         self._consumed = False
@@ -1415,7 +2084,12 @@ class LocalExecution:
         require(not self._consumed, "local execution is fenced")
         self._require_live_receiver()
         principal = self.principal
+        retained_transport = self._retained
+        if retained_transport is not None:
+            retained_transport.require_transport(retained_transport.api)
         current = self.owner.require_current(self)
+        if retained_transport is not None:
+            retained_transport.require_transport(retained_transport.api)
         self._require_live_receiver()
         require(
             type(current) is Principal and current is principal and self.principal is principal,
@@ -1716,6 +2390,10 @@ class LocalExecution:
                 "local execution requires the exact precharged transport window",
             )
             assert window is not None
+            retained = self._retained
+            if retained is not None:
+                require(blobs is None, "retained cutoff encountered an ordinary blob visit")
+                retained.require_transport(api)
             reader: OrdinaryBlobReader | None = None
             if blobs is not None:
                 blobs.require_consumer_scope(api)
@@ -1749,6 +2427,12 @@ class LocalExecution:
         )
         window.client._retry_post_timeout(window)
         window.client.check_scheduled_work()
+
+    def _commit_retained_send(self, window: core._RetryPostWindow, bearer: str, /) -> float:
+        expected = self._retained
+        require(expected is not None, "retained send lacks its appointment")
+        assert expected is not None
+        return expected.authority._commit_send(expected, self, window, bearer)
 
     def take_sink(self, receiver: recovery.ServiceContext | None) -> None:
         """Consume inside stock retry authorization, before its final timeout clamp."""
@@ -1792,5 +2476,9 @@ class LocalExecution:
                 except BaseException:
                     blobs.invalidate()
                     raise
+            retained = self._retained
+            if retained is not None:
+                retained.require_transport(window.client)
+                window.request_use.bind_retained_commit(self._commit_retained_send)
             self._consumed_stock_window = window
             self.fence()

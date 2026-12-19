@@ -3422,17 +3422,14 @@ jobs_extra:
         receipt = {"status": "waiting", "candidate_sha": HEAD, "results": [result]}
         original = deepcopy(receipt)
         rendered = subject.summary(receipt)
-        self.assertIn(f"Dependency eligibility: waiting for `{HEAD}`.", rendered)
-        self.assertIn("Eligibility receipt returned.", rendered)
-        for evidence in (
-            "ghcr.io/devcontainers/features/github-cli",
-            "version `1.1.0`",
-            "72-hour operational observation hold",
-            "recheck after `2026-11-10T06:42:58.255024Z`",
-            "file `.devcontainer/devcontainer-lock.json`",
-        ):
-            self.assertIn(evidence, rendered)
-        self.assertNotIn("wait timed out", rendered)
+        self.assertEqual(
+            rendered,
+            f"Dependency eligibility: waiting for `{HEAD}`.\n"
+            "Eligibility receipt returned.\n"
+            "- `ghcr.io/devcontainers/features/github-cli` version `1.1.0`: waiting; "
+            "72-hour operational observation hold; recheck after `2026-11-10T06:42:58.255024Z`; "
+            "file `.devcontainer/devcontainer-lock.json`.\n",
+        )
         self.assertEqual(receipt, original)
 
     def test_wait_summary_shows_safe_failures_without_registry_payloads(self) -> None:
@@ -3492,7 +3489,21 @@ jobs_extra:
         self.assertIn(
             "No trusted exact-candidate receipt was returned before the wait timed out", rendered
         )
-        self.assertIn("scheduled rechecks retry automatically", rendered)
+        self.assertEqual(
+            rendered,
+            f"Dependency eligibility: waiting for `{HEAD}`.\n"
+            "No trusted exact-candidate receipt was returned before the wait timed out.\n"
+            "Service events or a schedule can recheck eligibility. "
+            "Rerunning CI requires separate authority and an exact eligible run.\n",
+        )
+        fresh = subject.receipt_timeout(HEAD, BASE, {"fixture": True})
+        self.assertEqual(
+            subject.summary(fresh),
+            f"Dependency eligibility: waiting for `{HEAD}`.\n"
+            "No trusted exact-candidate receipt was returned before the wait timed out.\n"
+            "Completion callbacks and schedules can evaluate later; "
+            "this source binding does not authorize an automatic rerun.\n",
+        )
         returned = subject.summary({"status": "waiting", "candidate_sha": HEAD, "results": []})
         self.assertIn("Eligibility receipt returned.", returned)
         self.assertIn("No dependency result details were returned", returned)
@@ -3800,12 +3811,98 @@ jobs_extra:
             (
                 "Dependency eligibility (metadata only)\n\n"
                 "First-seen evidence: trusted-run.\n\n"
-                f"- PR #7, `{HEAD}`: waiting; next automatic recheck after {retry}.\n"
+                f"- PR #7, `{HEAD}`: waiting; earliest metadata recheck after `{retry}`.\n"
                 "- Older-base pin for CI run 17: reserved. verified authority.\n"
                 f"- Deferred PR #8, source `{SOURCE}`: computing. hourly schedule.\n"
                 f"- No action for PR #9, source `{SOURCE}`: closed. retained evidence.\n"
                 "- Infrastructure: recorded.\n"
             ),
+        )
+
+    def test_listener_console_shows_safe_waits_with_distinct_age_thresholds(self) -> None:
+        early = "2026-11-10T06:42:58.100001Z"
+        latest = "2026-11-11T00:01:02.300001Z"
+        results = [
+            dict(
+                self.wait_summary_result(),
+                name="first-observed",
+                age_evidence="manifest-first-seen",
+                retry_at=early,
+            ),
+            dict(
+                self.wait_summary_result(),
+                name="registry-published",
+                version="2.1.0",
+                age_evidence="registry-publication",
+                reason="72-hour publication or artifact observation hold",
+                retry_at=latest,
+            ),
+            dict(
+                self.wait_summary_result(),
+                name="token_PRIVATE",
+                version="`::error::PRIVATE",
+                reason="registry error https://user:PRIVATE@example.invalid",
+                retry_at="2026-11-19T00:00:00Z\n::error::PRIVATE",
+                path="private/Cargo.lock",
+            ),
+            dict(self.wait_summary_result(), name="third-observed"),
+            dict(self.wait_summary_result(), name="fourth-observed"),
+            dict(self.wait_summary_result(), name="omitted-dependency"),
+            "malformed-PRIVATE",
+        ]
+        payload = {
+            "state_source": "trusted-run",
+            "reports": {
+                HEAD: {
+                    "pull_request": 7,
+                    "status": "waiting",
+                    "retry_at": early.replace("Z", "+00:00"),
+                    "results": results,
+                }
+            },
+            "infrastructure_errors": ["Recovery suspended: fixture has unresolved history"],
+        }
+        original = deepcopy(payload)
+        rendered = subject.summary(payload)
+        self.assertIn(f"earliest metadata recheck after `{early}`", rendered)
+        self.assertIn(
+            f"Latest known age threshold: `{latest}`. Other eligibility checks apply.", rendered
+        )
+        self.assertIn(
+            "`first-observed` version `1.1.0`: waiting; 72-hour operational observation hold; "
+            f"recheck after `{early}`.",
+            rendered,
+        )
+        self.assertIn(
+            "`registry-published` version `2.1.0`: waiting; "
+            "72-hour publication or artifact observation hold; "
+            f"recheck after `{latest}`.",
+            rendered,
+        )
+        self.assertIn("dependency (identity unavailable): waiting; Details unavailable", rendered)
+        self.assertIn("Dependency result details unavailable.", rendered)
+        self.assertIn("1 additional waiting or failed dependency results omitted.", rendered)
+        self.assertIn("Recovery suspended: fixture has unresolved history", rendered)
+        for hidden in ("omitted-dependency", "PRIVATE", "file `", "automatic", "example.invalid"):
+            self.assertNotIn(hidden, rendered)
+        self.assertLessEqual(len(rendered.encode()), 4096)
+        self.assertEqual(payload, original)
+
+    def test_listener_console_missing_wait_details_and_invalid_times_are_not_inferred(self) -> None:
+        payload = {
+            "state_source": "trusted-run",
+            "reports": {
+                HEAD: {"pull_request": 7, "status": "waiting", "retry_at": {"private": "PRIVATE"}},
+                SOURCE: {"pull_request": 8, "status": "failure"},
+            },
+            "infrastructure_errors": [],
+        }
+        self.assertEqual(
+            subject.summary(payload),
+            "Dependency eligibility (metadata only)\n\n"
+            "First-seen evidence: trusted-run.\n\n"
+            f"- PR #7, `{HEAD}`: waiting.\n"
+            f"- PR #8, `{SOURCE}`: failure.\n",
         )
 
     def test_waiting_and_policy_failure_are_distinct_from_pass_and_required_ci(self) -> None:

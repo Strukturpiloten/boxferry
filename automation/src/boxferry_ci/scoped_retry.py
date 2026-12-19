@@ -714,6 +714,7 @@ def dispatch_retained(
     try:
         _subject(api, scoped, original, "main")
         target = core.target_revision(api, "main")
+        scoped.selection.prepare_retained_successor(api, context, target)
         grant = scoped.selection.issue_for_route(
             birth,
             ledger.Route.RETAINED_ORIGINAL,

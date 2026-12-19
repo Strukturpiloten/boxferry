@@ -335,6 +335,24 @@ class OrdinaryJoinedTests(unittest.TestCase):
             extra_attempt_reads=extra_attempt_reads,
         )
 
+    def read_subject_close(
+        self,
+        record: ledger.CloseRecord,
+        minimum: ledger.Checkpoint,
+        challenge: str,
+        meter: retry_routes.RequestMeter,
+    ) -> ledger.VerifiedClosed | None:
+        return self.store.read_closed(record, minimum, challenge, meter)
+
+    def use_stock_receiver(self) -> bool:
+        return False
+
+    def receiver_ready(self, _context: recovery.ServiceContext) -> None:
+        """Observe the actual receiver after its stock reconciliation."""
+
+    def new_receiver_client(self) -> core.GitHub:
+        return core.GitHub(self.api.repository, "offline-only")
+
     def visit_receiver(
         self,
         *,
@@ -346,7 +364,7 @@ class OrdinaryJoinedTests(unittest.TestCase):
         paid_enrollment_reads: int = 0,
         excluded_observations: tuple[ledger.RunScope, ...] = (),
     ) -> dict[str, Any]:
-        client = core.GitHub(self.api.repository, "offline-only")
+        client = self.new_receiver_client()
         self.client = client
         self.grants.clear()
         self.pending.clear()
@@ -425,7 +443,7 @@ class OrdinaryJoinedTests(unittest.TestCase):
             self.assertEqual(minimum, self.minimum)
             self.assertNotIn(challenge, self.close_challenges)
             self.close_challenges.append(challenge)
-            return self.store.read_closed(record, minimum, challenge, meter)
+            return self.read_subject_close(record, minimum, challenge, meter)
 
         proof = retry_cutover.SubjectAccounting(
             self.boundary,
@@ -489,6 +507,7 @@ class OrdinaryJoinedTests(unittest.TestCase):
                 observations=observations,
             )
             self.receiver = result
+            self.receiver_ready(result)
             return result
 
         self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
@@ -561,7 +580,9 @@ class OrdinaryJoinedTests(unittest.TestCase):
                 patch.object(
                     self, "read", create=True, side_effect=self._trace("enrollment-read", enroll)
                 ),
-                patch.object(retry_selection, "select", side_effect=receive),
+                nullcontext()
+                if self.use_stock_receiver()
+                else patch.object(retry_selection, "select", side_effect=receive),
                 nullcontext()
                 if reuse
                 else patch.object(core, "_ordinary_immutable_scope", side_effect=selected_visit),
