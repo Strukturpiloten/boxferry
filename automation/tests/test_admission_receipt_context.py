@@ -9,12 +9,16 @@ import os
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import redirect_stdout
-from copy import deepcopy
-from datetime import datetime, timedelta
+from contextlib import nullcontext, redirect_stdout
+from contextvars import copy_context
+from copy import copy, deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timedelta, tzinfo
+from functools import partial
 from pathlib import Path
 from typing import Any, Concatenate
 from unittest.mock import patch
+from urllib.request import Request
 
 import test_recovery as authored
 import test_retry_cutover as cutover
@@ -33,6 +37,16 @@ from test_dependencies import cargo_metadata, cargo_record
 
 from boxferry_ci import admission_job, fresh_binding, recovery
 from boxferry_ci import eligibility as core
+
+
+@dataclass(frozen=True)
+class QueuePollTrace:
+    routes: tuple[tuple[str, ...], ...]
+    deadlines: tuple[float, ...] = (1,)
+    refusals: tuple[tuple[type[core.EligibilityError], str], ...] = ()
+    absent: int = 0
+    elapsed: float = 0
+    direct_zip: bool = False
 
 
 class AdmissionReceiptContextTests(unittest.TestCase):
@@ -130,6 +144,11 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         queue_reads: int = 1,
         older_base: bool = False,
         publisher: int | None = None,
+        pair_poll: tuple[int, str | None] | None = None,
+        available_requests: int | None = None,
+        wall: list[datetime] | None = None,
+        after_read: Callable[[str], float | None] | None = None,
+        pair_trace: QueuePollTrace | None = None,
     ) -> None:
         graph = (
             {
@@ -162,15 +181,56 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         completed: list[core.VerifiedCandidateReceipt | None] = []
         refused: list[str] = []
         elapsed = 0.0
+        pair_passes = 0
+        provider_open = self.api.open
+        paid: list[tuple[int, float, float, float]] = []
+        refused_types: list[type[core.EligibilityError]] = []
+
+        class PollClock:
+            @staticmethod
+            def now(tz: tzinfo | None = None) -> datetime:
+                if wall is None:
+                    return datetime.now(tz)
+                return wall[0] + timedelta(seconds=elapsed if pair_trace is not None else 0)
+
+        def open_response(request: Request, timeout: float) -> io.BytesIO:
+            nonlocal elapsed
+            if pair_trace is not None:
+                paid.append((client.requests, client.deadline, elapsed, timeout))
+            if (
+                pair_trace is not None
+                and pair_trace.direct_zip
+                and request.full_url.endswith("/actions/artifacts/12001/zip")
+            ):
+                self.assertEqual(request.get_method(), "GET")
+                response = io.BytesIO(self.api.artifact(12001))
+            else:
+                response = provider_open(request, timeout)
+            if after_read is not None:
+                advance = after_read(request.full_url)
+                if advance is not None:
+                    elapsed += advance
+            return response
+
+        if available_requests is not None:
+            # Leave exactly this much of the shared budget after queue startup.
+            self.assertEqual((role, queue_reads, older_base), ("merge_group", 1, False))
+            client.request_limit = 16 + core.RECEIPT_SERVICE_REQUESTS + available_requests
 
         def trace_verification[**P](
             verified: Callable[P, core.VerifiedCandidateReceipt | None],
         ) -> Callable[P, core.VerifiedCandidateReceipt | None]:
             def observe(*args: P.args, **kwargs: P.kwargs) -> core.VerifiedCandidateReceipt | None:
+                nonlocal pair_passes
                 try:
                     result = verified(*args, **kwargs)
+                except core._QueueWaitPass:
+                    pair_passes += 1
+                    raise
                 except core.EligibilityError as error:
                     refused.append(str(error))
+                    if pair_trace is not None:
+                        refused_types.append(type(error))
                     raise
                 completed.append(result)
                 return result
@@ -201,8 +261,9 @@ class AdmissionReceiptContextTests(unittest.TestCase):
                 ),
                 patch.object(core, "GitHub", return_value=client),
                 patch.object(core, "time") as clock,
+                patch.object(core, "datetime", PollClock) if wall is not None else nullcontext(),
                 patch.object(core, "build_opener", return_value=self.api),
-                patch.object(self.api, "open", wraps=self.api.open) as open_provider,
+                patch.object(self.api, "open", side_effect=open_response) as open_provider,
                 patch.object(
                     core,
                     "verified_candidate_receipt",
@@ -254,12 +315,86 @@ class AdmissionReceiptContextTests(unittest.TestCase):
                     self.assertIn("No trusted exact-candidate receipt", console.getvalue())
                     self.assertIn("before the waiter deadline", text)
                 return
+            if pair_trace is not None:
+                self.assertIsNone(pair_poll)
+                self.assertEqual(role, "merge_group")
+                verification_count = len(pair_trace.routes)
+                self.assertEqual(verification.call_count, verification_count)
+                for call in verification.call_args_list:
+                    self.assertEqual(call.kwargs["admission_source"], (number, source))
+                    self.assertEqual(call.kwargs["admission_context"], self.context(role))
+                self.assertEqual(next(i for i, url in enumerate(urls) if "/statuses?" in url), 16)
+                self.assertEqual(urls[16:], [route for poll in pair_trace.routes for route in poll])
+                self.assertEqual(
+                    [charge for charge, _, _, _ in paid], list(range(1, len(urls) + 1))
+                )
+                self.assertEqual(
+                    [deadline for _, deadline, _, _ in paid[16:]],
+                    [
+                        deadline
+                        for routes, deadline in zip(
+                            pair_trace.routes, pair_trace.deadlines, strict=True
+                        )
+                        for _ in routes
+                    ],
+                )
+                for _, deadline, opened, socket_timeout in paid[16:]:
+                    self.assertEqual(
+                        socket_timeout, min(core.MAX_API_SOCKET_SECONDS, deadline - opened)
+                    )
+                self.assertTrue(
+                    all(
+                        call.args[0].get_method() == ("POST" if url.endswith("/graphql") else "GET")
+                        for call, url in zip(open_provider.call_args_list, urls, strict=True)
+                    )
+                )
+                self.assertEqual(
+                    list(zip(refused_types, refused, strict=True)), list(pair_trace.refusals)
+                )
+                self.assertEqual(completed, [None] * pair_trace.absent)
+                self.assertIsNone(client._candidate_archive)
+                self.assertNotIn("boxferry-dependency-age-hold-v1 ", console.getvalue())
+                self.assertEqual(pair_passes, int(expected == "pass"))
+                self.assertEqual(elapsed, pair_trace.elapsed)
+                self.assertEqual("Eligibility receipt returned." in text, expected == "pass")
+                return
             verification.assert_called_once()
             self.assertEqual(verification.call_args.kwargs["admission_source"], (number, source))
             self.assertEqual(
                 verification.call_args.kwargs["admission_context"],
                 core.admission_status_name(C, role, number if role == "pull_request" else None),
             )
+            if pair_poll is not None:
+                reads, reason = pair_poll
+                first_poll = next(i for i, url in enumerate(urls) if "/statuses?" in url)
+                self.assertEqual(first_poll, 16 if role == "merge_group" else 13)
+                poll_urls = urls[first_poll:]
+                self.assertEqual(len(poll_urls), reads)
+                self.assertEqual(completed, [])
+                self.assertIsNone(client._candidate_archive)
+                self.assertNotIn("boxferry-dependency-age-hold-v1 ", console.getvalue())
+                self.assertEqual(pair_passes, int(expected == "pass"))
+                if reason is None:
+                    self.assertEqual(refused, [])
+                    self.assertIn("Eligibility receipt returned.", text)
+                    self.assertIn("Dependency eligibility: pass", console.getvalue())
+                    self.assertEqual(elapsed, 0)
+                else:
+                    self.assertEqual(len(refused), 1)
+                    self.assertIn(reason, refused[0])
+                    self.assertEqual(elapsed, timeout)
+                    self.assertNotIn("Eligibility receipt returned.", text)
+                if reads >= 9:
+                    self.assertTrue(poll_urls[7].endswith("/zip"))
+                    self.assertIn("boxferry-test.invalid/archive/", poll_urls[8])
+                followup = (
+                    "/actions/runs/2001/attempts/1",
+                    "/actions/runs/2001",
+                    f"/commits/{N}/statuses?per_page=100",
+                )
+                for url, suffix in zip(poll_urls[9:], followup, strict=False):
+                    self.assertTrue(url.endswith(suffix), url)
+                return
             if expected == "timeout":
                 self.assertEqual(elapsed, timeout)
                 self.assertIn(
@@ -1220,6 +1355,425 @@ class AdmissionReceiptContextTests(unittest.TestCase):
                         timeout=11 if rounds == 2 else 1,
                         queue_reads=rounds,
                     )
+
+    def queue_timestamp_pair(self, *, role: str = "merge_group") -> list[datetime]:
+        self.visit(1, role)
+        latest = self.api.responses["actions/runs/2001"]
+        attempt = self.api.responses["actions/runs/2001/attempts/1"]
+        attempt["updated_at"] = (core.utc(latest["updated_at"]) + timedelta(seconds=2)).isoformat()
+        return [core.utc(attempt["updated_at"]) + timedelta(seconds=2)]
+
+    def test_hosted_queue_timestamp_pair_accepts_both_directions_at_exact_budget(self) -> None:
+        for later in ("attempt", "run"):
+            with self.subTest(later=later):
+                self.setUp()
+                wall = self.queue_timestamp_pair()
+                run = self.api.responses["actions/runs/2001"]
+                attempt = self.api.responses["actions/runs/2001/attempts/1"]
+                if later == "run":
+                    run["updated_at"], attempt["updated_at"] = (
+                        attempt["updated_at"],
+                        run["updated_at"],
+                    )
+                self.hosted_read(
+                    "merge_group", "pass", pair_poll=(12, None), available_requests=12, wall=wall
+                )
+                with self.assertRaisesRegex(
+                    core.EligibilityError, "exact publisher attempt changed"
+                ):
+                    self.receipt("merge_group")
+
+    def test_hosted_queue_timestamp_pair_requires_both_chronology_bounds(self) -> None:
+        for case, reads, reason in (
+            ("status", 5, "status is outside its publisher execution"),
+            ("fractional status", 5, "status is outside its publisher execution"),
+            ("archive", 6, "archive chronology disagrees"),
+            ("future attempt", 5, "completion is after the poll cutoff"),
+            ("future run", 5, "completion is after the poll cutoff"),
+            ("fractional", 5, "whole-second provider timestamps"),
+            ("malformed", 5, "whole-second provider timestamps"),
+            ("missing time", 5, "persisted time"),
+            ("missing attempt", 5, "metadata resource is absent"),
+            ("drift", 5, "exact publisher attempt changed"),
+            ("typed drift", 5, "exact publisher attempt changed"),
+        ):
+            with self.subTest(case=case):
+                self.setUp()
+                wall = self.queue_timestamp_pair()
+                run = self.api.responses["actions/runs/2001"]
+                attempt = self.api.responses["actions/runs/2001/attempts/1"]
+                if case == "status":
+                    run["updated_at"], attempt["updated_at"] = (
+                        attempt["updated_at"],
+                        (self.api.status_clock - timedelta(seconds=1)).isoformat(),
+                    )
+                elif case == "fractional status":
+                    statuses = self.api.responses[f"commits/{N}/statuses?per_page=100"]
+                    statuses[0]["created_at"] = (
+                        self.api.status_clock + timedelta(microseconds=1)
+                    ).isoformat()
+                elif case == "archive":
+                    listing = self.api.responses["actions/runs/2001/artifacts?per_page=100"]
+                    listing["artifacts"][0]["updated_at"] = attempt["updated_at"]
+                elif case in ("future attempt", "future run"):
+                    row = attempt if case == "future attempt" else run
+                    row["updated_at"] = (wall[0] + timedelta(seconds=1)).isoformat()
+                elif case == "fractional":
+                    stamp = core.utc(attempt["updated_at"])
+                    attempt["updated_at"] = stamp.replace(microsecond=1).isoformat()
+                elif case == "malformed":
+                    attempt["updated_at"] = "not-a-provider-time"
+                elif case == "missing time":
+                    del attempt["updated_at"]
+                elif case == "missing attempt":
+                    del self.api.responses["actions/runs/2001/attempts/1"]
+                elif case == "drift":
+                    attempt["check_suite_id"] += 1
+                elif case == "typed drift":
+                    run["repository"] = {**run["repository"], "private": False}
+                    attempt["repository"] = {**attempt["repository"], "private": 0}
+                self.hosted_read("merge_group", "timeout", pair_poll=(reads, reason), wall=wall)
+
+    def test_hosted_queue_timestamp_pair_requires_the_same_live_archive(self) -> None:
+        for case, reads, reason in (
+            ("inventory", 6, "artifact listing is incomplete"),
+            ("expired detail", 7, "archive detail or owner changed"),
+            ("ZIP missing", 8, "download failed with HTTP 404"),
+            ("ZIP digest", 9, "authenticated digest"),
+        ):
+            with self.subTest(case=case):
+                self.setUp()
+                wall = self.queue_timestamp_pair()
+                if case == "inventory":
+                    self.api.responses["actions/runs/2001/artifacts?per_page=100"][
+                        "total_count"
+                    ] = 2
+                elif case == "expired detail":
+                    self.api.responses["actions/artifacts/12001"]["expired"] = True
+                elif case == "ZIP missing":
+                    del self.api.archives[12001]
+                elif case == "ZIP digest":
+                    self.api.archives[12001] += b"modified archive"
+                self.hosted_read("merge_group", "timeout", pair_poll=(reads, reason), wall=wall)
+
+    def test_hosted_queue_timestamp_pair_detects_changes_after_download(self) -> None:
+        for case, reads, reason in (
+            ("attempt time", 10, "attempt changed during receipt"),
+            ("latest attempt", 11, "run changed during receipt"),
+            ("run time", 11, "run changed during receipt"),
+            ("reorder", 12, "status inventory changed during receipt"),
+            ("supersede", 12, "status inventory changed during receipt"),
+            ("withdraw", 12, "status inventory changed during receipt"),
+            ("expiry", 12, "expired during verification"),
+        ):
+            with self.subTest(case=case):
+                self.setUp()
+                wall = self.queue_timestamp_pair()
+                route = f"commits/{N}/statuses?per_page=100"
+                statuses = self.api.responses[route]
+                selected = statuses[0]
+                unrelated = {**selected, "id": 99, "context": "unrelated"}
+                statuses.append(unrelated)
+                run = self.api.responses["actions/runs/2001"]
+                attempt = self.api.responses["actions/runs/2001/attempts/1"]
+                if case == "expiry":
+                    expiry = wall[0] + timedelta(seconds=1)
+                    listing = self.api.responses["actions/runs/2001/artifacts?per_page=100"]
+                    listing["artifacts"][0]["expires_at"] = expiry.isoformat()
+                    self.api.responses["actions/artifacts/12001"]["expires_at"] = expiry.isoformat()
+
+                def after_read(
+                    url: str,
+                    *,
+                    case: str = case,
+                    wall: list[datetime] = wall,
+                    run: dict[str, Any] = run,
+                    attempt: dict[str, Any] = attempt,
+                    statuses: list[dict[str, Any]] = statuses,
+                    selected: dict[str, Any] = selected,
+                ) -> None:
+                    if "boxferry-test.invalid/archive/" not in url:
+                        return
+                    if case == "attempt time":
+                        attempt["updated_at"] = run["updated_at"]
+                    elif case == "latest attempt":
+                        run.update(run_attempt=2, status="in_progress", conclusion=None)
+                    elif case == "run time":
+                        run["updated_at"] = attempt["updated_at"]
+                    elif case == "reorder":
+                        statuses.reverse()
+                    elif case == "supersede":
+                        statuses.insert(0, {**selected, "id": 100, "state": "pending"})
+                    elif case == "withdraw":
+                        statuses.remove(selected)
+                    elif case == "expiry":
+                        wall[0] += timedelta(seconds=1)
+
+                self.hosted_read(
+                    "merge_group",
+                    "timeout",
+                    pair_poll=(reads, reason),
+                    wall=wall,
+                    after_read=after_read,
+                )
+
+    def test_hosted_queue_timestamp_pair_stays_within_request_and_deadline_limits(self) -> None:
+        for case, reads in (("one short", 11), ("ZIP deadline", 9), ("last read deadline", 12)):
+            with self.subTest(case=case):
+                self.setUp()
+                wall = self.queue_timestamp_pair()
+                status_reads = 0
+
+                def after_read(url: str, *, case: str = case) -> float | None:
+                    nonlocal status_reads
+                    if "/statuses?" in url:
+                        status_reads += 1
+                    if case == "ZIP deadline" and "boxferry-test.invalid/archive/" in url:
+                        return 1
+                    if case == "last read deadline" and status_reads == 2:
+                        return 1
+                    return None
+
+                self.hosted_read(
+                    "merge_group",
+                    "timeout",
+                    pair_poll=(reads, "request/time budget exhausted"),
+                    available_requests=11 if case == "one short" else 12,
+                    wall=wall,
+                    after_read=after_read,
+                )
+
+    def test_hosted_queue_timestamp_pair_rejects_copied_and_ended_reads(self) -> None:
+        wall = self.queue_timestamp_pair()
+        verify = core.verified_candidate_receipt
+        saved: list[Callable[[], core.VerifiedCandidateReceipt | None]] = []
+
+        def with_verifier[**P](
+            original: Callable[P, core.VerifiedCandidateReceipt | None],
+        ) -> Callable[P, core.VerifiedCandidateReceipt | None]:
+            def intercept(
+                *args: P.args, **kwargs: P.kwargs
+            ) -> core.VerifiedCandidateReceipt | None:
+                with self.assertRaisesRegex(core.EligibilityError, "copied binding"):
+                    copy_context().run(original, *args, **kwargs)
+                read = kwargs["_queue_read"]
+                assert isinstance(read, core._HostedQueueRead)
+                with self.assertRaisesRegex(core.EligibilityError, "no live hosted binding"):
+                    copy(read).require_owner(read.api, N, B, C)
+                saved.append(partial(original, *args, **kwargs))
+                return original(*args, **kwargs)
+
+            return intercept
+
+        with patch.object(core, "verified_candidate_receipt", side_effect=with_verifier(verify)):
+            self.hosted_read("merge_group", "pass", pair_poll=(12, None), wall=wall)
+        (ended,) = saved
+        with self.assertRaisesRegex(core.EligibilityError, "no live hosted binding"):
+            ended()
+
+    def test_hosted_queue_timestamp_pair_cannot_reach_pr_or_prefix_paths(self) -> None:
+        for original_attempt in (1, 2):
+            with self.subTest(original_attempt=original_attempt):
+                self.setUp()
+                wall = self.queue_timestamp_pair(role="pull_request")
+                self.hosted_read(
+                    "pull_request",
+                    "timeout",
+                    attempt=original_attempt,
+                    pair_poll=(5, "exact publisher attempt changed"),
+                    wall=wall,
+                )
+        self.setUp()
+        wall = self.queue_timestamp_pair()
+        # A newer unfinished success does not make the older mismatch eligible.
+        prior = self.api.responses["actions/runs/2001"]
+        self.api.responses["actions/runs/2002"] = {
+            **prior,
+            "id": 2002,
+            "status": "in_progress",
+            "conclusion": None,
+        }
+        statuses = self.api.responses[f"commits/{N}/statuses?per_page=100"]
+        newest = statuses[0]
+        statuses.insert(
+            0,
+            {
+                **newest,
+                "id": 99,
+                "target_url": newest["target_url"].replace("/2001", "/2002"),
+            },
+        )
+        self.hosted_read(
+            "merge_group", "timeout", pair_poll=(6, "exact publisher attempt changed"), wall=wall
+        )
+
+        self.setUp()
+        wall = self.queue_timestamp_pair()
+        statuses = self.api.responses[f"commits/{N}/statuses?per_page=100"]
+        newest = statuses[0]
+        statuses.extend(
+            {**newest, "id": 100 + index, "context": f"other-{index}"} for index in range(99)
+        )
+        self.hosted_read(
+            "merge_group", "timeout", pair_poll=(5, "exact publisher attempt changed"), wall=wall
+        )
+
+    def queue_poll_routes(self, *, direct: bool = False) -> tuple[str, ...]:
+        """Expected stock charge order for one cold mismatch proof."""
+        run = self.api.responses["actions/runs/2001"]
+        status = f"commits/{N}/statuses?per_page=100"
+        prefix = f"https://api.github.com/repos/{self.api.repository}/"
+        before_body = (
+            status,
+            "actions/runs/2001",
+            f"compare/{run['head_sha']}...main",
+            f"actions/workflows/{admission_job.LISTENER_ID}",
+            "actions/runs/2001/attempts/1",
+            "actions/runs/2001/artifacts?per_page=100",
+            "actions/artifacts/12001",
+            "actions/artifacts/12001/zip",
+        )
+        end = ("actions/runs/2001/attempts/1", "actions/runs/2001", status)
+        return (
+            *(prefix + path for path in before_body),
+            *(() if direct else ("https://boxferry-test.invalid/archive/12001",)),
+            *(prefix + path for path in end),
+        )
+
+    def test_hosted_queue_timestamp_pair_direct_zip_fits_eleven_reads(self) -> None:
+        wall = self.queue_timestamp_pair()
+        redirects_before = self.api.redirects
+        self.hosted_read(
+            "merge_group",
+            "pass",
+            wall=wall,
+            available_requests=11,
+            pair_trace=QueuePollTrace((self.queue_poll_routes(direct=True),), direct_zip=True),
+        )
+        self.assertEqual(self.api.redirects, redirects_before)
+
+    def test_hosted_queue_timestamp_pair_reloads_zip_after_inner_poll_deadline(self) -> None:
+        wall = self.queue_timestamp_pair()
+        redirects_before = self.api.redirects
+        routes = self.queue_poll_routes()
+        status_reads = 0
+
+        def after_read(url: str) -> float | None:
+            nonlocal status_reads
+            if url == routes[0]:
+                status_reads += 1
+                if status_reads == 2:
+                    # Complete the wire read at the first poll cut, with 110 seconds
+                    # remaining on the waiter. The final status must not authorize it.
+                    return 10
+            return None
+
+        self.hosted_read(
+            "merge_group",
+            "pass",
+            timeout=120,
+            wall=wall,
+            after_read=after_read,
+            available_requests=24,
+            pair_trace=QueuePollTrace(
+                (routes, routes),
+                deadlines=(10, 30),
+                refusals=((core.ProofDeadline, "GitHub metadata request/time budget exhausted"),),
+                elapsed=20,
+            ),
+        )
+        self.assertEqual((status_reads, self.api.redirects - redirects_before), (4, 2))
+
+    def test_hosted_queue_timestamp_pair_rejects_retained_and_mixed_archives(self) -> None:
+        for role in ("retained", "mixed"):
+            with self.subTest(role=role):
+                self.setUp()
+                wall = self.queue_timestamp_pair()
+                state = core.decode_artifact(self.api.archives[12001])
+                report = state["reports"][N]
+                if role == "retained":
+                    report.update(
+                        scope="pull_request",
+                        evidence_kind=recovery.HISTORICAL_REPORT,
+                        protected_queue_required=True,
+                    )
+                    report[core.ADMISSION_RECEIPT_CONTEXT] = self.context("pull_request")
+                    # An internally valid retained PR archive is still the wrong graph role
+                    # for the scoped queue status that points to it.
+                    core.validate_state(
+                        state,
+                        repository=self.api.repository,
+                        run_id=2001,
+                        implementation=C,
+                        now=wall[0],
+                    )
+                else:
+                    report["ordinary_receipt_context"] = core.ordinary_status_name(C, 17)
+                raw = authored.archive(state, core.STATE_FILE)
+                self.api.archives[12001] = raw
+                metadata = {
+                    "size_in_bytes": len(raw),
+                    "digest": f"sha256:{hashlib.sha256(raw).hexdigest()}",
+                }
+                inventory = self.api.responses["actions/runs/2001/artifacts?per_page=100"]
+                inventory["artifacts"][0].update(metadata)
+                self.api.responses["actions/artifacts/12001"].update(metadata)
+                self.hosted_read(
+                    "merge_group",
+                    "timeout",
+                    wall=wall,
+                    pair_trace=QueuePollTrace(
+                        (self.queue_poll_routes()[:9],),
+                        absent=int(role == "retained"),
+                        refusals=()
+                        if role == "retained"
+                        else (
+                            (
+                                core.EligibilityError,
+                                "BoxFerry admission receipt has ambiguous evidence roles",
+                            ),
+                        ),
+                        elapsed=1,
+                    ),
+                )
+
+    def test_hosted_queue_timestamp_pair_keeps_older_hold_boundary(self) -> None:
+        for age in (0, 1):
+            with self.subTest(seconds_before_observation=age):
+                self.setUp()
+                wall = self.queue_timestamp_pair()
+                state = core.decode_artifact(self.api.archives[12001])
+                observed = core.utc(state["observed_at"]).replace(microsecond=0)
+                status_time = (observed + timedelta(seconds=1)).isoformat()
+                self.api.responses["actions/runs/2001"]["updated_at"] = status_time
+                statuses = self.api.responses[f"commits/{N}/statuses?per_page=100"]
+                statuses[0]["created_at"] = status_time
+                statuses.append(
+                    {
+                        **statuses[0],
+                        "id": 99,
+                        "state": "pending",
+                        "created_at": (observed - timedelta(seconds=age)).isoformat(),
+                    }
+                )
+                routes = self.queue_poll_routes()
+                self.hosted_read(
+                    "merge_group",
+                    "pass" if age else "timeout",
+                    wall=wall,
+                    pair_trace=QueuePollTrace(
+                        (routes if age else routes[:9],),
+                        refusals=()
+                        if age
+                        else (
+                            (
+                                core.EligibilityError,
+                                "candidate pass does not supersede a competing status",
+                            ),
+                        ),
+                        elapsed=0 if age else 1,
+                    ),
+                )
 
     def test_mixed_archive_roles_and_missing_digest_refuse(self) -> None:
         self.visit(1, "merge_group")

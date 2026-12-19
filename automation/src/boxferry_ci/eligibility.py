@@ -5503,11 +5503,32 @@ def verified_candidate_receipt(
     verify_archive: Callable[[dict[str, Any], dict[str, Any], datetime], None] | None = None,
     _observe_exact_receipt: Callable[[VerifiedCandidateReceipt, dict[str, Any], bytes], None]
     | None = None,
+    _queue_read: _HostedQueueRead | None = None,
 ) -> VerifiedCandidateReceipt | None:
     """Accept an exact SHA/base/implementation report from a completed trusted run."""
     from . import admission_job
 
     revision(expected_base_sha)
+    if _queue_read is not None:
+        _queue_read.require_owner(api, head, expected_base_sha, implementation)
+        if (
+            not require_queue_scope
+            or allow_retained
+            or default_branch != "main"
+            or admission_context != _queue_read.binding.context
+            or admission_source != _queue_read.binding.source
+            or expected_binding is not None
+            or ordinary_context is not None
+            or predecessor_run_id is not None
+            or publication_run_id is not None
+            or expected_status_page is not None
+            or verify_archive is not None
+            or _observe_exact_receipt is not None
+        ):
+            raise EligibilityError("BoxFerry queue receipt read has conflicting inputs")
+        if not _queue_read.poll_ready:
+            raise EligibilityError("BoxFerry queue receipt read is outside its one-use poll")
+        _queue_read.poll_ready = False
     if _observe_exact_receipt is not None and (
         admission_context is None or not strict_discovery or require_queue_scope
     ):
@@ -5550,7 +5571,8 @@ def verified_candidate_receipt(
     scope = canonical_status_context(context)
     if publication_run_id is not None and expected_status_page is None:
         raise EligibilityError("candidate publication has no prior status observation")
-    statuses = api.items(f"commits/{head}/statuses?per_page=100")
+    status_route = f"commits/{head}/statuses?per_page=100"
+    statuses = api.items(status_route)
     # A queue receipt or a fresh descriptor cannot consume historical evidence.
     page_received_at = (
         datetime.now(UTC)
@@ -5604,6 +5626,7 @@ def verified_candidate_receipt(
     sources: list[tuple[object, int | None]] = [(status, None) for status in statuses[:100]]
     if predecessor_run_id is not None and len(statuses) < 100:
         sources.append((None, predecessor_run_id))
+    newest_scoped = True
     for index, (status, predecessor) in enumerate(sources):
         identity = None
         if predecessor is not None:
@@ -5631,6 +5654,14 @@ def verified_candidate_receipt(
                 return None
             if status_page is not None:
                 identity = status_page[index]
+        queue_pass = (
+            _queue_read is not None
+            and newest_scoped
+            and identity is not None
+            and len(statuses) < 100
+            and status_state == "success"
+        )
+        newest_scoped = False
         if publication_run_id == run_id:
             raise EligibilityError("candidate status identifies the executing service")
         if run_id in unavailable and status_state == "success":
@@ -5751,13 +5782,26 @@ def verified_candidate_receipt(
         artifact_identity = None
         publisher = receipt_publisher_identity(run)
         enrolled_archive = enrolled_metadata = None
+        queue_exact = None
         if admission_context is not None:
-            exact_publisher = admission_job.exact_receipt_publisher(
-                api,
-                run,
-                registration_verified=registration_verified,
-            )
+            if queue_pass:
+                assert identity is not None
+                exact_publisher, queue_exact = admission_job._queue_receipt_publisher(
+                    api, run, cutoff, identity.created_at
+                )
+            else:
+                exact_publisher = admission_job.exact_receipt_publisher(
+                    api,
+                    run,
+                    registration_verified=registration_verified,
+                )
             registration_verified = True
+        if queue_exact is not None:
+            # Snapshot before reading the archive and keep each endpoint's own timestamp.
+            queue_run_snapshot = admission_job._queue_publisher_snapshot(run)
+            queue_attempt_snapshot = admission_job._queue_publisher_snapshot(queue_exact)
+        else:
+            queue_run_snapshot = queue_attempt_snapshot = None
         if strict_discovery or admission_context is not None:
             artifacts = api.get(f"actions/runs/{run_id}/artifacts?per_page=100")
             entries = complete_artifact_inventory(artifacts)
@@ -5769,6 +5813,8 @@ def verified_candidate_receipt(
                 qualified_prefix = False
                 if identity is not None and publication_run_id is not None:
                     stale_archive_status = identity.created_at
+                if queue_exact is not None:
+                    return None  # The special proof cannot fall back to another status.
                 continue
             entry = state_artifact_entry(artifacts, require_explicit_live_artifact=True)
             if admission_context is not None:
@@ -5778,6 +5824,8 @@ def verified_candidate_receipt(
                     admission_job.receipt_archive_listing(run, entry, now)
                     api.check_deadline()
                     return None
+                if queue_exact is not None:
+                    admission_job.receipt_archive_listing(queue_exact, entry, cutoff)
                 enrolled_archive = admission_job.exact_receipt_archive(api, run, entry, now)
                 enrolled_metadata = (exact_publisher, enrolled_archive)
             artifact_identity = (entry["id"], entry["size_in_bytes"], entry.get("digest"))
@@ -5789,6 +5837,7 @@ def verified_candidate_receipt(
             artifact_identity is not None
             and verify_archive is None
             and _observe_exact_receipt is None
+            and queue_exact is None
         )
         cached = api._candidate_archive if cacheable else None
         archive_rows: list[dict[str, Any]] = []
@@ -5927,6 +5976,30 @@ def verified_candidate_receipt(
             if len(archive_rows) != 1:
                 raise EligibilityError("candidate receipt lacks exact verified archive metadata")
             verify_archive(run, archive_rows[0], observed)
+        if queue_exact is not None:
+            assert _queue_read is not None and enrolled_archive is not None
+            if observed > utc(queue_exact["updated_at"]):
+                raise EligibilityError("BoxFerry queue receipt observation follows completion")
+            live_attempt = api.get(f"actions/runs/{run_id}/attempts/{run['run_attempt']}")
+            if admission_job._queue_publisher_snapshot(live_attempt) != queue_attempt_snapshot:
+                raise EligibilityError("BoxFerry queue publisher attempt changed during receipt")
+            live_run = api.get(f"actions/runs/{run_id}")
+            if admission_job._queue_publisher_snapshot(live_run) != queue_run_snapshot:
+                raise EligibilityError("BoxFerry queue publisher run changed during receipt")
+            if receipt_status_page(api.items(status_route)) != status_page:
+                raise EligibilityError("BoxFerry queue status inventory changed during receipt")
+            queue_report = deepcopy(report)
+            _queue_read.require_owner(api, head, expected_base_sha, implementation)
+            if datetime.now(UTC) >= enrolled_archive[-1]:
+                if observation is not None:
+                    observation.outcome = "expired"
+                raise EligibilityError("BoxFerry queue receipt expired during verification")
+            api.check_deadline()
+            if observation is not None:
+                observation.outcome = "exact"
+            # Deliver the report solely to this wait loop, never to a generic
+            # receipt, live reproof, cache or attempt-marker callback.
+            raise _QueueWaitPass(_queue_read, queue_report)
         receipt = VerifiedCandidateReceipt(
             deepcopy(report) if artifact_identity is not None else report,
             run_id,
@@ -5970,8 +6043,11 @@ def candidate_receipt(
     admission_context: str | None = None,
     admission_source: tuple[int, str] | None = None,
     observation: ReceiptObservation | None = None,
+    _queue_read: _HostedQueueRead | None = None,
 ) -> dict[str, Any] | None:
     """Preserve the immutable reader's report-only receipt interface."""
+    if _queue_read is not None and observe is not None:
+        raise EligibilityError("BoxFerry queue receipt read cannot observe an attempt marker")
     receipt = verified_candidate_receipt(
         api,
         head,
@@ -5990,6 +6066,7 @@ def candidate_receipt(
         admission_context=admission_context,
         admission_source=admission_source,
         observation=observation,
+        _queue_read=_queue_read,
     )
     if receipt is not None and observe is not None:
         api.check_deadline()
@@ -6014,6 +6091,7 @@ def wait_for_candidate(
     require_queue_scope: bool = False,
     deadline: float | None = None,
     observation: ReceiptObservation | None = None,
+    _queue_read: _HostedQueueRead | None = None,
 ) -> dict[str, Any]:
     """Bounded read-only wait; age waiting never becomes a synthetic success."""
     revision(head)
@@ -6025,6 +6103,11 @@ def wait_for_candidate(
     deadline = end if deadline is None else min(end, deadline)
     if time.monotonic() >= deadline:
         return receipt_timeout(head, expected_base_sha, expected_binding)
+    if _queue_read is not None:
+        _queue_read.require_owner(api, head, expected_base_sha, implementation)
+        if _queue_read.wait_started:
+            raise EligibilityError("BoxFerry queue receipt binding already entered its wait")
+        _queue_read.wait_started = True
     try:
         with api.proof_window(deadline):
             default_branch = api.get("").get("default_branch")
@@ -6036,26 +6119,40 @@ def wait_for_candidate(
         probe = None if observation is None else ReceiptObservation()
         try:
             with api.receipt_budget(deadline=deadline):
-                report = candidate_receipt(
-                    api,
-                    head,
-                    implementation,
-                    default_branch,
-                    datetime.now(UTC),
-                    expected_base_sha=expected_base_sha,
-                    require_explicit_live_artifact=expected_binding is not None
-                    or observe is not None,
-                    expected_binding=expected_binding,
-                    allow_incomplete_pass_fallback=True,
-                    allow_retained=not require_queue_scope
-                    and (admission_context is None or allow_admission_retained),
-                    require_queue_scope=require_queue_scope,
-                    observe=observe,
-                    ordinary_context=ordinary_context,
-                    admission_context=admission_context,
-                    admission_source=admission_source,
-                    observation=probe,
-                )
+                if _queue_read is not None:
+                    _queue_read.poll_ready = True
+                try:
+                    report = candidate_receipt(
+                        api,
+                        head,
+                        implementation,
+                        default_branch,
+                        datetime.now(UTC),
+                        expected_base_sha=expected_base_sha,
+                        require_explicit_live_artifact=expected_binding is not None
+                        or observe is not None,
+                        expected_binding=expected_binding,
+                        allow_incomplete_pass_fallback=True,
+                        allow_retained=not require_queue_scope
+                        and (admission_context is None or allow_admission_retained),
+                        require_queue_scope=require_queue_scope,
+                        observe=observe,
+                        ordinary_context=ordinary_context,
+                        admission_context=admission_context,
+                        admission_source=admission_source,
+                        observation=probe,
+                        _queue_read=_queue_read,
+                    )
+                except _QueueWaitPass as accepted:
+                    if accepted.read is not _queue_read:
+                        raise EligibilityError(
+                            "BoxFerry queue pass belongs to a different wait"
+                        ) from accepted
+                    accepted.read.require_owner(api, head, expected_base_sha, implementation)
+                    report = accepted.report
+                finally:
+                    if _queue_read is not None:
+                        _queue_read.poll_ready = False
         except EligibilityError:
             report = None
         if report is not None and time.monotonic() < deadline:
@@ -6706,6 +6803,68 @@ class HostedAdmissionRead:
     allow_retained: bool
 
 
+@dataclass
+class _HostedQueueRead:
+    api: GitHub
+    graph: tuple[str, str, str]
+    binding: HostedAdmissionRead
+    wait_started: bool = field(default=False, init=False)
+    poll_ready: bool = field(default=False, init=False)
+    token: Token[_HostedQueueRead | None] | None = field(default=None, init=False, repr=False)
+
+    def require_owner(self, api: GitHub, head: str, base: str, implementation: str) -> None:
+        token = self.token
+        if (
+            token is None
+            or _HOSTED_QUEUE_READ.get() is not self
+            or self.api is not api
+            or self.graph != (head, base, implementation)
+        ):
+            raise EligibilityError("BoxFerry queue receipt read has no live hosted binding")
+        try:
+            _HOSTED_QUEUE_READ.reset(token)
+        except (ValueError, RuntimeError) as error:
+            raise EligibilityError("BoxFerry queue receipt read has a copied binding") from error
+        self.token = _HOSTED_QUEUE_READ.set(self)
+
+
+_HOSTED_QUEUE_READ: ContextVar[_HostedQueueRead | None] = ContextVar(
+    "hosted_boxferry_queue_receipt", default=None
+)
+
+
+@contextmanager
+def _hosted_wait_read(
+    api: GitHub, head: str, base: str, implementation: str
+) -> Generator[tuple[HostedAdmissionRead | None, _HostedQueueRead | None]]:
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        yield None, None
+        return
+    scope = os.environ.get("GITHUB_EVENT_NAME")
+    binding = hosted_admission_binding(api, head, base, implementation)
+    if scope != "merge_group" or binding is None:
+        yield binding, None
+        return
+    read = _HostedQueueRead(api, (head, base, implementation), binding)
+    read.token = _HOSTED_QUEUE_READ.set(read)
+    try:
+        yield binding, read
+    finally:
+        token = read.token
+        read.token = None
+        assert token is not None
+        _HOSTED_QUEUE_READ.reset(token)
+
+
+class _QueueWaitPass(Exception):
+    """Report-only completion deliberately confined to the hosted queue waiter."""
+
+    def __init__(self, read: _HostedQueueRead, report: dict[str, Any]) -> None:
+        super().__init__("hosted BoxFerry queue receipt verified")
+        self.read = read
+        self.report = report
+
+
 def admission_queue_number(marker: object, base: str) -> int:
     match = (
         re.fullmatch(rf"gh-readonly-queue/main/pr-([1-9][0-9]{{0,9}})-{base}", marker)
@@ -6897,38 +7056,42 @@ def main(argv: list[str] | None = None) -> int:
                 raise EligibilityError("candidate status wait must be between zero and 120 seconds")
             deadline = time.monotonic() + options.timeout
             try:
-                with api.proof_window(deadline):
-                    waiter_graph = (
+                with ExitStack() as read_scope:
+                    with api.proof_window(deadline):
+                        waiter_graph = (
+                            api,
+                            options.candidate_sha,
+                            options.expected_base_sha,
+                            options.implementation_revision,
+                        )
+                        binding, queue_read = (
+                            read_scope.enter_context(_hosted_wait_read(*waiter_graph))
+                            if hosted_receipt_wait
+                            else (None, None)
+                        )
+                        # Legacy records select only the legacy waiter's receipt context.
+                        receipt_context = (
+                            hosted_ordinary_context(*waiter_graph) if binding is None else None
+                        )
+                    payload = wait_for_candidate(
                         api,
                         options.candidate_sha,
-                        options.expected_base_sha,
                         options.implementation_revision,
+                        options.timeout,
+                        expected_base_sha=options.expected_base_sha,
+                        observe=observed_receipts.append
+                        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+                        and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+                        else None,
+                        ordinary_context=receipt_context,
+                        admission_context=binding.context if binding is not None else None,
+                        admission_source=binding.source if binding is not None else None,
+                        allow_admission_retained=binding is not None and binding.allow_retained,
+                        require_queue_scope=hosted_queue,
+                        deadline=deadline,
+                        observation=observation if options.summary else None,
+                        _queue_read=queue_read,
                     )
-                    binding = (
-                        hosted_admission_binding(*waiter_graph) if hosted_receipt_wait else None
-                    )
-                    # Legacy records select only the legacy waiter's receipt context.
-                    receipt_context = (
-                        hosted_ordinary_context(*waiter_graph) if binding is None else None
-                    )
-                payload = wait_for_candidate(
-                    api,
-                    options.candidate_sha,
-                    options.implementation_revision,
-                    options.timeout,
-                    expected_base_sha=options.expected_base_sha,
-                    observe=observed_receipts.append
-                    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
-                    and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
-                    else None,
-                    ordinary_context=receipt_context,
-                    admission_context=binding.context if binding is not None else None,
-                    admission_source=binding.source if binding is not None else None,
-                    allow_admission_retained=binding is not None and binding.allow_retained,
-                    require_queue_scope=hosted_queue,
-                    deadline=deadline,
-                    observation=observation if options.summary else None,
-                )
             except ProofDeadline:
                 payload = receipt_timeout(options.candidate_sha, options.expected_base_sha, None)
             code = 0 if payload.get("status") == "pass" else 1
