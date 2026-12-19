@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -26,6 +27,7 @@ from test_retry_evidence import COMPOSE
 
 from boxferry_ci import eligibility as core
 from boxferry_ci import recovery, retry_cutover
+from boxferry_ci.private_api_delta import LOCK_PATCH_PATH
 
 FREEZE = "1" * 40
 OBSERVER = FREEZE
@@ -44,6 +46,67 @@ class CutoverAPI(CheckpointAPI):
         self.timeouts: list[float] = []
         self.redirects = 0
         self.queue_nodes: list[dict[str, Any]] | None = None
+        self.blob_bodies: dict[str, bytes] = {}
+        self.immutable_batches: list[tuple[str, ...]] = []
+        self.graphql_operations: list[str] = []
+
+    def files(self, sha: str, files: dict[str, bytes]) -> None:
+        super().files(sha, files)
+        # Stock REST tree rows and aliased blob bodies have the same object store.
+        # The transport never obtains a body or mode from production's batch state.
+        self.blob_bodies.update({authored.blob(raw): raw for raw in files.values()})
+        if LOCK_PATCH_PATH in files:
+            response = self.responses[f"contents/{LOCK_PATCH_PATH}?ref={sha}"]
+            response["sha"] = authored.blob(files[LOCK_PATCH_PATH])
+
+    def immutable_reply(self, payload: dict[str, Any]) -> bytes:
+        tokens = re.compile(r"\.\.\.|[_A-Za-z][_0-9A-Za-z]*|\S")
+        variables = payload["variables"]
+        assert set(payload) == {"query", "variables"}
+        assert (variables["owner"], variables["name"]) == tuple(self.repository.split("/"))
+        count = len(variables) - 2
+        names = [f"oid{index}" for index in range(count)]
+        assert names and set(variables) == {"owner", "name", *names}
+        declarations = ",".join(f"${name}:GitObjectID!" for name in names)
+        identity_fields = "nameWithOwner fullDatabaseId"
+        fields = "oid byteSize isBinary isTruncated text"
+        selections = " ".join(
+            f"blob{index}:object(oid:${name})"
+            f"{{__typename ... on Blob{{{fields} repository{{{identity_fields}}}}}}}"
+            for index, name in enumerate(names)
+        )
+        expected = (
+            f"query ImmutableBlobs($owner:String!,$name:String!,{declarations})"
+            f"{{repository(owner:$owner,name:$name,followRenames:false)"
+            f"{{{identity_fields} {selections}}}}}"
+        )
+        assert tokens.findall(payload["query"]) == tokens.findall(expected), (
+            "fixture queried different immutable fields"
+        )
+        oids = tuple(variables[name] for name in names)
+        assert all(re.fullmatch(r"[a-f0-9]{40}", oid) for oid in oids)
+        self.immutable_batches.append(oids)
+        identity = {
+            "nameWithOwner": self.repository,
+            "fullDatabaseId": str(self.responses[""]["id"]),
+        }
+        repository: dict[str, Any] = dict(identity)
+        for index, oid in enumerate(oids):
+            raw = self.blob_bodies.get(oid)
+            repository[f"blob{index}"] = (
+                None
+                if raw is None
+                else {
+                    "__typename": "Blob",
+                    "oid": oid,
+                    "byteSize": len(raw),
+                    "isBinary": False,
+                    "isTruncated": False,
+                    "text": raw.decode("utf-8"),
+                    "repository": identity.copy(),
+                }
+            )
+        return json.dumps({"data": {"repository": repository}}, ensure_ascii=False).encode("utf-8")
 
     def add(self, run: dict[str, Any], state: dict[str, Any] | None = None) -> None:
         repository = run.get("repository", {"full_name": self.repository})
@@ -109,6 +172,15 @@ class CutoverAPI(CheckpointAPI):
         payload = json.loads(data) if isinstance(data, bytes) else None
         method = request.get_method()
         try:
+            if uri.netloc == "api.github.com" and path == "/graphql" and method == "POST":
+                assert isinstance(payload, dict) and isinstance(payload.get("query"), str)
+                query = payload["query"]
+                if re.match(r"\s*query\s+ImmutableBlobs\b", query):
+                    self.graphql_operations.append("ImmutableBlobs")
+                    return io.BytesIO(self.immutable_reply(payload))
+                self.graphql_operations.append(
+                    "ordinary" if query == core._SCHEDULED_OPEN_PR_QUERY else "other"
+                )
             if uri.netloc == "boxferry-test.invalid":
                 if request.get_header("Authorization") is not None:
                     raise AssertionError("fixture archive redirect forwarded authorization")

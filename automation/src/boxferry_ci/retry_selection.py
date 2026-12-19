@@ -371,14 +371,30 @@ def _scope(
 
 
 def _read_record(
-    api: core.GitHub, writer: accounting.RunScope, cutover: retry_cutover.Cutover, branch: str
+    api: core.GitHub,
+    writer: accounting.RunScope,
+    cutover: retry_cutover.Cutover,
+    branch: str,
+    *,
+    prefetch: bool = False,
 ) -> str:
     if not accounting_digest(cutover.identity):
         raise recovery.RecoveryRefused("accounting selection has no protected cutover identity")
     expected = f'{{"schema":1,"cutover":"{cutover.identity}"}}\n'.encode()
-    for head in dict.fromkeys((writer.caller_sha, core.target_revision(api, branch))):
+    target = core.target_revision(api, branch)
+    objects = api._ordinary_objects
+    for head in dict.fromkeys((writer.caller_sha, target)):
         modes: dict[str, str] = {}
         tree = recovery.inventory(api, head, modes=modes)
+        if (
+            prefetch
+            and objects is not None
+            and objects.blob_batches is not None
+            and objects.selected_original is not None
+            and objects.selected_original.base == head == target == writer.caller_sha
+            and all(modes.get(path) == "100644" for path in (PATH, core.WORKFLOW_PATH))
+        ):
+            core._prefetch_ordinary_blobs(api, {(head, PATH), (head, core.WORKFLOW_PATH)})
         if modes.get(PATH) != "100644" or recovery.required_file(api, PATH, head, tree) != expected:
             raise recovery.RecoveryRefused("protected accounting selection record changed")
     return hashlib.sha256(expected).hexdigest()
@@ -634,7 +650,7 @@ def select(
             or current["conclusion"] is not None
         ):
             raise recovery.RecoveryRefused("accounting selection lacks an exact live first attempt")
-        record = _read_record(api, writer, cutover, branch)
+        record = _read_record(api, writer, cutover, branch, prefetch=True)
         choice = _read_enrollment(api, writer, record, cutover)
         observation_deadline = (
             min(time.monotonic() + 180, deadline - 40)

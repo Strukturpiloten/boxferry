@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar, Token
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from hmac import compare_digest, digest
+from secrets import token_bytes
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from . import admission_job, fresh_binding, recovery, retry_evidence, retry_routes
@@ -15,6 +19,7 @@ from . import retry_subject as subject
 from . import retry_subject_selection as selection
 
 if TYPE_CHECKING:
+    from .retry_ledger_scoped_bridge import LocalExecution
     from .scoped_preparation import PreparationAuthority
 
 
@@ -35,6 +40,17 @@ class ScopedRetry:
     @property
     def has_retained_observation(self) -> bool:
         return type(self.retained) is RetainedObservation
+
+    def stock_ordinary_visit(
+        self,
+        api: core.GitHub,
+        context: recovery.ServiceContext,
+        original: core.Candidate,
+        receipt: core.VerifiedCandidateReceipt,
+        implementation: str,
+        branch: str,
+    ) -> AbstractContextManager[None]:
+        return _stock_ordinary_visit(api, self, context, original, receipt, implementation, branch)
 
     def dispatch(
         self,
@@ -267,6 +283,344 @@ def _jobs(api: core.GitHub, grant: selection.ScopedSubjectGrant, run: dict[str, 
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _OrdinaryProof:
+    api: core.GitHub
+    scoped: ScopedRetry
+    context: recovery.ServiceContext
+    original: core.Candidate
+    receipt: core.VerifiedCandidateReceipt
+    implementation: str
+    branch: str
+    grant: selection.ScopedSubjectGrant
+
+    def __call__(self) -> retry_routes.RouteProof:
+        api, scoped, context = self.api, self.scoped, self.context
+        original, receipt = self.original, self.receipt
+        implementation, branch, grant = self.implementation, self.branch, self.grant
+        target = original.base
+        route = ledger.Route.ORDINARY
+        _subject(api, scoped, original, branch)
+        _require(
+            core.pr_candidate(api, original.number, expected_target=branch) == original,
+            "selected ordinary graph changed",
+        )
+        protection = recovery.active_queue_protection(api, branch)
+        run = retry_evidence.prove_boxferry_age_failure(
+            api, original, scoped.birth.run, implementation
+        )
+        hint = recovery.hint_artifact(api, run)
+        if hint is not None:
+            exact_hint = recovery.candidate_hint(api, run, original, artifact=hint)
+            _require(
+                (exact_hint["candidate_sha"], exact_hint["base_sha"])
+                == (original.head, original.base),
+                "selected original attempt hint names another graph",
+            )
+        writer = _writer(api, scoped, context, grant, run, implementation, branch)
+        _jobs(api, grant, run)
+        receipt_binding = _receipt(api, grant, original, receipt)
+        original_digest = retry_routes.attempt_digest(run)
+        policy = recovery.authority(api, original.base, recovery.inventory(api, original.base))
+        _require(policy[0] == implementation, "selected original reader policy changed")
+        return retry_routes.RouteProof(
+            writer,
+            ledger.Binding(
+                route,
+                run["id"],
+                run["run_attempt"],
+                run["workflow_id"],
+                ledger.Graph.from_candidate(original),
+                target,
+                branch,
+                None,
+                (receipt_binding,),
+                original_digest,
+                retry_routes._digest(asdict(original), None, target),
+                retry_routes._digest(policy[0], policy[1], policy[2].hex()),
+                retry_routes._digest(protection),
+                grant.history_proof,
+                None,
+            ),
+            grant.authority_record,
+            original_digest,
+        )
+
+
+_CREDENTIAL_KEY = token_bytes(32)
+
+
+def _credential_digest(token: str) -> bytes:
+    return digest(_CREDENTIAL_KEY, token.encode(), "sha256")
+
+
+@dataclass(slots=True)
+class _StockOrdinaryVisit:
+    api: core.GitHub
+    scoped: ScopedRetry
+    receiver: recovery.ServiceContext
+    original: core.Candidate
+    receipt: core.VerifiedCandidateReceipt
+    implementation: str
+    branch: str
+    owner: tuple[int, int, object | None]
+    objects: core._OrdinaryObjects
+    deadline: float
+    credential_digest: bytes = field(repr=False)
+    execution: LocalExecution | None = None
+    approved: bool = False
+    refused: bool = False
+    send_committed: bool = False
+    send_lock: Lock = field(default_factory=Lock, repr=False)
+    token: Token[_StockOrdinaryVisit | None] | None = None
+    proof: _OrdinaryProof | None = None
+    initial: retry_routes.RouteProof | None = None
+    digests: dict[tuple[str, str, str, str, str], bytes] | None = None
+    sealed: tuple[tuple[tuple[str, str, str, str, str], bytes], ...] = ()
+
+    def refuse_transport(self) -> None:
+        with self.send_lock:
+            self.refused = True
+            final = self.api._ordinary_final
+            if final is not None:
+                final.failed = True
+
+    def require_send_window(self, window: core._RetryPostWindow) -> None:
+        try:
+            self.require_current()
+            proof = self.initial
+            route = (
+                f"/repos/{self.api.repository}/actions/runs/{self.scoped.birth.run}"
+                "/rerun-failed-jobs"
+            )
+            _require(
+                self.approved
+                and self.execution is not None
+                and proof is not None
+                and proof.binding.original_run == self.scoped.birth.run
+                and core._RETAINED_RETRY_WINDOW.get() is window
+                and window.client is self.api
+                and window.path == route,
+                "bounded ordinary transport requires its exact precharged original",
+            )
+        except (core.EligibilityError, recovery.RecoveryRefused):
+            self.refuse_transport()
+            raise
+
+    def commit_send(self, window: core._RetryPostWindow) -> float:
+        self.require_send_window(window)
+        proof, execution = self.initial, self.execution
+        assert proof is not None and execution is not None
+        # The checks and clock sample below are local. Owner I/O and network
+        # are outside the lock and the stock cutoff cannot be consumed twice.
+        with self.send_lock:
+            try:
+                _require(
+                    not self.refused and not self.send_committed,
+                    "bounded ordinary transport refused before send commitment",
+                )
+                _require(
+                    execution.consumed_stock_cutoff(
+                        window, proof, self.receiver, self.objects.blob_batches
+                    ),
+                    "bounded ordinary send lacks the consumed protected cutoff",
+                )
+                timeout = self.api._retry_post_timeout(window)
+            except (core.EligibilityError, recovery.RecoveryRefused):
+                self.refused = True
+                raise
+            self.send_committed = True
+            return timeout
+
+    def require_current(self) -> None:
+        batches = self.objects.blob_batches
+        try:
+            self._require_current()
+        except BaseException:
+            if batches is not None:
+                batches.invalidate()
+            raise
+
+    def _require_current(self) -> None:
+        from .retry_ledger_scoped_bridge import _visit_owner
+
+        batches = self.objects.blob_batches
+        if batches is not None:
+            batches.require_scope(self.api)
+        token = self.token
+        _require(
+            token is not None and _STOCK_ORDINARY.get() is self and self.owner == _visit_owner(),
+            "bounded ordinary proof is outside its original stock visit",
+        )
+        assert token is not None
+        try:
+            _STOCK_ORDINARY.reset(token)
+        except ValueError as error:
+            raise recovery.RecoveryRefused("bounded ordinary visit cannot be copied") from error
+        self.token = _STOCK_ORDINARY.set(self)
+        _require(
+            not self.refused
+            and self.api.repository == core.PRODUCER_REPOSITORY
+            and compare_digest(_credential_digest(self.api.token), self.credential_digest)
+            and self.api.deadline <= self.deadline
+            and self.api._ordinary_stock is self
+            and self.api._ordinary_objects is self.objects
+            and self.api._retained_objects is None
+            and self.objects.selected_original == self.original
+            and self.objects.verified_scoped_reader == self.implementation,
+            "bounded ordinary source or graph changed",
+        )
+        self.api.check_deadline()
+
+    def bind(self, proof: _OrdinaryProof, initial: retry_routes.RouteProof) -> None:
+        self.require_current()
+        _require(
+            self.proof is None
+            and type(proof) is _OrdinaryProof
+            and proof.api is self.api
+            and proof.scoped is self.scoped
+            and proof.context is self.receiver
+            and proof.original is self.original
+            and proof.receipt is self.receipt
+            and proof.implementation == self.implementation
+            and proof.branch == self.branch
+            and proof.grant.route is ledger.Route.ORDINARY
+            and type(initial) is retry_routes.RouteProof
+            and initial.binding.original == ledger.Graph.from_candidate(self.original),
+            "bounded ordinary stock proof differs from its selected receiver",
+        )
+        self.proof, self.initial = proof, initial
+        self.require_reader()
+
+    def seal_reader(self, digests: dict[tuple[str, str, str, str, str], bytes]) -> None:
+        self.require_current()
+        _require(
+            self.digests is None
+            and self.api._retained_reader_digests is digests
+            and len(digests) == len(recovery.READER_CLOSURE),
+            "bounded ordinary common reader cannot be refilled",
+        )
+        self.digests = digests
+        self.sealed = tuple(sorted(digests.items()))
+
+    def require_reader(self) -> None:
+        self.require_current()
+        _require(
+            self.digests is not None
+            and self.api._retained_reader_digests is self.digests
+            and self.digests == dict(self.sealed),
+            "bounded ordinary common reader changed",
+        )
+
+
+_STOCK_ORDINARY: ContextVar[_StockOrdinaryVisit | None] = ContextVar(
+    "stock_ordinary_visit", default=None
+)
+
+
+def _live_stock_visit(api: core.GitHub) -> _StockOrdinaryVisit | None:
+    visit = _STOCK_ORDINARY.get()
+    return visit if visit is not None and api._ordinary_stock is visit else None
+
+
+@contextmanager
+def _stock_ordinary_visit(
+    api: core.GitHub,
+    scoped: ScopedRetry,
+    context: recovery.ServiceContext,
+    candidate: core.Candidate,
+    receipt: core.VerifiedCandidateReceipt,
+    implementation: str,
+    branch: str,
+) -> Generator[None]:
+    from .retry_ledger_scoped_bridge import _visit_owner
+
+    bridge = (
+        scoped.selection._bridge
+        if type(scoped.selection) is selection.ScopedSubjectSelection
+        else None
+    )
+    objects = api._ordinary_objects
+    bounded = (
+        bridge is not None
+        and bridge.bounded_ordinary
+        and objects is not None
+        and type(api) is core.GitHub
+        and api.repository == core.PRODUCER_REPOSITORY
+        and scoped.retained is None
+        and candidate == objects.selected_original
+        and branch == "main"
+    )
+    active = core._ORDINARY_BLOB_VISIT.get()
+    batches = None if objects is None else objects.blob_batches
+    if active is not None or batches is not None:
+        if not bounded or active is not batches:
+            if active is not None:
+                active.invalidate()
+            if batches is not None:
+                batches.invalidate()
+            raise recovery.RecoveryRefused("immutable blob visit cannot downgrade ordinary proof")
+        assert batches is not None
+        batches.require_consumer(api)
+    if not bounded:
+        yield
+        return
+    assert objects is not None and bridge is not None
+    previous = _STOCK_ORDINARY.get()
+    _require(
+        (previous is None or previous.token is None) and api._ordinary_stock is None,
+        "bounded ordinary stock visit cannot be nested",
+    )
+    if batches is not None:
+        from .retry_selection import require_subject_settlement
+
+        _require(not batches.failed, "ordinary immutable blob acquisition failed")
+        # Settle the live receiver before reading the final positive working set.
+        appointed = bridge._appointed
+        assert appointed is not None
+        scope = appointed.execution.scope
+        require_subject_settlement(context, scope.boundary, scope.proposer.scope)
+        core._prefetch_ordinary_blobs(
+            api,
+            {(implementation, path) for path in recovery.READER_CLOSURE}
+            | {
+                (candidate.head, recovery.MANIFEST_PATH),
+                (candidate.head, admission_job.POLICY),
+            },
+        )
+    visit = _StockOrdinaryVisit(
+        api,
+        scoped,
+        context,
+        candidate,
+        receipt,
+        implementation,
+        branch,
+        _visit_owner(),
+        objects,
+        api.deadline,
+        _credential_digest(api.token),
+    )
+    visit.token = _STOCK_ORDINARY.set(visit)
+    api._ordinary_stock = visit
+    try:
+        with core._exclusive_stock_transport(visit):
+            try:
+                visit.execution = bridge.require_ordinary_transport(
+                    api, context, scoped.selection._controller, implementation
+                )
+            except ledger.Refused as error:
+                raise recovery.RecoveryRefused(str(error)) from error
+            visit.require_current()
+            visit.approved = True
+            yield
+    finally:
+        api._ordinary_stock = None
+        token, visit.token = visit.token, None
+        assert token is not None
+        _STOCK_ORDINARY.reset(token)
+
+
 def dispatch(
     api: core.GitHub,
     scoped: ScopedRetry,
@@ -279,6 +633,12 @@ def dispatch(
 ) -> None:
     """Consume only the independently protected exact subject on its original route."""
     try:
+        batches = core._ORDINARY_BLOB_VISIT.get()
+        if batches is not None:
+            batches.require_consumer(api)
+            if _live_stock_visit(api) is None:
+                batches.invalidate()
+                raise recovery.RecoveryRefused("immutable blob visit lacks stock ordinary proof")
         _require(
             not context.can_effect and not context.can_prepare and context.retry_accounting is None,
             "scoped selection cannot coexist with generic authority",
@@ -294,56 +654,16 @@ def dispatch(
             context=context,
         )
 
-        def prove() -> retry_routes.RouteProof:
-            _subject(api, scoped, original, branch)
-            _require(
-                core.pr_candidate(api, original.number, expected_target=branch) == original,
-                "selected ordinary graph changed",
-            )
-            protection = recovery.active_queue_protection(api, branch)
-            run = retry_evidence.prove_boxferry_age_failure(
-                api, original, scoped.birth.run, implementation
-            )
-            hint = recovery.hint_artifact(api, run)
-            if hint is not None:
-                exact_hint = recovery.candidate_hint(api, run, original, artifact=hint)
-                _require(
-                    (exact_hint["candidate_sha"], exact_hint["base_sha"])
-                    == (original.head, original.base),
-                    "selected original attempt hint names another graph",
-                )
-            writer = _writer(api, scoped, context, grant, run, implementation, branch)
-            _jobs(api, grant, run)
-            receipt_binding = _receipt(api, grant, original, receipt)
-            original_digest = retry_routes.attempt_digest(run)
-            policy = recovery.authority(api, original.base, recovery.inventory(api, original.base))
-            _require(policy[0] == implementation, "selected original reader policy changed")
-            return retry_routes.RouteProof(
-                writer,
-                ledger.Binding(
-                    route,
-                    run["id"],
-                    run["run_attempt"],
-                    run["workflow_id"],
-                    ledger.Graph.from_candidate(original),
-                    target,
-                    branch,
-                    None,
-                    (receipt_binding,),
-                    original_digest,
-                    retry_routes._digest(asdict(original), None, target),
-                    retry_routes._digest(policy[0], policy[1], policy[2].hex()),
-                    retry_routes._digest(protection),
-                    grant.history_proof,
-                    None,
-                ),
-                grant.authority_record,
-                original_digest,
-            )
+        prove = _OrdinaryProof(
+            api, scoped, context, original, receipt, implementation, branch, grant
+        )
 
         with reader_scope(api):
             with retry_routes.scoped_proof_window(api, selection.live_deadline(grant)):
                 initial = prove()
+            visit = _live_stock_visit(api)
+            if visit is not None:
+                visit.bind(prove, initial)
             # Final reproof always pays for both immutable ancestry reads again.
             if api._ordinary_objects is not None:
                 api._ordinary_objects.ancestry = None
@@ -394,6 +714,7 @@ def dispatch_retained(
     try:
         _subject(api, scoped, original, "main")
         target = core.target_revision(api, "main")
+        scoped.selection.prepare_retained_successor(api, context, target)
         grant = scoped.selection.issue_for_route(
             birth,
             ledger.Route.RETAINED_ORIGINAL,

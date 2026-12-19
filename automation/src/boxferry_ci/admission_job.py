@@ -143,6 +143,7 @@ def enrolled_receipt_base(api: core.GitHub, base: str, implementation: str) -> b
     api.check_deadline()
     key = (core.revision(base), core.revision(implementation))
     if key in api._admission_receipt_bases:
+        core._require_blob_memo_scope(api)
         return api._admission_receipt_bases[key]
     caller = core.file_bytes(api, CALLER, base)
     if caller is not None and any(

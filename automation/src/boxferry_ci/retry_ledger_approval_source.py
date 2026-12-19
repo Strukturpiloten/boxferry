@@ -6,20 +6,41 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from hmac import digest
+from types import MethodType
 from typing import Any
 
-from . import admission_job, recovery, retry_cutover, retry_routes, retry_selection, retry_subject
+from . import (
+    admission_job,
+    recovery,
+    retained_quote,
+    retry_cutover,
+    retry_routes,
+    retry_selection,
+    retry_subject,
+)
 from . import eligibility as core
 from . import retry_accounting as ledger
 from . import retry_subject_selection as subject
 from .eligibility_state import scoped_report_digest
 from .retry_ledger_records import require
 from .retry_ledger_scoped import Bound, Selection
-from .retry_ledger_scoped_bridge import ApprovedSelection
+from .retry_ledger_scoped_bridge import (
+    ApprovedSelection,
+    ColdRetainedVisit,
+    LocalScope,
+    Principal,
+    RetainedExecutionOwner,
+    RetainedScope,
+    RetainedSuccessorAuthority,
+    _RetainedExpectation,
+    _visit_owner,
+)
 from .scoped_preparation import (
     CompletedObservation,
     Stage,
@@ -103,6 +124,66 @@ class ApprovalSource:
     @property
     def issue_deadline(self) -> float:
         return self.__deadline
+
+    def stage_retained_successor(
+        self,
+        authority: RetainedSuccessorAuthority,
+        owner: RetainedExecutionOwner,
+        principal: Principal,
+        api: core.GitHub,
+        live_base: str,
+        preparation: ledger.RunScope,
+        *,
+        approve_cold: Callable[[ColdRetainedVisit], bool] | None = None,
+    ) -> None:
+        """Stage W using the installed facts reader and the protected stock receiver slot."""
+        receiver = self.__ports.receiver
+        require(
+            type(self) is ApprovalSource
+            and type(authority) is RetainedSuccessorAuthority
+            and type(receiver) is MethodType
+            and receiver.__self__ is authority
+            and receiver.__func__ is RetainedSuccessorAuthority.receiver
+            and os.getpid() == self.__pid
+            and type(principal) is Principal
+            and type(principal.scope) is LocalScope
+            and type(principal.scope.proposer) is ledger.Writer
+            and type(principal.scope.retained) is RetainedScope
+            and principal.scope.deadline == self.issue_deadline
+            and time.monotonic() < self.issue_deadline
+            and type(api) is core.GitHub
+            and api.repository == principal.scope.proposer.scope.repository
+            and type(preparation) is ledger.RunScope
+            and api.repository == preparation.repository
+            and retry_subject._sha(live_base)
+            and principal.scope.proposer.scope.caller_sha == live_base
+            and principal.scope.retained.publisher.caller_sha == live_base
+            and (approve_cold is None or approve_cold is retained_quote.approve_cold_retained),
+            "protected retained staging lacks its exact writer, transport, or approval source",
+        )
+        # Query the installed owner before entering the slot order.
+        binding = getattr(owner, "retained_allocation", None)
+        require(callable(binding), "retained owner lacks an ordered withdrawal allocation")
+        assert callable(binding)
+        allocation = binding(principal)
+        key = secrets.token_bytes(32)
+        authority._stage(
+            _RetainedExpectation(
+                authority,
+                self,
+                owner,
+                principal,
+                api,
+                live_base,
+                preparation,
+                self.authenticate,
+                approve_cold,
+                _visit_owner(),
+                key,
+                digest(key, f"Bearer {api.token}".encode(), "sha256"),
+            ),
+            allocation,
+        )
 
     def authenticate(
         self, challenge: str, meter: retry_routes.RequestMeter, /

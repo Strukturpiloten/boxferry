@@ -9,8 +9,8 @@ import os
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
-from contextlib import redirect_stdout
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import timedelta
@@ -21,8 +21,16 @@ from unittest.mock import patch
 
 import retained_service_fixture as retained
 import test_joined_ordinary_service as joined
+from test_recovery import blob
 
-from boxferry_ci import dependencies, queue_tree, recovery, retained_quote
+from boxferry_ci import (
+    dependencies,
+    dependency_snapshots,
+    operational,
+    queue_tree,
+    recovery,
+    retained_quote,
+)
 from boxferry_ci import eligibility as core
 from boxferry_ci import retry_accounting as ledger
 
@@ -49,7 +57,14 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
             actual.extend(reads)
         self.assertEqual(actual, list(recovery.READER_CLOSURE) if shared else [])
 
-    def assert_send(self, lane: retained.RetainedOwnerFixture, state: dict[str, Any]) -> None:
+    def assert_send(
+        self,
+        lane: retained.RetainedOwnerFixture,
+        state: dict[str, Any],
+        *,
+        quote_at: int | None = None,
+        saved_final_requests: int = 0,
+    ) -> None:
         self.assert_source_paid(lane)
         self.assertEqual(
             [x["name"] for x in lane.events if x["name"] in ("cold-quote", "full-quote")],
@@ -91,9 +106,13 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
         self.assertEqual(host_start, quote["at"])
         self.assertEqual((quote["cap"], quote["at"] + 165 <= quote["cap"]), (468, True))
         self.assertEqual([x[1] for x in lane.hops if x[0] == "receiver"], [22 + SCOPED_SOURCE_HOPS])
-        q = FIRST_QUOTE + (6 if lane.writer_row["id"] == retained.W + 1 else 0)
+        q = (
+            FIRST_QUOTE + (6 if lane.writer_row["id"] == retained.W + 1 else 0)
+            if quote_at is None
+            else quote_at
+        )
         self.assertEqual(quote["at"], q)
-        self.assertEqual(lane.requests_opened, [q + 163])
+        self.assertEqual(lane.requests_opened, [q + 163 - saved_final_requests])
         self.assertGreater(lane.subject_status_reads, 0)
         self.assertGreater(lane.subject_coverage_reads, 0)
         self.assertEqual(host_end - host_start, 10)
@@ -163,6 +182,597 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
         self.assertEqual(lane.quote_settlement.retirements, ())
         self.assertEqual(lane.quote_settlement.spent_aliases, ())
 
+    def test_cold_unchanged_optional_locks_exact_fit(self) -> None:
+        for fault, quote_at in (("", FIRST_QUOTE - 3), ("exact-fit", 303)):
+            with self.subTest(fault=fault or "unmodified"):
+                lane = retained.RetainedOwnerFixture(self, present_locks=True, fault=fault)
+                lane.allocate()
+                self.assert_send(
+                    lane, lane.visit_joined(), quote_at=quote_at, saved_final_requests=6
+                )
+                (initial,) = lane.phases("W-proof")
+                (final,) = lane.phases("W-reproof")
+                origin = lane.boundary.original
+                prefix = f"/repos/{lane.api.repository}/contents/"
+                for path in retained.PRESENT_LOCKS:
+                    initial_read = ("GET", f"{prefix}{path}?ref={origin.base}", 200)
+                    self.assertEqual(initial["physical"].count(initial_read), 1)
+                    self.assertFalse(
+                        any(
+                            url == f"{prefix}{path}?ref={origin.tested}"
+                            for _, url, _ in initial["physical"]
+                        )
+                    )
+                    self.assertFalse(
+                        any(
+                            url.startswith(f"{prefix}{path}?ref=")
+                            for _, url, _ in final["physical"]
+                        )
+                    )
+                for head in (origin.base, origin.tested):
+                    absent = ("GET", f"{prefix}uv.lock?ref={head}", 404)
+                    self.assertEqual(initial["physical"].count(absent), 1)
+                    self.assertEqual(final["physical"].count(absent), 1)
+
+    def test_cold_unchanged_optional_locks_one_short(self) -> None:
+        lane = retained.RetainedOwnerFixture(self, present_locks=True, fault="one-short")
+        lane.allocate()
+        state = lane.visit_joined()
+        (quote,) = lane.phases("cold-quote")
+        self.assertIsNotNone(quote["offered"])
+        self.assertEqual((quote["at"], quote["cap"]), (304, 468))
+        self.assertIn(
+            "scheduled proof deferred at the visit budget", " ".join(state["infrastructure_errors"])
+        )
+        self.assertEqual(lane.approvals, [])
+        self.assert_no_writes(lane)
+
+    def test_cold_optional_lock_contradictions_refuse_before_quote(self) -> None:
+        for fault, expected in (
+            ("mode", "historical optional lock changed across the Cargo-only pair"),
+            ("blob", "immutable content disagrees with its tracked mode or blob"),
+            ("hidden", "immutable content is absent from the complete tree"),
+            ("missing", "immutable tracked content is missing"),
+            ("malformed", "owned operational input is not one regular immutable blob"),
+            ("unsafe-parent", "historical optional lock has an unsafe parent"),
+        ):
+            with self.subTest(fault=fault):
+                lane = retained.RetainedOwnerFixture(self, present_locks=True)
+                lane.allocate()
+                response = lane.api.responses
+                origin = lane.boundary.original
+                path = "automation" if fault == "unsafe-parent" else "package-lock.json"
+                head = origin.tested if fault in ("mode", "blob") else origin.base
+                tree = response[f"git/trees/{head}?recursive=1"]["tree"]
+                row = next(item for item in tree if item["path"] == path)
+                if fault == "mode":
+                    row["mode"] = "100755"
+                elif fault == "blob":
+                    row["sha"] = "e" * 40
+                elif fault == "hidden":
+                    tree.remove(row)
+                elif fault == "missing":
+                    response.pop(f"contents/{path}?ref={head}")
+                else:
+                    row.update(mode="120000", type="blob")
+                state = lane.visit_joined()
+                self.assertIn(expected, " ".join(state["infrastructure_errors"]))
+                self.assertEqual(lane.phases("cold-quote"), [])
+                self.assertEqual(lane.phases("full-quote"), [])
+                self.assert_no_writes(lane)
+
+    def test_cold_optional_lock_inventory_drift_after_debit(self) -> None:
+        lane = retained.RetainedOwnerFixture(self, present_locks=True)
+        lane.allocate()
+        refresh = core._refresh_retained_immutable_inventory
+
+        def drift(client: core.GitHub) -> None:
+            refresh(client)
+            tree = lane.api.responses[f"git/trees/{lane.boundary.original.tested}?recursive=1"][
+                "tree"
+            ]
+            next(row for row in tree if row["path"] == "automation/uv.lock")["mode"] = "100755"
+
+        with patch.object(core, "_refresh_retained_immutable_inventory", drift):
+            state = lane.visit_joined()
+        self.assertIn(
+            "retained immutable tree changed at the same revision",
+            " ".join(state["infrastructure_errors"]),
+        )
+        self.assertEqual(lane.writes, ["admit", "intent", "charge"])
+        self.assertEqual(len(lane.provider.debits), 1)
+        self.assertEqual(lane.requests_opened, [])
+        self.assertEqual(lane.api.posts, [])
+
+    def test_cold_optional_lock_cache_loss_or_substitution_after_debit(self) -> None:
+        for fault in ("loss", "substitution"):
+            with self.subTest(fault=fault):
+                self.check_optional_lock_cache_fault(fault)
+
+    def observe_optional_lock_cache_fault(
+        self, fault: str
+    ) -> tuple[retained.RetainedOwnerFixture, dict[str, Any], dict[str, Any]]:
+        lane = retained.RetainedOwnerFixture(self, present_locks=True)
+        lane.allocate()
+        get = dependency_snapshots.HistoricalSnapshotCache.get
+        read_file = core.file_bytes
+        path = "package-lock.json"
+        origin = lane.boundary.original
+        lock_blob = next(
+            row["sha"]
+            for row in lane.api.responses[f"git/trees/{origin.base}?recursive=1"]["tree"]
+            if row["path"] == path
+        )
+        expected_bytes = (joined.ROOT / path).read_bytes()
+        wire = lane.provider.requests_seen
+        wire_start = len(wire)
+        injections: list[dict[str, Any]] = []
+        content_reads: list[dict[str, Any]] = []
+        evaluations: list[dict[str, int]] = []
+        active_final_cache: dependency_snapshots.HistoricalSnapshotCache | None = None
+        use = core._HistoricalSnapshots.use
+
+        @contextmanager
+        def observe_use(
+            snapshots: core._HistoricalSnapshots,
+            api: core.GitHub,
+            candidate: core.Candidate,
+            historical: bool,
+        ) -> Generator[dependency_snapshots.HistoricalSnapshotCache]:
+            nonlocal active_final_cache
+            with use(snapshots, api, candidate, historical) as cache:
+                profile = api._retained_quote
+                if api is not lane.client or profile is None or not profile.final:
+                    yield cache
+                    return
+                self.assertIsNone(active_final_cache)
+                active_final_cache = cache
+                evaluation = {"start": api.requests}
+                evaluations.append(evaluation)
+                try:
+                    yield cache
+                finally:
+                    evaluation["end"] = api.requests
+                    active_final_cache = None
+
+        def read(cache: dependency_snapshots.HistoricalSnapshotCache, sha: str) -> bytes | None:
+            if lane.final_phase and sha == lock_blob:
+                assert lane.client is not None
+                objects = lane.client._retained_objects
+                primary_was_verified = cache.contents.get(sha) == expected_bytes
+                key = (lane.client.repository, path, "100644", sha)
+                if fault == "loss":
+                    cache.contents.pop(sha, None)
+                else:
+                    cache.contents[sha] = b"substitute"
+                injections.append(
+                    {
+                        "at": lane.client.requests,
+                        "last_event": lane.events[-1]["name"],
+                        "active_final_snapshot": cache is active_final_cache,
+                        "witnesses_at_fault": [
+                            event["at"] for event in lane.phases("debit-witness")
+                        ],
+                        "initiations_at_fault": lane.phases("initiation"),
+                        "wire_offset": len(wire),
+                        "primary_was_verified": primary_was_verified,
+                        "primary_present_after_fault": sha in cache.contents,
+                        "primary_still_matches": cache.contents.get(sha) == expected_bytes,
+                        "secondary_has_verified_bytes": (
+                            objects is not None and objects.bodies.get(key) == expected_bytes
+                        ),
+                        "charges": [asdict(charge.entry) for charge in lane.provider.debits],
+                    }
+                )
+            return get(cache, sha)
+
+        def content(api: core.GitHub, name: str, head: str) -> bytes | None:
+            if not lane.final_phase or api is not lane.client or name != path:
+                return read_file(api, name, head)
+            before = api.requests
+            observed = {"head": head, "paid_hops": 0, "verified_bytes": None}
+            content_reads.append(observed)
+            try:
+                data = read_file(api, name, head)
+                observed["verified_bytes"] = data == expected_bytes
+                return data
+            finally:
+                observed["paid_hops"] = api.requests - before
+
+        with (
+            patch.object(dependency_snapshots.HistoricalSnapshotCache, "get", read),
+            patch.object(core._HistoricalSnapshots, "use", observe_use),
+            patch.object(core, "file_bytes", content),
+        ):
+            state = lane.visit_joined()
+        prefix = f"/repos/{lane.api.repository}/contents/"
+
+        def optional_requests(start: int) -> list[tuple[str, str, int | None]]:
+            return [
+                row
+                for row in wire[start:]
+                if row[1].startswith(prefix)
+                and row[1].removeprefix(prefix).partition("?")[0] in core._OPTIONAL_LOCK_PATHS
+            ]
+
+        audit = {
+            "fault": fault,
+            "injections": injections,
+            "content_reads": content_reads,
+            "optional_requests": optional_requests(wire_start),
+            "optional_requests_after_fault": (
+                optional_requests(injections[0]["wire_offset"]) if injections else None
+            ),
+            "charges": [asdict(charge.entry) for charge in lane.provider.debits],
+            "writes": lane.writes,
+            "debit_hops": [hop for hop in lane.hops if hop[0] == "ordered-debit"],
+            "witnesses": lane.phases("debit-witness"),
+            "reproof_starts": lane.phases("W-reproof-start"),
+            "shared_source": lane.phases("shared-source"),
+            "final_evaluations": evaluations,
+            "initiations": lane.phases("initiation"),
+            "send_hops": lane.provider.send_hops,
+            "opener": lane.requests_opened,
+            "posts": lane.api.posts,
+            "settled_reruns": state["reruns"],
+            "diagnostics": state["infrastructure_errors"],
+        }
+        if os.environ.get("BOXFERRY_TRACE_OPTIONAL_SNAPSHOT_FAULT") == "1":
+            print("OPTIONAL_SNAPSHOT_FAULT " + json.dumps(audit, sort_keys=True), flush=True)
+        return lane, state, audit
+
+    def assert_snapshot_fault_order(self, injected: dict[str, Any], audit: dict[str, Any]) -> None:
+        ((_, debit_start, debit_end, _),) = audit["debit_hops"]
+        first, *later = audit["witnesses"]
+        (reproof,) = audit["reproof_starts"]
+        (evaluation,) = audit["final_evaluations"]
+        self.assertTrue(injected["active_final_snapshot"])
+        self.assertEqual(injected["witnesses_at_fault"], [first["at"]])
+        self.assertEqual(injected["initiations_at_fault"], [])
+        self.assertLess(debit_start, debit_end)
+        self.assertLessEqual(debit_end, first["before"])
+        self.assertLess(first["before"], first["at"])
+        self.assertLessEqual(first["at"], reproof["at"])
+        self.assertLessEqual(reproof["at"], evaluation["start"])
+        self.assertLessEqual(evaluation["start"], injected["at"])
+        self.assertLessEqual(injected["at"], evaluation["end"])
+        self.assertTrue(
+            any(
+                reproof["at"] <= event["before"] <= event["at"] <= evaluation["start"]
+                for event in audit["shared_source"]
+            )
+        )
+        for event in later:
+            self.assertLessEqual(evaluation["end"], event["before"])
+            self.assertLess(injected["at"], event["at"])
+        for event in audit["initiations"]:
+            self.assertLess(injected["at"], event["at"])
+
+    def check_optional_lock_cache_fault(self, fault: str) -> None:
+        lane, state, audit = self.observe_optional_lock_cache_fault(fault)
+        self.assertEqual(lane.writes, ["admit", "intent", "charge"])
+        self.assertEqual(len(lane.provider.debits), 1)
+        self.assertIsNotNone(lane.witness)
+        assert lane.witness is not None
+        self.assertEqual(lane.provider.debits, [lane.witness.charge])
+        self.assertEqual(
+            state["reruns"], {lane.boundary.original.tested: lane.boundary.original_run}
+        )
+        self.assertEqual(len(lane.phases("debit-witness")), 1)
+        self.assertEqual(lane.phases("full-quote"), [])
+        self.assertEqual(lane.provider.send_hops, [])
+        self.assertEqual(lane.requests_opened, [])
+        self.assertEqual(lane.signals, [])
+        self.assertEqual(lane.api.posts, [])
+
+        (injected,) = audit["injections"]
+        self.assert_snapshot_fault_order(injected, audit)
+        self.assertTrue(injected["primary_was_verified"])
+        self.assertEqual(injected["primary_present_after_fault"], fault == "substitution")
+        self.assertFalse(injected["primary_still_matches"])
+        self.assertTrue(injected["secondary_has_verified_bytes"])
+        self.assertEqual(injected["charges"], audit["charges"])
+        self.assertEqual(audit["content_reads"], [])
+        self.assertEqual(audit["optional_requests_after_fault"], [])
+        expected = (
+            "cold retained reproof lost a verified snapshot blob"
+            if fault == "loss"
+            else "snapshot bytes differ from their immutable Git blob identity"
+        )
+        self.assertIn(
+            f"PR {lane.boundary.original.pr}: retained-original recovery refused: {expected}",
+            state["infrastructure_errors"],
+        )
+
+    @contextmanager
+    def optional_evaluator_mode(
+        self, lane: retained.RetainedOwnerFixture, target: str, mode: object
+    ) -> Generator[list[str]]:
+        snapshot = core.snapshot
+        observed: list[str] = []
+
+        def observe(
+            api: core.GitHub,
+            head: str,
+            destination: Path,
+            paths: list[str],
+            cache: operational.SnapshotCache | None = None,
+            *,
+            read_tree: Callable[[], dict[str, Any]] | None = None,
+        ) -> None:
+            if api is lane.client and head == target:
+
+                def changed_tree() -> dict[str, Any]:
+                    tree = (
+                        api.get(f"git/trees/{head}?recursive=1")
+                        if read_tree is None
+                        else read_tree()
+                    )
+                    row = next(item for item in tree["tree"] if item["path"] == "package-lock.json")
+                    row["mode"] = mode
+                    observed.append(head)
+                    return tree
+
+                snapshot(api, head, destination, paths, cache, read_tree=changed_tree)
+            else:
+                snapshot(api, head, destination, paths, cache, read_tree=read_tree)
+
+        with patch.object(core, "snapshot", observe):
+            yield observed
+
+    def observe_capacity_fallback(
+        self, *, contradictory: bool
+    ) -> tuple[retained.RetainedOwnerFixture, dict[str, Any], list[tuple[str, int, bool, int]]]:
+        lane = retained.RetainedOwnerFixture(self, present_locks=True)
+        lane.allocate()
+        origin = lane.boundary.original
+        responses = lane.api.responses
+        graph_heads = (origin.base, origin.tested, origin.source, retained.B)
+        sha = blob(b"unchanged inventory capacity control")
+        fillers = [
+            {"path": f"capacity-control-{i:05}.txt", "mode": "100644", "type": "blob", "sha": sha}
+            for i in range(16_000)
+        ]
+        for head in graph_heads:
+            responses[f"git/trees/{head}?recursive=1"]["tree"].extend(fillers)
+        if contradictory:
+            tested = responses[f"git/trees/{origin.tested}?recursive=1"]["tree"]
+            next(row for row in tested if row["path"] == "package-lock.json")["mode"] = "100755"
+        acquire = core._retained_immutable_tree
+        results: list[tuple[str, int, bool, int]] = []
+
+        def observe(api: core.GitHub, head: str) -> dict[str, Any]:
+            tree = acquire(api, head)
+            if api is lane.client and head in graph_heads:
+                cache = api._retained_objects
+                assert cache is not None
+                results.append(
+                    (
+                        head,
+                        len(tree["tree"]),
+                        (api.repository, head) in cache.trees,
+                        len(cache.entries),
+                    )
+                )
+            return tree
+
+        with (
+            patch.object(core, "_retained_immutable_tree", observe),
+            self.optional_evaluator_mode(
+                lane, origin.tested if contradictory else "", "100644"
+            ) as changes,
+        ):
+            state = lane.visit_joined()
+        self.assertEqual(changes, [origin.tested] if contradictory else [])
+        if os.environ.get("BOXFERRY_TRACE_RETAINED_CAPACITY") == "1":
+            print(
+                "RETAINED_CAPACITY "
+                + json.dumps(
+                    {
+                        "contradictory": contradictory,
+                        "trees": [
+                            {
+                                "head": head,
+                                "size": size,
+                                "resident": resident,
+                                "aggregate": aggregate,
+                            }
+                            for head, size, resident, aggregate in results
+                        ],
+                        "cold_quotes": lane.phases("cold-quote"),
+                        "full_quotes": lane.phases("full-quote"),
+                        "diagnostics": state["infrastructure_errors"],
+                        "writes": lane.writes,
+                        "send_hops": lane.provider.send_hops,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+        return lane, state, results
+
+    def test_retained_inventory_capacity_is_full_price_not_an_early_refusal(self) -> None:
+        for contradictory in (False, True):
+            with self.subTest(contradictory=contradictory):
+                lane, state, results = self.observe_capacity_fallback(contradictory=contradictory)
+                origin = lane.boundary.original
+                pair = [result for result in results if result[0] in (origin.base, origin.tested)]
+                self.assertEqual({head for head, _, _, _ in pair}, {origin.base, origin.tested})
+                self.assertTrue(all(16_000 < size <= 20_000 for _, size, _, _ in pair))
+                self.assertTrue(any(not resident for _, _, resident, _ in pair))
+                self.assertTrue(all(aggregate <= 30_000 for _, _, _, aggregate in results))
+                self.assertEqual(lane.phases("cold-quote"), [])
+                self.assert_no_writes(lane)
+                self.assertEqual(lane.approvals, [])
+                if contradictory:
+                    self.assertEqual(lane.phases("full-quote"), [])
+                    self.assertIn(
+                        "historical optional lock disagrees with the retained graph",
+                        " ".join(state["infrastructure_errors"]),
+                    )
+                else:
+                    (quote,) = lane.phases("full-quote")
+                    self.assertEqual(quote["offered"]["before_claim"]["requests"], 195)
+                    self.assertEqual(quote["offered"]["setup"]["requests"], 13)
+                    self.assertGreater(quote["at"] + 13 + 195, quote["cap"])
+                    self.assertEqual(quote["cap"], 468)
+                    self.assertIn(
+                        "scheduled proof deferred at the visit budget",
+                        " ".join(state["infrastructure_errors"]),
+                    )
+
+    def test_independent_optional_lock_mode_is_a_typed_refusal(self) -> None:
+        for mode in ([], {}):
+            with self.subTest(mode=mode):
+                lane = retained.RetainedOwnerFixture(self, present_locks=True)
+                lane.allocate()
+                head = lane.boundary.original.base
+                with self.optional_evaluator_mode(lane, head, mode) as observed:
+                    state = lane.visit_joined()
+                self.assertEqual(observed, [head])
+                self.assertIn(
+                    "PR 17: retained-original recovery refused: "
+                    "owned operational input is not one regular immutable blob",
+                    state["infrastructure_errors"],
+                )
+                self.assertEqual(lane.phases("cold-quote"), [])
+                self.assertEqual(lane.phases("full-quote"), [])
+                self.assert_no_writes(lane)
+
+    def materialize_optional_capacity(self, workflows: int, destination: Path) -> tuple[str, ...]:
+        files = {f".github/workflows/capacity-{i:03}.yml": b"{}" for i in range(workflows)}
+        files.update({path: (joined.ROOT / path).read_bytes() for path in retained.PRESENT_LOCKS})
+        rows = [
+            {"path": path, "mode": "100644", "type": "blob", "sha": blob(data)}
+            for path, data in files.items()
+        ]
+        rows.extend(
+            {"path": parent, "mode": "040000", "type": "tree", "sha": blob(parent.encode())}
+            for parent in ("automation", "automation/devcontainer")
+        )
+        return dependency_snapshots.materialize(
+            retained.P,
+            destination,
+            ("Cargo.lock",),
+            read_json=lambda _path: {"truncated": False, "tree": rows},
+            read_regular_file=lambda path, _head: files.get(path),
+            cache=dependency_snapshots.HistoricalSnapshotCache(),
+            lock_paths=core.LOCK_PATHS,
+            max_bytes=core.MAX_SNAPSHOT_BYTES,
+            repository=core.PRODUCER_REPOSITORY,
+        ).paths
+
+    def test_optional_locks_preserve_the_operational_inventory_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as output:
+            paths = self.materialize_optional_capacity(operational.MAX_FILES, Path(output))
+            self.assertEqual(len(paths), operational.MAX_FILES + len(retained.PRESENT_LOCKS))
+            self.assertTrue(set(retained.PRESENT_LOCKS) <= set(paths))
+        with tempfile.TemporaryDirectory() as output:
+            with self.assertRaisesRegex(
+                operational.OperationalError, "inventory exceeds its file bound"
+            ):
+                self.materialize_optional_capacity(operational.MAX_FILES + 1, Path(output))
+
+    def test_optional_cache_preserves_the_mandatory_byte_bound(self) -> None:
+        cache = dependency_snapshots.HistoricalSnapshotCache()
+        optional = (joined.ROOT / "package-lock.json").read_bytes()
+        optional_sha = blob(optional)
+        cache.put_snapshot_blob(optional_sha, optional, optional=True)
+        self.assertEqual(cache.get(optional_sha), optional)
+        required = []
+        for index in range(operational.MAX_CACHE_BYTES // operational.MAX_FILE_BYTES):
+            data = bytes([index]) * operational.MAX_FILE_BYTES
+            sha = blob(data)
+            cache.put_snapshot_blob(sha, data, optional=False)
+            required.append(sha)
+        self.assertEqual(cache.size, operational.MAX_CACHE_BYTES)
+        self.assertEqual(set(cache.contents), set(required))
+        cache.put_snapshot_blob(optional_sha, optional, optional=True)
+        self.assertEqual(cache.size, operational.MAX_CACHE_BYTES)
+        self.assertIsNone(cache.get(optional_sha))
+        with self.assertRaisesRegex(operational.OperationalError, "immutable Git blob identity"):
+            cache.put_snapshot_blob(optional_sha, b"corrupted", optional=True)
+
+    def test_required_hit_keeps_shared_optional_blob_under_pressure(self) -> None:
+        cap = operational.MAX_CACHE_BYTES
+        file_limit = operational.MAX_FILE_BYTES
+        shared, spare = b"shared optional lock", b"optional only"
+        shared_sha, spare_sha = blob(shared), blob(spare)
+        count = cap // file_limit - 1
+        first_files = {
+            f".github/workflows/required-{i}.yml": bytes([i]) * file_limit for i in range(count)
+        }
+        mandatory = {blob(data) for data in first_files.values()}
+        self.assertEqual(len(mandatory), count)
+        first_files.update({"package-lock.json": shared, "uv.lock": spare})
+        cache = dependency_snapshots.HistoricalSnapshotCache()
+
+        def materialize(
+            head: str,
+            dest: Path,
+            files: dict[str, bytes],
+            reader: dependency_snapshots.ReadRegularFile,
+        ) -> dependency_snapshots.Materialization:
+            tree = [
+                {"path": path, "mode": "100644", "type": "blob", "sha": blob(data)}
+                for path, data in files.items()
+            ]
+            return dependency_snapshots.materialize(
+                head,
+                dest,
+                ("Cargo.lock",),
+                read_json=lambda _route: {"truncated": False, "tree": tree},
+                read_regular_file=reader,
+                cache=cache,
+                lock_paths=("Cargo.lock", "package-lock.json", "uv.lock"),
+                max_bytes=operational.MAX_SNAPSHOT_BYTES,
+                repository=core.PRODUCER_REPOSITORY,
+            )
+
+        shared_path = ".github/workflows/00-shared-required.yml"
+        pressure_path = ".github/workflows/99-new-required.yml"
+        pressure = b"n" * (cap - count * file_limit - len(shared))
+        self.assertGreater(len(pressure), 0)
+        self.assertLessEqual(len(pressure), file_limit)
+        pressure_sha = blob(pressure)
+        self.assertNotIn(pressure_sha, mandatory | {shared_sha, spare_sha})
+        reads = []
+
+        def read_second(path: str, _head: str) -> bytes | None:
+            if path == shared_path:
+                self.fail("the verified shared blob was fetched again")
+            if path == pressure_path:
+                reads.append(path)
+                # Prove promotion before insertion, independent of eviction order.
+                self.assertEqual(cache._optional_bodies, {spare_sha})
+                self.assertEqual(cache.get(shared_sha), shared)
+                return pressure
+            return None
+
+        with tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as next_dir:
+            first = materialize(
+                "a" * 40, Path(first_dir), first_files, lambda path, _head: first_files.get(path)
+            )
+            self.assertEqual(first.bytes_written, count * file_limit + len(shared) + len(spare))
+            self.assertEqual(cache.size, first.bytes_written)
+            self.assertEqual(cache._optional_bodies, {shared_sha, spare_sha})
+            destination = Path(next_dir)
+            second = materialize(
+                "b" * 40, destination, {shared_path: shared, pressure_path: pressure}, read_second
+            )
+            self.assertEqual(set(second.paths), {shared_path, pressure_path})
+            self.assertEqual(second.bytes_written, len(shared) + len(pressure))
+            self.assertEqual((destination / shared_path).read_bytes(), shared)
+            self.assertEqual((destination / pressure_path).read_bytes(), pressure)
+
+        self.assertEqual(reads, [pressure_path])
+        self.assertEqual(set(cache.contents), mandatory | {shared_sha, pressure_sha})
+        self.assertEqual(cache.size, cap)
+        self.assertEqual(sum(map(len, cache.contents.values())), cap)
+        self.assertEqual(cache.get(shared_sha), shared)
+        self.assertEqual(cache.get(pressure_sha), pressure)
+        self.assertIsNone(cache.get(spare_sha))
+
     def test_cold_empty_close_successor(self) -> None:
         lane = retained.RetainedOwnerFixture(self)
         before = lane.external_requests
@@ -189,6 +799,7 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
         publisher: int | None,
         *,
         stage: str,
+        expected_status: str = "pass",
     ) -> core.VerifiedCandidateReceipt | None:
         client = core.GitHub(lane.api.repository, "offline-waiter")
         checked: list[core.VerifiedCandidateReceipt | None] = []
@@ -253,7 +864,9 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
                         "1",
                     ]
                 )
-            self.assertEqual(code, 1 if publisher is None else 0, log.getvalue())
+            self.assertEqual(
+                code, int(publisher is None or expected_status != "pass"), log.getvalue()
+            )
         (receipt,) = checked
         poll.assert_called_once()
         self.assertEqual(poll.call_args.kwargs["admission_source"], (17, retained.route_fixture.H))
@@ -271,7 +884,7 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
         else:
             assert receipt is not None
             self.assertEqual((receipt.run_id, receipt.run_attempt), (publisher, 1))
-            self.assertEqual(receipt.report["status"], "pass")
+            self.assertEqual(receipt.report["status"], expected_status)
             self.assertEqual(
                 (receipt.report["candidate_sha"], receipt.report["base_sha"]), (head, base)
             )
@@ -295,6 +908,12 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
         return receipt
 
     def test_retained_attempt_two_then_fresh_queue_receipt(self) -> None:
+        self.check_retained_attempt_two_then_queue(queue_integrity_matches=True)
+
+    def test_retained_pass_cannot_admit_queue_with_integrity_failure(self) -> None:
+        self.check_retained_attempt_two_then_queue(queue_integrity_matches=False)
+
+    def check_retained_attempt_two_then_queue(self, *, queue_integrity_matches: bool) -> None:
         lane = retained.RetainedOwnerFixture(self)
         lane.allocate()
         sent = lane.visit_joined()
@@ -488,7 +1107,11 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
             self.assertEqual(url, "https://crates.io/api/v1/crates/serde/1.0.228")
             self.assertIsNone(headers)
             seen_registry.append(wire_index())
-            return fixture.cargo_metadata("serde", "1.0.228", fixture.CREATED.isoformat())
+            # The queue gets fresh integrity evidence after the original recheck.
+            digest = "a" if queue_integrity_matches else "b"
+            return fixture.cargo_metadata(
+                "serde", "1.0.228", fixture.CREATED.isoformat(), digest * 64
+            )
 
         with (
             tempfile.TemporaryDirectory() as output,
@@ -561,6 +1184,7 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
         self.assertLessEqual(registry_point, proofs[1]["begin"])
         self.assertEqual(set(state["reports"]), {queue}, state["infrastructure_errors"])
         report = state["reports"][queue]
+        expected_status = "pass" if queue_integrity_matches else "failure"
         self.assertEqual(
             (
                 report["candidate_sha"],
@@ -569,21 +1193,32 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
                 report["scope"],
                 report["status"],
             ),
-            (queue, base, source, "merge_group", "pass"),
+            (queue, base, source, "merge_group", expected_status),
         )
         (result,) = report["results"]
-        self.assertEqual(
-            (
-                result["name"],
-                result["version"],
-                result["status"],
-                result["age_evidence"],
-                result["integrity"],
-            ),
-            ("serde", "1.0.228", "pass", "registry-publication", ["a" * 64]),
-        )
-        self.assertEqual(core.utc(result["evidence_at"]), fixture.CREATED)
-        self.assertGreaterEqual(when - core.utc(result["evidence_at"]), timedelta(hours=72))
+        if queue_integrity_matches:
+            self.assertEqual(
+                (
+                    result["name"],
+                    result["version"],
+                    result["status"],
+                    result["age_evidence"],
+                    result["integrity"],
+                ),
+                ("serde", "1.0.228", "pass", "registry-publication", ["a" * 64]),
+            )
+            self.assertEqual(core.utc(result["evidence_at"]), fixture.CREATED)
+            self.assertGreaterEqual(when - core.utc(result["evidence_at"]), timedelta(hours=72))
+        else:
+            self.assertEqual(
+                (result["name"], result["version"], result["status"]),
+                ("serde", "1.0.228", "failure"),
+            )
+            self.assertEqual(
+                result["reason"], "Cargo checksum differs from authoritative version metadata"
+            )
+            self.assertFalse(result["retry_eligible"])
+            self.assertFalse(report["retry_eligible"])
         self.assertFalse(report["first_party_exempt"])
         self.assertNotIn("protected_queue_required", report)
         self.assertTrue(
@@ -603,6 +1238,7 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
             },
         )
         (status,) = api.items(queue_status)
+        self.assertEqual(status["state"], "success" if queue_integrity_matches else "failure")
         self.assertEqual(status["context"], core.admission_status_name(retained.C, "merge_group"))
         self.assertTrue(status["target_url"].endswith(f"/actions/runs/{queue_writer}"))
         self.assertNotIn(queue_writer + 10000, api.archives)
@@ -619,6 +1255,7 @@ class ProspectiveRetainedServiceTests(unittest.TestCase):
             event,
             queue_writer,
             stage="queue-own-completed-receipt",
+            expected_status=expected_status,
         )
         assert completed is not None
         self.assertEqual(completed.report, report)

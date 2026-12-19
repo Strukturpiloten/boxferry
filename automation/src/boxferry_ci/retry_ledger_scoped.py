@@ -430,14 +430,22 @@ class ScopedController:
         minimum: core.Checkpoint,
         challenge: str,
         meter: RequestMeter,
+        *,
+        require_settled: bool = False,
     ) -> core.VerifiedClosed | None:
-        """Read exact closure and charges with positive independent sender coverage."""
+        """Read covered charges and, when requested, an already settled intent."""
         if type(minimum) is not core.Checkpoint:
             return None
         window = _preflight(meter, self.__bounds.closed_read)
         with self.__lock:
-            _, _, witness = self._closed_witness(window)
-            return witness.verify_closed(close, minimum, challenge)
+            _, state, witness = self._closed_witness(window)
+            result = witness.verify_closed(close, minimum, challenge)
+            if result is not None and require_settled:
+                require(
+                    close.scope not in state.intents or close.scope in state.settled,
+                    "retained predecessor intent is not durably settled",
+                )
+            return result
 
     def settle(self, close: core.CloseRecord, meter: RequestMeter) -> tuple[core.ChargeRecord, ...]:
         """Resolve only an outstanding exact intent after verifying closed spend."""

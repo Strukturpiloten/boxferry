@@ -343,8 +343,13 @@ class ProspectiveOrdinaryFixture:
                 receiver: recovery.ServiceContext,
                 meter: retry_routes.RequestMeter,
                 api: core.GitHub,
+                *,
+                blobs: core._OrdinaryBlobBatches | None = None,
             ) -> None:
-                stock_cutoff(decision, witness, receiver, meter, api)
+                if blobs is None:
+                    stock_cutoff(decision, witness, receiver, meter, api)
+                else:
+                    stock_cutoff(decision, witness, receiver, meter, api, blobs=blobs)
                 self.initiations.append(api.requests)
                 self.confirmed.append(witness)
 

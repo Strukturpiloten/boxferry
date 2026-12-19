@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 import tempfile
@@ -21,6 +22,7 @@ from urllib.request import Request
 import test_joined_ordinary_service as joined
 import test_scoped_preparation as archives
 import test_scoped_retry_service as route_fixture
+from test_recovery import blob
 
 from boxferry_ci import (
     dependencies,
@@ -46,6 +48,11 @@ from boxferry_ci.retry_ledger_records import Policy
 S, R, W = archives.S, archives.R, archives.W
 P, B, C = route_fixture.P, route_fixture.B, route_fixture.C
 TRACE_WIRE = False
+PRESENT_LOCKS = (
+    "package-lock.json",
+    "automation/devcontainer/package-lock.json",
+    "automation/uv.lock",
+)
 
 
 def trace_wire(label: str, values: object) -> None:
@@ -106,7 +113,14 @@ class Appointment:
 class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
     """Run retained service visits through the shared receiver and protected owner."""
 
-    def __init__(self, owner: unittest.TestCase, *, cold: bool = True, fault: str = "") -> None:
+    def __init__(
+        self,
+        owner: unittest.TestCase,
+        *,
+        cold: bool = True,
+        fault: str = "",
+        present_locks: bool = False,
+    ) -> None:
         super().__init__()
         owner.addCleanup(self.doCleanups)
         self.use_cold = cold
@@ -120,6 +134,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         self.witness: ledger.VerifiedClaim | None = None
         self.events: list[dict[str, Any]] = []
         self.signals: list[ledger.VerifiedClaim] = []
+        self._cutoff_witnesses: list[ledger.VerifiedClaim] | None = None
         self.requests_opened: list[int] = []
         self.appointed: dict[ledger.RunScope, tuple[ledger.Writer, str]] = {}
         self.approvals: list[str] = []
@@ -129,11 +144,36 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         self.quote_settlement: SubjectSettlement | None = None
         self.final_phase = False
         self.late_changed = False
-        self.setup_receiver(self._fixture_storage)
+        consume_cutoff = local._Custody.consume_initiation
+
+        def observe_cutoff(
+            custody: local._Custody,
+            decision: local._Initiation,
+            witness: ledger.VerifiedClaim,
+            meter: retry_routes.RequestMeter,
+        ) -> None:
+            witnesses = self._cutoff_witnesses
+            consume_cutoff(custody, decision, witness, meter)
+            if witnesses is not None:
+                self.assertIs(decision.consumed, True)
+                witnesses.append(witness)
+                self.ordered_cutoff_completed(witness)
+
+        # Both routes call the same bound cutoff on the original lifetime.
+        with patch.object(local._Custody, "consume_initiation", observe_cutoff):
+            self.setup_receiver(self._fixture_storage)
         self._retain_graph()
+        if present_locks:
+            self._retain_optional_locks()
         self._publish_archives()
         self.writes.clear()  # S maintenance is outside the W visit.
         self._writer(W, 4, self.history.starts[W])
+
+    def ordered_cutoff_completed(self, _witness: ledger.VerifiedClaim, /) -> None:
+        """Observe the completed ordered cutoff before the transport opens."""
+
+    def appointed_issue_deadline(self) -> float:
+        return self.bridge.issue_deadline
 
     def scope(self, identifier: int, *, head: str = P) -> ledger.RunScope:
         row = self.api.runs.get(identifier)
@@ -182,6 +222,36 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         ]
         self.api.posts.clear()
 
+    def _retain_optional_locks(self) -> None:
+        responses = self.api.responses
+        heads = (P, route_fixture.ORIGINAL_MERGE, route_fixture.H, B)
+        for head in heads:
+            tree = responses[f"git/trees/{head}?recursive=1"]["tree"]
+            for parent in ("automation", "automation/devcontainer"):
+                if not any(row["path"] == parent for row in tree):
+                    tree.append(
+                        {
+                            "path": parent,
+                            "type": "tree",
+                            "mode": "040000",
+                            "sha": blob(parent.encode()),
+                        }
+                    )
+        for path in PRESENT_LOCKS:
+            data = (joined.ROOT / path).read_bytes()
+            oid = blob(data)
+            for head in heads:
+                responses[f"git/trees/{head}?recursive=1"]["tree"].append(
+                    {"path": path, "type": "blob", "mode": "100644", "sha": oid}
+                )
+                responses[f"contents/{path}?ref={head}"] = {
+                    "type": "file",
+                    "sha": oid,
+                    "size": len(data),
+                    "encoding": "base64",
+                    "content": base64.b64encode(data).decode(),
+                }
+
     def _publish_prior_archives(self) -> None:
         history = self.history = _RetainedArchives()
         history.lane = self
@@ -222,7 +292,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             preparation_scope = history.scopes[S]
             self.known[preparation_scope] = None
             self.entry = self.store.reserve(preparation_scope, self.maintenance)
-            self.store.close(preparation_scope, self.maintenance)
+            self.preparation_close = self.store.close(preparation_scope, self.maintenance)
             # Pair the exact authenticated archive with the actual ordered
             # checkpoint in the fixture's independent preparation authority.
             history.port.preparations[preparation_scope] = scoped_preparation.DurablePreparation(
@@ -361,26 +431,25 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
 
         generation = self.subject.backend.ledger.generation
         unit = scoped_host.Bound(1, 1)
-        self.bridge = bridge.ScopedLocalHostBridge(
+        self.bridge_ports = bridge.BridgePorts(
+            authorize,
+            authenticate,
+            disk.ControllerAuthority(
+                lambda policy: policy.generation == generation,
+                self.permits_admission,
+                lambda scope: scope in self.known,
+                lambda scope: scope in self.known,
+                lambda: True,
+                lambda admitted, request: (
+                    self.permits_admission(admitted) and ledger.matches_admission(request, admitted)
+                ),
+            ),
+            covered,
+        )
+        self.bridge = self.make_bridge(
             place,
             anchor,
             lifetime,
-            bridge.BridgePorts(
-                authorize,
-                authenticate,
-                disk.ControllerAuthority(
-                    lambda policy: policy.generation == generation,
-                    self.permits_admission,
-                    lambda scope: scope in self.known,
-                    lambda scope: scope in self.known,
-                    lambda: True,
-                    lambda admitted, request: (
-                        self.permits_admission(admitted)
-                        and ledger.matches_admission(request, admitted)
-                    ),
-                ),
-                covered,
-            ),
             local.LocalBounds(
                 unit,
                 3,
@@ -390,11 +459,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
                 ),
             ),
             Policy(generation),
-            subject.RETAINED_LIMITS,
-            self.maintenance,
-            issue_deadline=deadline,
-            allow_cold_retained=self.use_cold,
-            approve_cold_retained=retained_quote.approve_cold_retained,
+            deadline,
         )
         self.store = self.bridge.owner.controller
         self.minimum = self.subject.minimum = self.bridge.minimum
@@ -402,6 +467,29 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         assert record is not None
         self.subject.record = replace(record, lineage=lineage)
         self.maintenance_phases.append(("ordered-boot-and-view-schema", 0, self.external_requests))
+
+    def make_bridge(
+        self,
+        place: disk.Placement,
+        anchor: Path,
+        lifetime: float,
+        bounds: local.LocalBounds,
+        policy: Policy,
+        deadline: float,
+    ) -> bridge.ScopedLocalHostBridge:
+        return bridge.ScopedLocalHostBridge(
+            place,
+            anchor,
+            lifetime,
+            self.bridge_ports,
+            bounds,
+            policy,
+            subject.RETAINED_LIMITS,
+            self.maintenance,
+            issue_deadline=deadline,
+            allow_cold_retained=self.use_cold,
+            approve_cold_retained=retained_quote.approve_cold_retained,
+        )
 
     def _publish_archives(self) -> None:
         before = self.external_requests
@@ -449,7 +537,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             self.commitment,
             self.subject.expires,
             core.utc(self.writer_row["created_at"]),
-            self.bridge.issue_deadline,
+            self.appointed_issue_deadline(),
         )
         self.appointment = appointment
         self.appointed[scope] = writer, appointment.invocation
@@ -478,10 +566,20 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             and admission.binding.preparation == allocated.history.digest
         )
 
+    def retained_approval_receiver(self) -> recovery.ServiceContext | None:
+        return self.receiver
+
+    def observe_retained_dispatch(self, _context: recovery.ServiceContext) -> None:
+        """Observe the stock dispatch argument without supplying an approval receiver."""
+
     def read_approval(
         self, challenge: str, meter: retry_routes.RequestMeter, deadline: float
     ) -> approval.ApprovalInputs | None:
-        allocated, client, context = self.appointment, self.client, self.receiver
+        allocated, client, context = (
+            self.appointment,
+            self.client,
+            self.retained_approval_receiver(),
+        )
         assert allocated is not None and client is not None and context is not None
         self.assertEqual(deadline, allocated.issue_deadline)
         self.assertNotIn(challenge, self.approvals)
@@ -640,7 +738,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         verify = scoped_preparation.verify_historical
         paid_confirm = self.history.port.confirm_preparation
         dispatch_retained = scoped_retry.dispatch_retained
-        owner = self.bridge.owner
+        consume = bridge._LiveHost.consume_initiation
         paid_open = self.api.open
         advance = local._Custody.advance
         live_debit = scoped_host.ScopedController._live_debit
@@ -791,14 +889,14 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             nonlocal live_reads
             value = live_read(record, challenge, route, base, meter, deadline)
             live_reads += 1
-            if self.fault == "one-short" and live_reads == 2:
+            if self.fault in ("exact-fit", "one-short") and live_reads == 2:
                 assert self.client is not None
                 cap = 468
                 target = (
                     cap
                     - retained_quote.SETUP.requests
                     - retained_quote.LIMITS.before_claim.requests
-                    + 1
+                    + (self.fault == "one-short")
                 )
                 before = self.client.requests
                 self.assertLess(before, target)
@@ -823,8 +921,9 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
                 *args: P_ARGS.args, **kwargs: P_ARGS.kwargs
             ) -> subject.ScopedAdmissionQuote | None:
                 option = action(*args, **kwargs)
-                assert self.receiver is not None and self.receiver.claim_observer is not None
-                self.quote_settlement = self.receiver.claim_observer.subject_settlement
+                observed = self.retained_approval_receiver()
+                assert observed is not None and observed.claim_observer is not None
+                self.quote_settlement = observed.claim_observer.subject_settlement
                 self.event(
                     name,
                     offered=None if option is None else asdict(option),
@@ -852,13 +951,18 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
                 self.witness = result
             return result
 
-        def initiate(
-            decision: local._Initiation,
-            witness: ledger.VerifiedClaim,
-            meter: retry_routes.RequestMeter,
-        ) -> None:
-            owner.consume_initiation(decision, witness, meter)
+        def initiate(host: bridge._LiveHost, proof: retry_routes.RouteProof) -> None:
+            witnesses: list[ledger.VerifiedClaim] = []
+            self.assertIsNone(self._cutoff_witnesses)
+            self._cutoff_witnesses = witnesses
+            try:
+                consume(host, proof)
+            finally:
+                self._cutoff_witnesses = None
+            self.assertEqual(len(witnesses), 1)
+            (witness,) = witnesses
             self.assertIs(self.witness, witness)
+            self.assertEqual(witness.admission.binding, proof.binding)
             self.signals.append(witness)
             self.event("initiation", writer=witness.admission.writer.scope.run)
 
@@ -871,6 +975,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             state: dict[str, Any],
             spend: Callable[[], None],
         ) -> dict[str, Any]:
+            self.observe_retained_dispatch(context)
             try:
                 return dispatch_retained(client, route, context, implementation, now, state, spend)
             except recovery.RecoveryProofDeferred as error:
@@ -1002,7 +1107,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             patch.object(
                 bridge._LiveHost, "verify_claim", autospec=True, side_effect=check_witness
             ),
-            patch.object(self.bridge, "owner", replace(owner, consume_initiation=initiate)),
+            patch.object(bridge._LiveHost, "consume_initiation", initiate),
             patch.object(self.api, "open", side_effect=opener),
             patch.object(core, "rerun_ready", side_effect=no_fallback),
             patch.multiple(scoped_retry, dispatch_retained=observe_dispatch, dispatch=no_fallback),

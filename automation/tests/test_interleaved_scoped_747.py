@@ -7,20 +7,28 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
 from contextlib import closing, nullcontext
+from contextvars import Context, copy_context
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
+from email.message import Message
 from itertools import pairwise
 from pathlib import Path
+from threading import Event, Thread, current_thread
 from typing import Any, Concatenate
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request
 
+import ordinary_cold_fixture as cold
 import ordinary_prospective_fixture as prospective
 import test_admission_job as admission
 import test_admission_receipt_context as waiter
@@ -68,12 +76,48 @@ OBSERVATIONS = {
 }
 
 
+class LegacyStockOwner:
+    """Concrete owner implementing only the existing LocalExecution contract."""
+
+    def __init__(self, base: cold.bridge.ExecutionOwner) -> None:
+        self.base = base
+
+    def require_current(self, execution: cold.bridge.LocalExecution, /) -> cold.bridge.Principal:
+        return self.base.require_current(execution)
+
+    def challenge(self, execution: cold.bridge.LocalExecution, view: cold.bridge.Visit, /) -> str:
+        return self.base.challenge(execution, view)
+
+    def answer(
+        self, execution: cold.bridge.LocalExecution, challenge: str, view: cold.bridge.Visit, /
+    ) -> cold.bridge.Reply:
+        return self.base.answer(execution, challenge, view)
+
+    def verify(
+        self,
+        execution: cold.bridge.LocalExecution,
+        reply: cold.bridge.Reply,
+        challenge: str,
+        view: cold.bridge.Visit,
+        /,
+    ) -> cold.bridge.Reply:
+        return self.base.verify(execution, reply, challenge, view)
+
+
 class InterleavedOwner(prospective.ProspectiveOrdinaryFixture):
     """Reuse the actual approval builder with per-visit retained provider facts."""
 
-    def __init__(self, owner: unittest.TestCase, *, ordinary_quote: bool = True) -> None:
-        super().__init__(owner, ordinary_quote=ordinary_quote)
+    def __init__(
+        self,
+        owner: unittest.TestCase,
+        *,
+        case: joined.OrdinaryJoinedTests | None = None,
+        ordinary_quote: bool = True,
+    ) -> None:
+        super().__init__(owner, case=case, ordinary_quote=ordinary_quote)
         self.receipt: core.VerifiedCandidateReceipt | None = None
+        self.appoint_bounded_transport = True
+        self.legacy_stock_owner = False
 
     def allocate(self) -> None:
         actor = self.case.writer_row
@@ -114,6 +158,89 @@ class InterleavedOwner(prospective.ProspectiveOrdinaryFixture):
             )
         self.case.maintenance.check_deadline()
         self.owner.assertEqual(self.case.external_requests - before, 1)
+
+        if self.lane.bounded_ordinary and self.appoint_bounded_transport:
+            self.appoint_stock_execution(appointed)
+
+    def appoint_stock_execution(self, allocated: prospective.Allocation) -> None:
+        """Model an independent owner using the existing protected appointment."""
+        bridge = self.lane.bridge
+        owner = Mock(spec=cold.bridge.StockTransportOwner)
+        principal = cold.bridge.Principal(
+            cold.bridge.LocalScope(
+                allocated.writer, self.case.boundary, allocated.expires, allocated.deadline
+            ),
+            b"disconnected fixture boot",
+            allocated.invocation,
+        )
+        execution = cold.bridge.LocalExecution(
+            LegacyStockOwner(owner) if self.legacy_stock_owner else owner,
+            principal,
+            bridge.execution_ports(),
+        )
+        nonce = secrets.token_hex(32)
+        reply = cold.bridge.Reply(nonce, b"disconnected owner reply")
+        bound_visit: cold.bridge.Visit | None = None
+
+        def current(candidate: cold.bridge.LocalExecution) -> cold.bridge.Principal:
+            self.owner.assertIs(candidate, execution)
+            self.owner.assertIs(self.appointment, allocated)
+            return principal
+
+        def approve(
+            candidate: cold.bridge.LocalExecution, challenge: str
+        ) -> cold.bridge.ApprovedOrdinaryTransport:
+            current(candidate)
+            client, receiver = self.case.client, self.case.receiver
+            assert client is not None and receiver is not None
+            self.owner.assertEqual(
+                (receiver.run_id, receiver.attempt),
+                (allocated.writer.scope.run, allocated.writer.scope.attempt),
+            )
+            return cold.bridge.ApprovedOrdinaryTransport(
+                challenge,
+                execution,
+                principal,
+                client,
+                receiver,
+                self.case.subject,
+                self.lane.bridge_ports,
+                allocated.writer.scope.implementation,
+            )
+
+        def challenge(candidate: cold.bridge.LocalExecution, proof: cold.bridge.Visit) -> str:
+            nonlocal bound_visit
+            current(candidate)
+            self.owner.assertIs(proof.receiver, self.case.receiver)
+            bound_visit = proof
+            return nonce
+
+        def answer(
+            candidate: cold.bridge.LocalExecution, value: str, proof: cold.bridge.Visit
+        ) -> cold.bridge.Reply:
+            current(candidate)
+            self.owner.assertEqual(value, nonce)
+            self.owner.assertIs(proof, bound_visit)
+            self.owner.assertIs(proof.receiver, self.case.receiver)
+            return reply
+
+        def verify(
+            candidate: cold.bridge.LocalExecution,
+            returned: cold.bridge.Reply,
+            value: str,
+            proof: cold.bridge.Visit,
+        ) -> cold.bridge.Reply:
+            self.owner.assertIs(returned, reply)
+            return answer(candidate, value, proof)
+
+        owner.require_current.side_effect = current
+        owner.approve_stock_transport.side_effect = approve
+        owner.challenge.side_effect = challenge
+        owner.answer.side_effect = answer
+        owner.verify.side_effect = verify
+        bridge.appoint_local_execution(execution, lambda: self.case.receiver)
+        self.stock_execution = execution
+        self.owner.addCleanup(execution.fence)
 
     def read_approval(
         self, challenge: str, meter: retry_routes.RequestMeter, deadline: float
@@ -1352,7 +1479,12 @@ class InterleavedScoped747(unittest.TestCase):
         self.assert_empty_close_quote(close, paid_attempt_reads=0, expected_quote=274)
 
     def assert_empty_close_quote(
-        self, close: ledger.CloseRecord, *, paid_attempt_reads: int, expected_quote: int
+        self,
+        close: ledger.CloseRecord,
+        *,
+        paid_attempt_reads: int,
+        expected_quote: int,
+        expected_claim: int = 181,
     ) -> None:
         state, issues = self.visit_selected(
             f"interleaved empty close successor q{expected_quote}",
@@ -1384,9 +1516,11 @@ class InterleavedScoped747(unittest.TestCase):
 
         quote = self.case.quote
         assert quote is not None
-        self.assertEqual((quote["cap"], quote["setup"], quote["claim"]), (468, 13, 181))
-        self.assertEqual((quote["before"], quote["required"]), (expected_quote, 194))
-        if expected_quote <= 274:
+        self.assertEqual((quote["cap"], quote["setup"], quote["claim"]), (468, 13, expected_claim))
+        self.assertEqual(
+            (quote["before"], quote["required"]), (expected_quote, 13 + expected_claim)
+        )
+        if expected_quote + 13 + expected_claim <= 468:
             self.assertEqual([end - start for _, start, end in self.owner.lane.approval_reads], [1])
             self.assertEqual(self.owner.lane.protected_enrollment.call_count, 1)
             self.assertEqual(self.owner.lane.protected_intent.call_count, 1)
@@ -1410,3 +1544,724 @@ class InterleavedScoped747(unittest.TestCase):
             self.assertEqual(client.requests, expected_quote)
             self.assertEqual(state["reruns"], {})
             self.assert_no_effect()
+
+
+class BoundedOrdinary747(unittest.TestCase):
+    def new_visit(self) -> InterleavedScoped747:
+        visit = InterleavedScoped747()
+        self.addCleanup(visit.doCleanups)
+        with patch.object(cold.ColdOrdinaryBridgeFixture, "bounded_ordinary", True):
+            visit.setUp()
+        # The fixture checks the quoted profile at visit time too.
+        visit.owner.lane.bounded_ordinary = True
+        return visit
+
+    def redirect_step(self, visit: InterleavedScoped747, *, maximum: bool) -> list[str]:
+        """Exercise actual one-hop redirects and, when selected, cold immutable misses."""
+        opened = visit.api.open
+        first = True
+        locations: list[str] = []
+
+        def redirected(request: Request, timeout: float) -> io.BytesIO:
+            nonlocal first
+            client = visit.case.client
+            assert client is not None
+            final = client._ordinary_final is not None
+            if maximum and final and first:
+                first = False
+                objects = client._ordinary_objects
+                assert objects is not None
+                # Occupy the real bounded working set with unrelated keys.
+                objects.trees.clear()
+                objects.entries.clear()
+                objects.bodies.clear()
+                objects.trees.update({("other", f"{i:040x}"): {} for i in range(8)})
+                objects.bodies.update(
+                    {("other", f"{i:040x}", "unrelated"): b"" for i in range(128)}
+                )
+            path = request.selector
+            if path.startswith("/step/"):
+                self.assertIsNone(request.get_header("Authorization"))
+                _, _, job, step = path.split("/")
+                return io.BytesIO(visit.api.step_log(int(job), int(step)))
+            if path.endswith("/logs") and (final if maximum else first and not final):
+                first = False
+                _, _, job, _, step, _ = path.rsplit("/", 6)[-6:]
+                header = Message()
+                header["Location"] = f"https://step.example.invalid/step/{job}/{step}"
+                locations.append(path)
+                raise HTTPError(request.full_url, 302, "fixture redirect", header, None)
+            return opened(request, timeout)
+
+        self.enterContext(patch.object(visit.api, "open", side_effect=redirected))
+        return locations
+
+    def test_paid_redirect_makes_a_real_previously_over_budget_visit_fit(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        redirects = self.redirect_step(visit, maximum=False)
+        visit.assert_empty_close_quote(
+            close, paid_attempt_reads=0, expected_quote=275, expected_claim=115
+        )
+        self.assertEqual(len(redirects), 1)
+
+    def test_bounded_paid_quote_one_short_refuses_before_enrollment(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        visit.assert_empty_close_quote(
+            close, paid_attempt_reads=67, expected_quote=341, expected_claim=115
+        )
+
+    def test_bounded_paid_quote_fits_all_89_final_hops(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        redirects = self.redirect_step(visit, maximum=True)
+        state, issues = visit.visit_selected(
+            "bounded maximum at q340", close=close, paid_attempt_reads=66
+        )
+        self.assertEqual(issues, 1)
+        quote = visit.case.quote
+        assert quote is not None
+        self.assertEqual((quote["before"], quote["required"], quote["cap"]), (340, 128, 468))
+        self.assertEqual(len(redirects), 2)
+        witnesses = [(start, end) for name, start, end, _ in visit.case.hops if name == "witness"]
+        self.assertEqual(witnesses, [(371, 374), (463, 466)])
+        self.assertEqual(visit.owner.opened, [468])
+        self.assertEqual(visit.lane.send_hops, [468])
+        self.assertEqual(state["reruns"], {N: admission.RUN})
+
+    def test_standalone_copied_low_limits_are_not_a_generic_profile(self) -> None:
+        visit = InterleavedScoped747()
+        self.addCleanup(visit.doCleanups)
+        with (
+            patch.object(scoped, "ORDINARY_LIMITS", replace(scoped.BOUNDED_ORDINARY_LIMITS)),
+            self.assertRaisesRegex(ledger.Refused, "cannot be installed directly"),
+        ):
+            visit.setUp()
+
+    def test_opt_in_flag_without_owner_keeps_the_legacy_price(self) -> None:
+        visit = self.new_visit()
+        visit.owner.appoint_bounded_transport = False
+        close = visit.prepare_empty_successor()
+        self.assertFalse(visit.owner.lane.bridge.bounded_ordinary)
+        visit.assert_empty_close_quote(close, paid_attempt_reads=0, expected_quote=274)
+
+    def test_typed_route_and_independent_owner_evidence_are_required(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        bridge = visit.owner.lane.bridge
+        execution = visit.owner.stock_execution
+        assert execution is not None
+        with self.assertRaisesRegex(ledger.Refused, "cannot price a retained route"):
+            bridge.require_priced_route(ledger.Route.RETAINED_ORIGINAL)
+        with patch.object(execution.owner, "approve_stock_transport", return_value=None):
+            state, issues = visit.visit_selected("unapproved transport", close=close)
+        self.assertEqual(issues, 0)
+        self.assertIn(
+            "PR 17: bounded ordinary transport lacks exact independent owner approval",
+            state["infrastructure_errors"],
+        )
+        visit.assert_no_selected_admission(state)
+
+    def test_generic_callable_refuses_before_bounded_quote(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        dispatch = scoped.ScopedSubjectSelection.dispatch
+
+        def substitute(
+            selector: scoped.ScopedSubjectSelection,
+            grant: scoped.ScopedSubjectGrant,
+            client: core.GitHub,
+            initial: retry_routes.RouteProof,
+            final: Callable[[], retry_routes.RouteProof],
+            charge: Callable[[], None],
+            attempt: Callable[[], None],
+            *,
+            context: recovery.ServiceContext,
+        ) -> None:
+            def unqualified() -> retry_routes.RouteProof:
+                return final()
+
+            dispatch(
+                selector, grant, client, initial, unqualified, charge, attempt, context=context
+            )
+
+        with patch.object(scoped.ScopedSubjectSelection, "dispatch", substitute):
+            state, issues = visit.visit_selected("unqualified final callable", close=close)
+        self.assertEqual(issues, 1)
+        self.assertIn(
+            "PR 17: bounded ordinary offer is not this exact stock proof",
+            state["infrastructure_errors"],
+        )
+        visit.assert_no_selected_admission(state)
+
+    def test_final_reader_drift_keeps_debit_without_refill(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        opened = visit.api.open
+        changed = False
+
+        def drift(request: Request, timeout: float) -> io.BytesIO:
+            nonlocal changed
+            client = visit.case.client
+            assert client is not None
+            if client._ordinary_final is not None and not changed:
+                digests = client._retained_reader_digests
+                assert digests
+                key = next(iter(digests))
+                digests[key] = bytes(32)
+                changed = True
+            return opened(request, timeout)
+
+        with patch.object(visit.api, "open", side_effect=drift):
+            state, _ = visit.visit_selected("changed common digest", close=close)
+        self.assertTrue(changed)
+        self.assertIn(
+            "PR 17: bounded ordinary common reader changed", state["infrastructure_errors"]
+        )
+        assert visit.quote_wire is not None
+        self.assertFalse(
+            any(
+                "/contents/" in path and f"ref={C}" in path
+                for _, path, _ in visit.physical[visit.quote_wire :]
+            )
+        )
+        self.assert_spend_without_send(visit, state)
+
+    def test_foreign_transport_is_blocked_then_released_after_final_failure(self) -> None:
+        for location in ("current", "copied", "fresh", "thread"):
+            with self.subTest(location=location):
+                self.assert_foreign_transport_blocked(location)
+
+    def assert_foreign_transport_blocked(self, location: str) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        opened = visit.api.open
+        foreign = core.GitHub(visit.api.repository, "fixture-only")
+        path = f"actions/runs/{admission.RUN}/attempts/1"
+        refusals: list[core.EligibilityError] = []
+        attempted = False
+
+        def extra() -> None:
+            try:
+                foreign.get(path)
+            except core.EligibilityError as error:
+                refusals.append(error)
+
+        def probe(request: Request, timeout: float) -> io.BytesIO:
+            nonlocal attempted
+            client = visit.case.client
+            assert client is not None
+            if client._ordinary_final is not None and not attempted:
+                attempted = True
+                if location == "thread":
+                    thread = Thread(target=extra)
+                    thread.start()
+                    thread.join(timeout=2)
+                    self.assertFalse(thread.is_alive())
+                elif location == "fresh":
+                    Context().run(extra)
+                elif location == "copied":
+                    copy_context().run(extra)
+                else:
+                    extra()
+                self.assertEqual(foreign.requests, 0)
+            return opened(request, timeout)
+
+        with patch.object(visit.api, "open", side_effect=probe):
+            state, _ = visit.visit_selected("foreign final paid client", close=close)
+        self.assertTrue(attempted)
+        self.assertEqual(len(refusals), 1)
+        self.assert_spend_without_send(visit, state)
+        self.assertEqual(foreign.get(path), visit.lane.original_run)
+        self.assertEqual(foreign.requests, 1)
+
+    def test_registry_attempt_before_quote_refuses_without_spend(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        execution = visit.owner.stock_execution
+        assert execution is not None
+        approve = execution._stock_approval()
+        assert approve is not None
+        foreign = core.GitHub(visit.api.repository, "fixture-only")
+        attempted = False
+
+        def probe(
+            candidate: cold.bridge.LocalExecution, challenge: str
+        ) -> cold.bridge.ApprovedOrdinaryTransport | None:
+            nonlocal attempted
+            attempted = True
+            self.assert_registry_denied(foreign, "fresh")
+            return approve(candidate, challenge)
+
+        with patch.object(execution.owner, "approve_stock_transport", side_effect=probe):
+            state, issues = visit.visit_selected("registry read before quote", close=close)
+        self.assertTrue(attempted)
+        self.assertEqual(issues, 0)
+        visit.assert_no_selected_admission(state)
+        self.assert_registry_released(foreign)
+
+    def test_registry_attempt_after_debit_keeps_spend_and_releases_transport(self) -> None:
+        for location in ("owner", "fresh", "thread"):
+            with self.subTest(location=location):
+                self.assert_registry_refuses_final_proof(location)
+
+    def assert_registry_refuses_final_proof(self, location: str) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        foreign = core.GitHub(visit.api.repository, "fixture-only")
+        opened = visit.api.open
+        attempted = False
+
+        def probe(request: Request, timeout: float) -> io.BytesIO:
+            nonlocal attempted
+            client = visit.case.client
+            assert client is not None
+            if client._ordinary_final is not None and not attempted:
+                attempted = True
+                self.assert_registry_denied(client if location == "owner" else foreign, location)
+            return opened(request, timeout)
+
+        with patch.object(visit.api, "open", side_effect=probe):
+            state, _ = visit.visit_selected("registry read after debit", close=close)
+        self.assertTrue(attempted)
+        self.assert_spend_without_send(visit, state)
+        self.assert_registry_released(foreign)
+
+    def assert_registry_denied(self, client: core.GitHub, location: str) -> None:
+        refused: list[core.EligibilityError] = []
+        before = client.requests
+
+        def read() -> None:
+            try:
+                core.registry_fetch(client, "https://registry.example.invalid/package")
+            except core.EligibilityError as error:
+                refused.append(error)
+
+        with patch.object(dependencies, "fetch_metadata", return_value=b"inert") as metadata:
+            if location == "thread":
+                thread = Thread(target=read)
+                thread.start()
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+            elif location == "fresh":
+                Context().run(read)
+            else:
+                read()
+            metadata.assert_not_called()
+        self.assertEqual(client.requests, before)
+        self.assertEqual(
+            [str(error) for error in refused],
+            ["dedicated ordinary stock transport cannot acquire registry data"],
+        )
+
+    def assert_registry_released(self, client: core.GitHub) -> None:
+        url = "https://registry.example.invalid/package"
+        headers = {"Accept": "application/json"}
+        before = client.requests
+        with patch.object(dependencies, "fetch_metadata", return_value=b"inert") as metadata:
+            self.assertEqual(core.registry_fetch(client, url, headers), b"inert")
+        metadata.assert_called_once_with(url, headers)
+        self.assertEqual(client.requests, before + 1)
+
+    def test_in_flight_registry_failure_refuses_lease_then_releases_overlap(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        foreign = core.GitHub(visit.api.repository, "fixture-only")
+        started, release = Event(), Event()
+        refused: list[core.EligibilityError] = []
+
+        def hold_metadata(_url: str, _headers: dict[str, str] | None) -> bytes:
+            started.set()
+            if not release.wait(10):
+                raise AssertionError("fixture failed to release in-flight registry read")
+            raise core.EligibilityError("fixture registry failed")
+
+        def background() -> None:
+            try:
+                core.registry_fetch(foreign, "https://registry.example.invalid/package")
+            except core.EligibilityError as error:
+                refused.append(error)
+
+        with patch.object(dependencies, "fetch_metadata", side_effect=hold_metadata):
+            thread = Thread(target=background)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(3))
+                state, issues = visit.visit_selected("registry overlap before lease", close=close)
+                self.assertEqual(issues, 0)
+                self.assertIn(
+                    "PR 17: bounded ordinary requires an idle dedicated stock transport",
+                    state["infrastructure_errors"],
+                )
+                visit.assert_no_selected_admission(state)
+            finally:
+                release.set()
+                thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([str(error) for error in refused], ["fixture registry failed"])
+        self.assertEqual(foreign.requests, 1)
+        self.assertEqual(core._STOCK_TRANSPORT_IN_FLIGHT, 0)
+        self.assert_registry_released(foreign)
+
+    def test_credential_binding_is_redacted_and_rejects_drift(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        dispatch = scoped_retry.dispatch
+        attempted = False
+
+        def probe(
+            client: core.GitHub,
+            selected: scoped_retry.ScopedRetry,
+            context: recovery.ServiceContext,
+            original: core.Candidate,
+            receipt: core.VerifiedCandidateReceipt,
+            implementation: str,
+            branch: str,
+            charge: Callable[[], None],
+        ) -> None:
+            nonlocal attempted
+            assert client._ordinary_stock is not None
+            self.assertFalse(
+                client.token in repr(client._ordinary_stock), "visit exposed a credential"
+            )
+            before = client.requests
+            with (
+                patch.object(client, "token", "controlled-replacement"),
+                self.assertRaisesRegex(recovery.RecoveryRefused, "source or graph changed"),
+            ):
+                client.get("")
+            self.assertEqual(client.requests, before)
+            attempted = True
+            dispatch(client, selected, context, original, receipt, implementation, branch, charge)
+
+        with patch.object(scoped_retry, "dispatch", side_effect=probe):
+            state, issues = visit.visit_selected("controlled credential drift", close=close)
+        self.assertTrue(attempted)
+        self.assertEqual(issues, 0)
+        visit.assert_no_selected_admission(state)
+
+    def test_in_flight_stock_open_prevents_lease_entry(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        foreign = core.GitHub(visit.api.repository, "fixture-only")
+        opened = visit.api.open
+        started, release = Event(), Event()
+        replies: list[dict[str, Any]] = []
+        path = f"actions/runs/{admission.RUN}/attempts/1"
+
+        def background() -> None:
+            replies.append(foreign.get(path))
+
+        worker = Thread(target=background)
+
+        def probe(request: Request, timeout: float) -> io.BytesIO:
+            if current_thread() is worker:
+                started.set()
+                if not release.wait(10):
+                    raise AssertionError("fixture failed to release in-flight stock request")
+            return opened(request, timeout)
+
+        with patch.object(visit.api, "open", side_effect=probe):
+            worker.start()
+            try:
+                self.assertTrue(started.wait(3))
+                state, issues = visit.visit_selected("in-flight stock open", close=close)
+                self.assertEqual(issues, 0)
+                self.assertIn(
+                    "PR 17: bounded ordinary requires an idle dedicated stock transport",
+                    state["infrastructure_errors"],
+                )
+                visit.assert_no_selected_admission(state)
+            finally:
+                release.set()
+                worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(replies, [visit.lane.original_run])
+        self.assertEqual(foreign.requests, 1)
+        self.assertEqual(core._STOCK_TRANSPORT_IN_FLIGHT, 0)
+
+    def test_owner_approval_cannot_open_from_the_exact_client(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        execution = visit.owner.stock_execution
+        assert execution is not None
+        approve = execution._stock_approval()
+        assert approve is not None
+        attempted = False
+
+        def probe(
+            candidate: cold.bridge.LocalExecution, challenge: str
+        ) -> cold.bridge.ApprovedOrdinaryTransport | None:
+            nonlocal attempted
+            client = visit.case.client
+            assert client is not None
+            before = client.requests
+            with self.assertRaisesRegex(core.EligibilityError, "lacks completed owner approval"):
+                client.get("")
+            self.assertEqual(client.requests, before)
+            attempted = True
+            return approve(candidate, challenge)
+
+        with patch.object(execution.owner, "approve_stock_transport", side_effect=probe):
+            state, issues = visit.visit_selected("stock I/O during owner approval", close=close)
+        self.assertTrue(attempted)
+        self.assertEqual(issues, 0)
+        visit.assert_no_selected_admission(state)
+
+    def test_mixed_generic_price_requires_full_claim_and_final_span(self) -> None:
+        legacy = scoped.ORDINARY_LIMITS
+        limited = scoped.BOUNDED_ORDINARY_LIMITS
+        for limits in (
+            replace(legacy, before_claim=ledger.Cost(164, legacy.before_claim.seconds)),
+            replace(legacy, before_reproof=limited.before_reproof),
+        ):
+            with self.subTest(limits=limits):
+                lane = cold.ColdOrdinaryBridgeFixture()
+                self.addCleanup(lane.doCleanups)
+                with patch.object(scoped, "RETAINED_LIMITS", limits):
+                    lane.setUp()
+                with self.assertRaisesRegex(
+                    ledger.Refused, "generic ordinary reservation requires full price"
+                ):
+                    lane.bridge.require_priced_route(ledger.Route.ORDINARY)
+
+    def test_foreign_read_before_send_commitment_preserves_spend_without_post(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        foreign = core.GitHub(visit.api.repository, "fixture-only")
+        commit = scoped_retry._StockOrdinaryVisit.commit_send
+        reached = []
+
+        def before_commit(
+            stock: scoped_retry._StockOrdinaryVisit, window: core._RetryPostWindow
+        ) -> float:
+            self.assertFalse(stock.send_committed)
+            reached.append(stock)
+            self.assert_registry_denied(foreign, "fresh")
+            return commit(stock, window)
+
+        with patch.object(scoped_retry._StockOrdinaryVisit, "commit_send", before_commit):
+            state, _ = visit.visit_selected("refused before irreversible POST", close=close)
+        self.assertEqual(len(reached), 1)
+        self.assertFalse(reached[0].send_committed)
+        self.assertEqual(len(visit.owner.initiations), 1)
+        self.assert_spend_without_send(visit, state)
+        self.assert_registry_released(foreign)
+
+    def test_lost_reply_after_send_commitment_consumes_one_attempt(self) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        visit.owner.lost_reply = True
+        commit = scoped_retry._StockOrdinaryVisit.commit_send
+        committed = []
+
+        def observe(
+            stock: scoped_retry._StockOrdinaryVisit, window: core._RetryPostWindow
+        ) -> float:
+            timeout = commit(stock, window)
+            committed.append((stock, window))
+            return timeout
+
+        with patch.object(scoped_retry._StockOrdinaryVisit, "commit_send", observe):
+            state, _ = visit.visit_selected("lost reply after irreversible POST", close=close)
+        ((stock, window),) = committed
+        self.assertTrue(stock.send_committed)
+        self.assertEqual(visit.owner.opened, visit.owner.initiations)
+        self.assertEqual(len(visit.owner.opened), 1)
+        self.assertEqual(visit.api.posts.count(shared.RAW_POST), 1)
+        self.assertIn(LOST_REPLY, state["infrastructure_errors"])
+        self.assertEqual(visit.case.writes, ["admit", "intent", "charge"])
+        self.assertEqual(state["reruns"], {N: admission.RUN})
+        self.assertEqual(
+            state["ordinary_subjects"], {recovery.ordinary_subject(17, shared.H): admission.RUN}
+        )
+        with self.assertRaises(recovery.RecoveryRefused):
+            stock.commit_send(window)
+
+    def test_appointed_legacy_owner_keeps_the_full_price(self) -> None:
+        visit = self.new_visit()
+        visit.owner.legacy_stock_owner = True
+        close = visit.prepare_empty_successor()
+        execution = visit.owner.stock_execution
+        assert execution is not None
+        self.assertIsInstance(execution.owner, LegacyStockOwner)
+        self.assertFalse(visit.owner.lane.bridge.bounded_ordinary)
+        visit.assert_empty_close_quote(close, paid_attempt_reads=0, expected_quote=274)
+
+    def test_wrong_run_or_unrelated_authorizer_cannot_open_from_the_selected_client(self) -> None:
+        for wrong_run in (False, True):
+            with self.subTest(wrong_run=wrong_run):
+                self.assert_unbound_authorizer_refused(wrong_run)
+
+    def assert_unbound_authorizer_refused(self, wrong_run: bool) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        stock = core.GitHub.scoped_retry_post
+        unbound = Mock(return_value=None)
+        selected: list[tuple[core.GitHub, int]] = []
+
+        def replace_authorizer(
+            api: core.GitHub, original_run: int, _authorize: Callable[[], None], /
+        ) -> Callable[[datetime], object]:
+            self.assertIs(api, visit.case.client)
+            self.assertEqual(original_run, admission.RUN)
+            selected.append((api, api.requests))
+            return stock(api, original_run + int(wrong_run), unbound)
+
+        with patch.object(core.GitHub, "scoped_retry_post", replace_authorizer):
+            state, _ = visit.visit_selected("unrelated stock authorizer", close=close)
+        ((client, before),) = selected
+        self.assertEqual(client.requests - before, 0 if wrong_run else 1)
+        if wrong_run:
+            unbound.assert_not_called()
+            expected = "bounded ordinary transport requires its exact precharged original"
+        else:
+            unbound.assert_called_once_with()
+            expected = "bounded ordinary send lacks the consumed protected cutoff"
+        self.assertIn(f"PR 17: {expected}", state["infrastructure_errors"])
+        self.assertEqual(visit.owner.initiations, [])
+        self.assert_spend_without_send(visit, state)
+
+    def test_stock_commit_samples_the_narrow_live_timeout_after_lock_entry(self) -> None:
+        for clock in ("expired-monotonic", "expired-utc", "just-live"):
+            with self.subTest(clock=clock):
+                self.assert_stock_commit_deadline(clock)
+
+    def assert_stock_commit_deadline(self, clock: str) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        stock_window = core._RetryPostWindow
+        commit = scoped_retry._StockOrdinaryVisit.commit_send
+        opened = visit.api.open
+        sampled: list[float] = []
+        timeouts: list[float] = []
+        marker_seen: list[scoped_retry._StockOrdinaryVisit] = []
+
+        def narrow(
+            client: core.GitHub,
+            path: str,
+            expires_at: datetime,
+            deadline: float,
+            authorize: Callable[[], None],
+        ) -> core._RetryPostWindow:
+            return stock_window(
+                client, path, expires_at, min(deadline, time.monotonic() + 2.0), authorize
+            )
+
+        def at_marker(
+            stock: scoped_retry._StockOrdinaryVisit, window: core._RetryPostWindow
+        ) -> float:
+            marker_seen.append(stock)
+            ahead = 0.125
+            api_end = stock.api.deadline
+            sampled_monotonic = window.deadline + (
+                ahead if clock == "expired-monotonic" else -ahead
+            )
+            self.assertLess(sampled_monotonic, api_end)
+            sampled_utc = (
+                window.expires_at
+                if clock == "expired-utc"
+                else window.expires_at - timedelta(seconds=1)
+            )
+            monotonic = Mock(wraps=time)
+            wall = Mock(wraps=datetime)
+            lock = stock.send_lock
+            during_commit = False
+
+            def held() -> None:
+                nonlocal during_commit
+                lock.acquire()
+                during_commit = True
+
+            guard = Mock()
+            guard.__enter__ = Mock(side_effect=held)
+            guard.__exit__ = Mock(side_effect=lambda *_: lock.release())
+            monotonic.monotonic.side_effect = lambda: (
+                sampled_monotonic if during_commit else time.monotonic()
+            )
+            wall.now.side_effect = lambda tz: sampled_utc if during_commit else datetime.now(tz)
+
+            with (
+                patch.object(stock, "send_lock", guard),
+                patch.object(core, "time", monotonic),
+                patch.object(core, "datetime", wall),
+            ):
+                effective = commit(stock, window)
+            sampled.append(effective)
+            return effective
+
+        def observe_request(request: Request, timeout: float) -> io.BytesIO:
+            if request.get_method() == "POST" and request.selector.endswith("/rerun-failed-jobs"):
+                timeouts.append(timeout)
+            return opened(request, timeout)
+
+        with (
+            patch.object(core, "_RetryPostWindow", side_effect=narrow),
+            patch.object(scoped_retry._StockOrdinaryVisit, "commit_send", at_marker),
+            patch.object(visit.api, "open", side_effect=observe_request),
+        ):
+            state, _ = visit.visit_selected("final narrow transport deadline", close=close)
+        (marker,) = marker_seen
+        self.assertEqual(len(visit.owner.initiations), 1)
+        if clock == "just-live":
+            self.assertTrue(marker.send_committed)
+            self.assertEqual(sampled, [0.125])
+            self.assertEqual(timeouts, sampled)
+            self.assertEqual(visit.api.posts.count(shared.RAW_POST), 1)
+        else:
+            self.assertFalse(marker.send_committed)
+            self.assertEqual(sampled, timeouts)
+            self.assertEqual(sampled, [])
+            self.assertIn(
+                "PR 17: scoped retry authorization expired before transport open",
+                state["infrastructure_errors"],
+            )
+            self.assert_spend_without_send(visit, state)
+
+    def test_copied_context_does_not_poison_later_traffic(self) -> None:
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self.assert_released_copy(fail)
+
+    def assert_released_copy(self, fail: bool) -> None:
+        visit = self.new_visit()
+        close = visit.prepare_empty_successor()
+        foreign = core.GitHub(visit.api.repository, "fixture-only")
+        opened = visit.api.open
+        captured: list[tuple[Context, core._OrdinaryFinalMeter]] = []
+        path = f"actions/runs/{admission.RUN}/attempts/1"
+
+        def probe(request: Request, timeout: float) -> io.BytesIO:
+            client = visit.case.client
+            assert client is not None
+            window = client._ordinary_final
+            if window is not None and not captured:
+                captured.append((copy_context(), window))
+                if fail:
+                    self.assert_registry_denied(foreign, "fresh")
+            return opened(request, timeout)
+
+        with patch.object(visit.api, "open", side_effect=probe):
+            state, _ = visit.visit_selected("copied final transport context", close=close)
+        ((copied, escaped),) = captured
+        if fail:
+            self.assert_spend_without_send(visit, state)
+        else:
+            self.assertEqual(len(visit.owner.opened), 1)
+        self.assertEqual(copied.run(foreign.get, path), visit.lane.original_run)
+        copied.run(self.assert_registry_released, foreign)
+        with self.assertRaises(core.EligibilityError):
+            copied.run(escaped.check, escaped.api)
+
+    def assert_spend_without_send(self, visit: InterleavedScoped747, state: dict[str, Any]) -> None:
+        self.assertEqual(visit.case.writes, ["admit", "intent", "charge"])
+        visit.owner.lane.protected_debit.assert_called_once()
+        self.assertEqual(visit.owner.opened, [])
+        self.assertEqual(visit.lane.send_hops, [])
+        self.assertFalse(any(path.endswith("/rerun-failed-jobs") for path, _ in visit.api.posts))
+        # These mirrors promise no new attempt even when confirmation refused.
+        self.assertEqual(state["reruns"], {N: admission.RUN})
+        self.assertEqual(
+            state["ordinary_subjects"], {recovery.ordinary_subject(17, shared.H): admission.RUN}
+        )
