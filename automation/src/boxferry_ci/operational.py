@@ -166,9 +166,11 @@ def inventory_blobs(
         path = entry["path"]
         if path not in additional and path not in FIXED_PATHS and WORKFLOW.fullmatch(path) is None:
             continue
+        mode = entry.get("mode")
         if (
             entry.get("type") != "blob"
-            or entry.get("mode") not in {"100644", "100755"}
+            or not isinstance(mode, str)
+            or mode not in {"100644", "100755"}
             or not isinstance(entry.get("sha"), str)
             or re.fullmatch(r"[a-f0-9]{40}", entry["sha"]) is None
             or path in result
@@ -178,6 +180,14 @@ def inventory_blobs(
     if len(result) > MAX_FILES:
         raise OperationalError("operational inventory exceeds its file bound")
     return result
+
+
+def verify_snapshot_blob(sha: str, content: bytes) -> None:
+    material = b"blob " + str(len(content)).encode() + b"\0" + content
+    # Git's authoritative blob identity uses SHA-1; OCI age keys remain SHA-256.
+    actual = hashlib.sha1(material, usedforsecurity=False).hexdigest()
+    if actual != sha:
+        raise OperationalError("snapshot bytes differ from their immutable Git blob identity")
 
 
 @dataclass
@@ -191,11 +201,7 @@ class SnapshotCache:
         return self.contents.get(sha)
 
     def put(self, sha: str, content: bytes) -> None:
-        material = b"blob " + str(len(content)).encode() + b"\0" + content
-        # Git's authoritative blob identity uses SHA-1; OCI age keys remain SHA-256.
-        actual = hashlib.sha1(material, usedforsecurity=False).hexdigest()
-        if actual != sha:
-            raise OperationalError("snapshot bytes differ from their immutable Git blob identity")
+        verify_snapshot_blob(sha, content)
         if sha in self.contents:
             if self.contents[sha] != content:
                 raise OperationalError("one Git blob identity returned inconsistent content")

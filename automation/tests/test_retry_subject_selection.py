@@ -524,7 +524,7 @@ class ScopedSubjectTests(unittest.TestCase):
             limits = controller.backend.limits
             after = min(limits.after_claim.requests, limits.before_claim.requests - 18)
             after_seconds = min(limits.after_claim.seconds, limits.before_claim.seconds - 4)
-            controller.backend.limits = replace(
+            limits = replace(
                 limits,
                 after_claim=replace(limits.after_claim, requests=after, seconds=after_seconds),
                 before_reproof=replace(
@@ -533,6 +533,28 @@ class ScopedSubjectTests(unittest.TestCase):
                     seconds=min(after_seconds - 1, limits.before_reproof.seconds),
                 ),
             )
+            if route is ORDINARY:
+                # Extend the generic final-proof span without changing the
+                # custody phase charges, confirmation tail or compact test clocks.
+                extra = max(
+                    0,
+                    scoped.ORDINARY_LIMITS.before_claim.requests - limits.before_claim.requests,
+                    scoped._ORDINARY_FINAL_REQUESTS
+                    - (limits.before_reproof.requests - limits.before_confirmation.requests),
+                )
+                limits = replace(
+                    limits,
+                    before_claim=replace(
+                        limits.before_claim, requests=limits.before_claim.requests + extra
+                    ),
+                    after_claim=replace(
+                        limits.after_claim, requests=limits.after_claim.requests + extra
+                    ),
+                    before_reproof=replace(
+                        limits.before_reproof, requests=limits.before_reproof.requests + extra
+                    ),
+                )
+            controller.backend.limits = limits
             self.local, self.custody = local_bridge(
                 self,
                 controller,

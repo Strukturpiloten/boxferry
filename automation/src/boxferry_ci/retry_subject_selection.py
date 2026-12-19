@@ -46,6 +46,13 @@ ORDINARY_LIMITS = accounting.Limits(
     accounting.Cost(5, 8),
     accounting.Cost(2, 4.5),
 )
+BOUNDED_ORDINARY_LIMITS = accounting.Limits(
+    accounting.Cost(115, 87.5),  # Intent and debit: 18
+    accounting.Cost(97, 68.5),  # First witness: 3
+    accounting.Cost(94, 65),  # Stock final proof: 89, including both protected reads
+    accounting.Cost(5, 8),  # Second witness: 3
+    accounting.Cost(2, 4.5),  # Exact attempt GET and the precharged POST
+)
 _ORDINARY_SETUP = accounting.Cost(13, 14)
 _ORDINARY_FINAL_REQUESTS = (
     ORDINARY_LIMITS.before_reproof.requests - ORDINARY_LIMITS.before_confirmation.requests
@@ -54,20 +61,42 @@ _ORDINARY_ENROLLED_ROUTES = (accounting.Route.ORDINARY, accounting.Route.RETAINE
 
 
 def _one_protected_hop[T](
-    meter: retry_routes.RequestMeter, read: Callable[[retry_routes.RequestMeter], T]
+    meter: retry_routes.RequestMeter,
+    read: Callable[[retry_routes.RequestMeter], T],
+    final: core._OrdinaryFinalMeter | None = None,
 ) -> T:
     attempts = 0
     paid = False
+    active = True
+
+    def check() -> None:
+        _require(active, "ordinary protected meter is no longer active")
+        if final is not None:
+            final.check(final.api)
+        meter.check_deadline()
+
+    def reserve(cost: accounting.Cost) -> None:
+        check()
+        headroom = meter.require_headroom
+        _require(headroom is not None, "ordinary protected meter lacks headroom")
+        assert headroom is not None
+        headroom(cost)
 
     def charge() -> float:
         nonlocal attempts, paid
-        attempts += 1
-        _require(attempts == 1, "ordinary protected proof exceeded its one-hop read")
-        timeout = meter.charge()
-        paid = True
-        return timeout
+        with final.protected_charge() if final is not None else nullcontext():
+            check()
+            attempts += 1
+            _require(attempts == 1, "ordinary protected proof exceeded its one-hop read")
+            timeout = meter.charge()
+            paid = True
+            return timeout
 
-    result = read(retry_routes.RequestMeter(charge, meter.check_deadline, meter.require_headroom))
+    try:
+        with final.external() if final is not None else nullcontext():
+            result = read(retry_routes.RequestMeter(charge, check, reserve))
+    finally:
+        active = False
     _require(attempts == 1 and paid, "ordinary protected proof lacks one exact paid read")
     return result
 
@@ -330,6 +359,8 @@ class _OrdinaryAdmission:
     proof: retry_routes.RouteProof
     meter: retry_routes.RequestMeter
     owner: tuple[int, int, object | None]
+    limits: accounting.Limits
+    revalidate: Callable[[], None] | None
     token: Token[_OrdinaryAdmission | None] | None = None
     attempted: bool = False
 
@@ -345,11 +376,13 @@ def _ordinary_admission(
     grant: ScopedSubjectGrant,
     proof: retry_routes.RouteProof,
     meter: retry_routes.RequestMeter,
+    limits: accounting.Limits,
+    revalidate: Callable[[], None] | None,
 ) -> Generator[None]:
     from .retry_ledger_scoped_bridge import _visit_owner
 
     _require(_ORDINARY_ADMISSION.get() is None, "ordinary reservation cannot be nested")
-    admission = _OrdinaryAdmission(bridge, grant, proof, meter, _visit_owner())
+    admission = _OrdinaryAdmission(bridge, grant, proof, meter, _visit_owner(), limits, revalidate)
     admission.token = _ORDINARY_ADMISSION.set(admission)
     try:
         yield
@@ -366,7 +399,7 @@ def _require_ordinary_admission(
     proof: retry_routes.RouteProof,
     *,
     meter: retry_routes.RequestMeter | None = None,
-) -> None:
+) -> _OrdinaryAdmission:
     from .retry_ledger_scoped_bridge import _visit_owner
 
     visit = _ORDINARY_ADMISSION.get()
@@ -391,6 +424,9 @@ def _require_ordinary_admission(
     if meter is not None:
         _require(meter is visit.meter, "ordinary reservation host meter changed")
         visit.attempted = True
+    if visit.revalidate is not None:
+        visit.revalidate()
+    return visit
 
 
 def live_deadline(grant: ScopedSubjectGrant) -> float:
@@ -523,6 +559,7 @@ class ScopedSubjectSelection:
         prior: retry_cutover.SubjectSettlement | None = None,
         read_bound: float | None = None,
         cold: retained_quote.ColdProof | None = None,
+        final: core._OrdinaryFinalMeter | None = None,
     ) -> ScopedSubjectGrant:
         _require(
             type(birth) is subject_proof.Subject
@@ -581,7 +618,7 @@ class ScopedSubjectSelection:
         ordinary = self._bridge is not None and self._bridge.ordinary_only
 
         def read[T](operation: Callable[[retry_routes.RequestMeter], T]) -> T:
-            return _one_protected_hop(meter, operation) if ordinary else operation(meter)
+            return _one_protected_hop(meter, operation, final) if ordinary else operation(meter)
 
         try:
             with cold.port() if cold is not None else nullcontext():
@@ -829,8 +866,34 @@ class ScopedSubjectSelection:
             )
 
         require_ordinary_reader()
+        from .scoped_retry import _live_stock_visit, _OrdinaryProof
+
+        stock = _live_stock_visit(api) if ordinary and bridge.bounded_ordinary else None
+        ordinary_limits = BOUNDED_ORDINARY_LIMITS if stock is not None else ORDINARY_LIMITS
+
+        def require_claim_context() -> None:
+            if stock is not None and stock.objects.blob_batches is not None:
+                stock.objects.blob_batches.require_consumer(api)
+            require_settlement()
+
+        def require_price() -> None:
+            if stock is not None:
+                if stock.objects.blob_batches is not None:
+                    stock.objects.blob_batches.require_consumer(api)
+                stock.require_reader()
+                _require(
+                    type(final) is _OrdinaryProof
+                    and stock.proof is final
+                    and stock.initial is initial
+                    and stock.api is api
+                    and stock.receiver is context
+                    and final.grant is grant
+                    and final.scoped.selection is self,
+                    "bounded ordinary offer is not this exact stock proof",
+                )
 
         def require_settlement() -> None:
+            require_price()
             retry_selection.require_subject_settlement(
                 context, grant.subject_boundary, grant.writer.scope, prior=grant.settlement
             )
@@ -847,7 +910,9 @@ class ScopedSubjectSelection:
             from . import retained_quote as cold_module
 
         def prove(
-            meter: retry_routes.RequestMeter, cold: retained_quote.ColdProof | None = None
+            meter: retry_routes.RequestMeter,
+            cold: retained_quote.ColdProof | None = None,
+            window: core._OrdinaryFinalMeter | None = None,
         ) -> None:
             _require(
                 self._prove(
@@ -860,6 +925,7 @@ class ScopedSubjectSelection:
                     prior=grant.settlement,
                     read_bound=min(api.deadline, live_deadline(grant)),
                     cold=cold,
+                    final=window,
                 )
                 == grant,
                 "protected scoped subject changed",
@@ -881,7 +947,14 @@ class ScopedSubjectSelection:
             require_settlement()
             require_ordinary_reader()
             if ordinary:
-                with _ordinary_admission(bridge, grant, proof, meter):
+                with _ordinary_admission(
+                    bridge,
+                    grant,
+                    proof,
+                    meter,
+                    ordinary_limits,
+                    require_settlement if stock is not None else None,
+                ):
                     return admit_selected(proof, meter, None)
             with ExitStack() as ports:
                 offer = None
@@ -958,7 +1031,12 @@ class ScopedSubjectSelection:
                 )
                 and (
                     not ordinary
-                    or quote == ScopedAdmissionQuote(_ORDINARY_SETUP, ORDINARY_LIMITS.before_claim)
+                    or quote == ScopedAdmissionQuote(_ORDINARY_SETUP, ordinary_limits.before_claim)
+                )
+                and (
+                    grant.route is not accounting.Route.ORDINARY
+                    or ordinary
+                    or quote.before_claim.requests >= ORDINARY_LIMITS.before_claim.requests
                 )
                 and meter.require_headroom is not None,
                 "scoped setup and claim lack an exact bounded quote",
@@ -1008,7 +1086,7 @@ class ScopedSubjectSelection:
                 and type(verdict.checkpoint) is accounting.Checkpoint
                 and type(verdict.limits) is accounting.Limits
                 and verdict.limits.before_claim == quote.before_claim
-                and (not ordinary or verdict.limits == ORDINARY_LIMITS)
+                and (not ordinary or verdict.limits == ordinary_limits)
                 and type(verdict.admission.writer) is accounting.Writer
                 and subject_proof._id(verdict.admission.writer.job)
                 and _scope(verdict.admission.writer.scope, birth)
@@ -1042,21 +1120,30 @@ class ScopedSubjectSelection:
             )
             qualified = verdict
             admitted_host = host
-            guarded = _ObservedHost(host, stage, meter, require_settlement)
+            guarded = _ObservedHost(host, stage, meter, require_claim_context)
             return replace(verdict, ledger=guarded, witness=guarded)
 
         def reprove() -> retry_routes.RouteProof:
             require_ordinary_reader()
             previous = api.request_limit
-            if ordinary:
-                # The canonical clone inherits the live ceiling. Both redirect hops
-                # and the subsequent protected grant reads use this same counter.
+            window = None
+            if stock is not None:
+                require_price()
+                final_requests = (
+                    ordinary_limits.before_reproof.requests
+                    - ordinary_limits.before_confirmation.requests
+                )
+                window = core._OrdinaryFinalMeter(stock, final_requests)
+            elif ordinary:
                 api.request_limit = min(previous, api.requests + _ORDINARY_FINAL_REQUESTS)
             try:
-                with active_cold.reproof() if active_cold is not None else nullcontext():
+                with (
+                    window.activate() if window is not None else nullcontext(),
+                    active_cold.reproof() if active_cold is not None else nullcontext(),
+                ):
                     updated = final()
                     _check_route(grant, updated)
-                    prove(final_meter, active_cold)
+                    prove(final_meter, active_cold, window)
                 require_ordinary_reader()
                 require_settlement()
                 assert qualified is not None
@@ -1077,7 +1164,7 @@ class ScopedSubjectSelection:
             require_settlement()
 
         def initiate(proof: retry_routes.RouteProof) -> None:
-            require_settlement()
+            require_claim_context()
             if admitted_host is None:
                 raise recovery.RecoveryRefused("scoped request lacks its admitted initiation host")
             admitted_host.consume_initiation(proof)

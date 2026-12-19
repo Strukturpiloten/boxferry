@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 import tempfile
@@ -21,6 +22,7 @@ from urllib.request import Request
 import test_joined_ordinary_service as joined
 import test_scoped_preparation as archives
 import test_scoped_retry_service as route_fixture
+from test_recovery import blob
 
 from boxferry_ci import (
     dependencies,
@@ -46,6 +48,11 @@ from boxferry_ci.retry_ledger_records import Policy
 S, R, W = archives.S, archives.R, archives.W
 P, B, C = route_fixture.P, route_fixture.B, route_fixture.C
 TRACE_WIRE = False
+PRESENT_LOCKS = (
+    "package-lock.json",
+    "automation/devcontainer/package-lock.json",
+    "automation/uv.lock",
+)
 
 
 def trace_wire(label: str, values: object) -> None:
@@ -106,7 +113,14 @@ class Appointment:
 class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
     """Run retained service visits through the shared receiver and protected owner."""
 
-    def __init__(self, owner: unittest.TestCase, *, cold: bool = True, fault: str = "") -> None:
+    def __init__(
+        self,
+        owner: unittest.TestCase,
+        *,
+        cold: bool = True,
+        fault: str = "",
+        present_locks: bool = False,
+    ) -> None:
         super().__init__()
         owner.addCleanup(self.doCleanups)
         self.use_cold = cold
@@ -131,6 +145,8 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         self.late_changed = False
         self.setup_receiver(self._fixture_storage)
         self._retain_graph()
+        if present_locks:
+            self._retain_optional_locks()
         self._publish_archives()
         self.writes.clear()  # S maintenance is outside the W visit.
         self._writer(W, 4, self.history.starts[W])
@@ -182,6 +198,36 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         ]
         self.api.posts.clear()
 
+    def _retain_optional_locks(self) -> None:
+        responses = self.api.responses
+        heads = (P, route_fixture.ORIGINAL_MERGE, route_fixture.H, B)
+        for head in heads:
+            tree = responses[f"git/trees/{head}?recursive=1"]["tree"]
+            for parent in ("automation", "automation/devcontainer"):
+                if not any(row["path"] == parent for row in tree):
+                    tree.append(
+                        {
+                            "path": parent,
+                            "type": "tree",
+                            "mode": "040000",
+                            "sha": blob(parent.encode()),
+                        }
+                    )
+        for path in PRESENT_LOCKS:
+            data = (joined.ROOT / path).read_bytes()
+            oid = blob(data)
+            for head in heads:
+                responses[f"git/trees/{head}?recursive=1"]["tree"].append(
+                    {"path": path, "type": "blob", "mode": "100644", "sha": oid}
+                )
+                responses[f"contents/{path}?ref={head}"] = {
+                    "type": "file",
+                    "sha": oid,
+                    "size": len(data),
+                    "encoding": "base64",
+                    "content": base64.b64encode(data).decode(),
+                }
+
     def _publish_prior_archives(self) -> None:
         history = self.history = _RetainedArchives()
         history.lane = self
@@ -222,7 +268,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             preparation_scope = history.scopes[S]
             self.known[preparation_scope] = None
             self.entry = self.store.reserve(preparation_scope, self.maintenance)
-            self.store.close(preparation_scope, self.maintenance)
+            self.preparation_close = self.store.close(preparation_scope, self.maintenance)
             # Pair the exact authenticated archive with the actual ordered
             # checkpoint in the fixture's independent preparation authority.
             history.port.preparations[preparation_scope] = scoped_preparation.DurablePreparation(
@@ -791,14 +837,14 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
             nonlocal live_reads
             value = live_read(record, challenge, route, base, meter, deadline)
             live_reads += 1
-            if self.fault == "one-short" and live_reads == 2:
+            if self.fault in ("exact-fit", "one-short") and live_reads == 2:
                 assert self.client is not None
                 cap = 468
                 target = (
                     cap
                     - retained_quote.SETUP.requests
                     - retained_quote.LIMITS.before_claim.requests
-                    + 1
+                    + (self.fault == "one-short")
                 )
                 before = self.client.requests
                 self.assertLess(before, target)

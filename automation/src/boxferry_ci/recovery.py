@@ -502,14 +502,30 @@ def reader_shape(
 
 def reader_closure(api: core.GitHub, implementation: str) -> None:
     """Read only the canonical immutable closure, matching the executing source."""
-    canonical = core.GitHub("Strukturpiloten/boxferry", api.token)
-    canonical.deadline = api.deadline
-    canonical.requests = api.requests
-    canonical.request_limit = api.request_limit
-    canonical._retained_quote = api._retained_quote
-    if api._ordinary_objects is not None:
-        canonical._ordinary_objects = api._ordinary_objects
-        canonical._scheduled_work = api._scheduled_work
+    visit = api._ordinary_stock
+    final = api._ordinary_final
+    sealed = visit is not None and visit.digests is not None
+    if visit is not None:
+        if sealed:
+            visit.require_reader()
+        else:
+            visit.require_current()
+    if final is not None or visit is not None:
+        if final is not None:
+            final.check(api)
+        # The qualifying client is already canonical. A second counter would
+        # lose concurrent parent charges on copy-back.
+        canonical = api
+    else:
+        canonical = core.GitHub("Strukturpiloten/boxferry", api.token)
+        canonical.deadline = api.deadline
+        canonical.requests = api.requests
+        canonical.request_limit = api.request_limit
+        canonical._retained_quote = api._retained_quote
+        if api._ordinary_objects is not None:
+            if api._ordinary_objects.blob_batches is None:
+                canonical._ordinary_objects = api._ordinary_objects
+            canonical._scheduled_work = api._scheduled_work
     root = Path(__file__).resolve().parents[3]
     reused = api._retained_reader_digests
     modes: dict[str, str] = {}
@@ -521,6 +537,11 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
             else inventory(canonical, implementation, modes=modes)
         )
         for path in READER_CLOSURE:
+            if final is not None:
+                final.check(api)
+            if sealed:
+                assert visit is not None
+                visit.require_reader()
             local = root / path
             key = (
                 (canonical.repository, implementation, path, modes[path], tree[path])
@@ -528,7 +549,7 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
                 else None
             )
             digest = reused.get(key) if reused and key is not None else None
-            if reused and digest is None:
+            if (final is not None or sealed or reused) and digest is None:
                 raise RecoveryRefused("retained reader closure pinned inventory changed")
             remote = (
                 required_file(canonical, path, implementation, tree) if digest is None else None
@@ -547,10 +568,18 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
             if remote is not None and key is not None:
                 verified[key] = hashlib.sha256(remote).digest()
         canonical.check_deadline()
-        if reused is not None and not reused:
+        if final is not None:
+            final.check(api)
+        elif sealed:
+            assert visit is not None
+            visit.require_reader()
+        elif reused is not None and not reused:
             reused.update(verified)
+            if visit is not None:
+                visit.seal_reader(reused)
     finally:
-        api.requests = canonical.requests
+        if canonical is not api:
+            api.requests = canonical.requests
 
 
 def scoped_reader_closure(api: core.GitHub, implementation: str) -> None:
@@ -559,20 +588,24 @@ def scoped_reader_closure(api: core.GitHub, implementation: str) -> None:
 
     if api.repository != core.PRODUCER_REPOSITORY:
         raise RecoveryRefused("scoped reader closure requires the canonical producer")
+    blob_batches = core._take_startup_blob_batches(api)
     with (
-        core._ordinary_immutable_scope(api, False),
+        core._ordinary_immutable_scope(api, blob_batches is not None, blob_batches=blob_batches),
         core._retained_immutable_scope(api, False),
         scoped_proof_window(api, api.deadline),
     ):
-        # This runs before the selected visit's immutable cache. Reserve the
-        # complete cold inventory and Contents sequence, even on a refusal.
-        requests = 1 + len(SCOPED_READER_CLOSURE)
+        # This cache is separate from the selected visit's writer inventory.
+        requests = 2 if blob_batches is not None else 1 + len(SCOPED_READER_CLOSURE)
         api.check_scheduled_work(reserve_requests=requests - 1)
         if api.requests + requests > api.request_limit:
             raise AccountingPreclaimDeferred("scoped reader closure cannot leave receipt headroom")
         modes: dict[str, str] = {}
         tree = inventory(api, implementation, modes=modes)
         root = Path(__file__).resolve().parents[3]
+        if blob_batches is not None:
+            core._prefetch_ordinary_blobs(
+                api, {(implementation, path) for path in SCOPED_READER_CLOSURE}
+            )
         for path in SCOPED_READER_CLOSURE:
             local = root / path
             if modes.get(path) != "100644" or local.is_symlink() or not local.is_file():

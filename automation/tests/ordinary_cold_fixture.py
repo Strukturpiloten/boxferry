@@ -38,6 +38,9 @@ SUCCESSOR_EXTRA_READS = SUCCESSOR_ONE_SHORT_QUOTE - SUCCESSOR_ACQUIRED_QUOTE
 
 
 class ColdOrdinaryBridgeFixture(unittest.TestCase):
+    bounded_ordinary = False
+    immutable_blob_batches = False
+
     def setUp(self) -> None:
         case = fixture.OrdinaryJoinedTests()
         self.addCleanup(case.doCleanups)
@@ -113,23 +116,24 @@ class ColdOrdinaryBridgeFixture(unittest.TestCase):
         generation = case.subject.backend.ledger.generation
         unit = scoped_host.Bound(1, 1)
         limits = subject.ORDINARY_LIMITS if self.ordinary_quote else subject.RETAINED_LIMITS
+        self.bridge_ports = bridge.BridgePorts(
+            authorize,
+            self.approval.authenticate,
+            disk.ControllerAuthority(
+                lambda policy: policy.generation == generation,
+                self.permits_admission,
+                lambda scope: scope in case.known,
+                lambda scope: scope in case.known,
+                lambda: True,
+                self.permits_claim,
+            ),
+            covered,
+        )
         self.bridge = bridge.ScopedLocalHostBridge(
             place,
             anchor,
             lifetime,
-            bridge.BridgePorts(
-                authorize,
-                self.approval.authenticate,
-                disk.ControllerAuthority(
-                    lambda policy: policy.generation == generation,
-                    self.permits_admission,
-                    lambda scope: scope in case.known,
-                    lambda scope: scope in case.known,
-                    lambda: True,
-                    self.permits_claim,
-                ),
-                covered,
-            ),
+            self.bridge_ports,
             local.LocalBounds(
                 unit,
                 3,
@@ -142,6 +146,8 @@ class ColdOrdinaryBridgeFixture(unittest.TestCase):
             limits=limits,
             maintenance=maintenance,
             issue_deadline=issue_deadline,
+            allow_bounded_ordinary=self.bounded_ordinary,
+            allow_immutable_blob_batches=self.immutable_blob_batches,
         )
         case.store = self.bridge.owner.controller
         custody = getattr(self.bridge.owner.refresh_selection, "__self__", None)
@@ -224,7 +230,12 @@ class ColdOrdinaryBridgeFixture(unittest.TestCase):
                 )
                 self.assertIs(grant.route, ledger.Route.ORDINARY)
                 self.assertIs(proof.binding.route, ledger.Route.ORDINARY)
-                self.assertEqual(result.before_claim, subject.ORDINARY_LIMITS.before_claim)
+                limits = (
+                    subject.BOUNDED_ORDINARY_LIMITS
+                    if self.bridge.bounded_ordinary
+                    else subject.ORDINARY_LIMITS
+                )
+                self.assertEqual(result.before_claim, limits.before_claim)
             case.quoted_grant, case.quoted_route = grant, proof
             case.quote = {
                 "before": client.requests,

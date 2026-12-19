@@ -32,7 +32,6 @@ LIMITS = ledger.Limits(
     ledger.Cost(2, 4.5),
 )
 FINAL_REQUESTS = LIMITS.before_reproof.requests - LIMITS.before_confirmation.requests
-_OPTIONAL_LOCKS = frozenset(core.LOCK_PATHS) - {"Cargo.lock"}
 _DOWNLOAD_PATH = re.compile(
     r"actions/(?:artifacts/[1-9][0-9]*/zip|jobs/[1-9][0-9]*/steps/[1-9][0-9]*/logs)"
 )
@@ -353,11 +352,14 @@ class ColdProof:
         # One redirect each for the two native step logs and two ZIPs.
         # Two W history reads, one S confirmation, two grant reads and one registry read.
         self.worst_case = priced.total() + redirects + 5 + 1
-        if redirects != 4 or self.worst_case != FINAL_REQUESTS:
+        # Present, identical optional blobs cost no final Contents reads. Only
+        # the two proved absences per missing lock have a slot in the plan.
+        expected = FINAL_REQUESTS - (2 * len(core._OPTIONAL_LOCK_PATHS) - len(self.absent))
+        if redirects != 4 or self.worst_case != expected:
             if redirects != 4:
                 self._unpriced("permitted download redirects", 4, redirects)
             else:
-                self._unpriced("final request total", FINAL_REQUESTS, self.worst_case)
+                self._unpriced("final request total", expected, self.worst_case)
             self.denial = "recurring proof cannot fit the cold price"
             return False
         self.plan = MappingProxyType(dict(priced))
@@ -369,7 +371,8 @@ class ColdProof:
         return (
             self.anchor is not None
             and bool(self.plan)
-            and self.worst_case == FINAL_REQUESTS
+            and self.worst_case is not None
+            and 0 < self.worst_case <= FINAL_REQUESTS
             and self.anchor[0] is proof
             and self.anchor[1] is grant
             and self.snapshot is not None
@@ -389,16 +392,13 @@ class ColdProof:
         refs = {self.original.base, self.original.head, self.original.source_head, self.target}
         reader = self.api._retained_reader_digests
         content = self.api._retained_content
-        optional = {
-            f"{self.prefix}contents/{quote(path, safe='/')}?ref={head}"
-            for path in _OPTIONAL_LOCKS
-            for head in (self.original.base, self.original.head)
-        }
         if not self.valid or self.used or not self.recurring or self.pid != os.getpid():
             return "requires the original unconsumed recurring proof"
         if cache is None or self.api._retained_objects is not cache:
             return "requires the same visit cache"
-        if len(refs) != 4 or not all((repo, head) in cache.trees for head in refs):
+        if len(refs) != 4 or any(
+            (repo, head) not in cache.trees or (repo, head) in cache.recheck for head in refs
+        ):
             return "requires four verified graph inventories"
         if not reader or {(key[0], key[1], key[2]) for key in reader} != {
             (repo, implementation, path) for path in READER_CLOSURE
@@ -406,8 +406,6 @@ class ColdProof:
             return "requires the exact canonical reader inventory"
         if content is None:
             return "requires retained tracked content"
-        if self.absent != optional:
-            return "optional lock probes differ"
         if len(self.rulesets) != 1:
             return "requires one ruleset"
         if len(self.cargo) != 1:
@@ -425,6 +423,18 @@ class ColdProof:
             return "requires the source ancestry comparison"
         if not snapshots.cold_cargo_ready():
             return "requires the exact materialized Cargo working set"
+        try:
+            optional = snapshots.optional_locks(include_source=True)
+        except core.EligibilityError:
+            return "optional lock inventory changed"
+        missing = {
+            f"{self.prefix}contents/{quote(path, safe='/')}?ref={head}"
+            for path, identity in optional.items()
+            if identity is None
+            for head in (self.original.base, self.original.head)
+        }
+        if self.absent != missing:
+            return "optional lock probes differ"
         required = dict(self.files)
         for head in (self.original.base, self.original.head):
             for path in ("Cargo.toml", "Cargo.lock"):
@@ -474,7 +484,8 @@ class ColdProof:
         api = self.api
         previous = api.request_limit
         start = self.final_start = api.requests
-        api.request_limit = min(previous, start + FINAL_REQUESTS)
+        assert self.worst_case is not None
+        api.request_limit = min(previous, start + self.worst_case)
         try:
             with self.tracking():
                 yield

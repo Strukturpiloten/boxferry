@@ -344,6 +344,7 @@ class OrdinaryJoinedTests(unittest.TestCase):
         fault: str = "",
         reuse: bool = True,
         paid_enrollment_reads: int = 0,
+        excluded_observations: tuple[ledger.RunScope, ...] = (),
     ) -> dict[str, Any]:
         client = core.GitHub(self.api.repository, "offline-only")
         self.client = client
@@ -356,6 +357,16 @@ class OrdinaryJoinedTests(unittest.TestCase):
         if close is not None:
             rows.append(self.api.runs[close.scope.run])
         rows.append(row)
+        # Excluded slots still belong to the independently observed interval.
+        # They do not join its protected enrollment roster.
+        enrolled = tuple(self.scope(item["id"]) for item in rows)
+        if excluded_observations:
+            for scope in excluded_observations:
+                item = self.api.runs[scope.run]
+                self.assertEqual(scope, self.scope(item["id"]))
+                self.assertNotIn(scope, enrolled)
+                rows.append(item)
+            rows.sort(key=lambda item: item["run_number"])
         inventory = retry_cutover._subject_digest(
             "inventory",
             [
@@ -370,7 +381,9 @@ class OrdinaryJoinedTests(unittest.TestCase):
             ],
         )
         coverage = SubjectWitnessFixture(self.boundary, None if close is None else close.scope)
-        coverage.expected[writer.run] = writer, inventory, ()
+        coverage.expected[writer.run] = writer, inventory, excluded_observations
+        if fault == "missing-coverage":
+            coverage.failure = "omitted"
         coverage.admissions = () if admission_record is None else (admission_record,)
         statuses = SubjectStatusFixture()
         statuses.expected[writer.run] = (
@@ -432,7 +445,7 @@ class OrdinaryJoinedTests(unittest.TestCase):
             self.cutover,
             self.boundary.generation,
             self.minimum.lineage,
-            tuple(self.scope(item["id"]) for item in rows),
+            enrolled,
         )
 
         def enroll(

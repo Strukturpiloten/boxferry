@@ -361,6 +361,61 @@ class ScopedHostTests(unittest.TestCase):
             self.choose(101)
         self.assertEqual(self.durable(), before)
 
+    def test_interrupted_primary_debit_commit_recovers_exact_spend_without_ack(self) -> None:
+        selected = self.choose()
+        host = self.admit(selected)
+        request = self.request(selected)
+        self.assertTrue(host.observe_claim(request, self.meter))
+        execute = disk.Connection.execute
+        commits: list[Path] = []
+
+        def interrupt(
+            connection: disk.Connection, sql: str, values: tuple[object, ...] = ()
+        ) -> sqlite3.Cursor:
+            if sql == "COMMIT":
+                _, _, filename = connection.db.execute("PRAGMA database_list").fetchone()
+                commits.append(Path(filename))
+                if commits[-1] == self.place.journal:
+                    self.assertEqual(commits, [self.place.witness, self.place.journal])
+                    raise sqlite3.OperationalError("primary debit did not finish")
+            return execute(connection, sql, values)
+
+        with patch.object(disk.Connection, "execute", interrupt):
+            with self.assertRaisesRegex(core.Refused, "scoped debit outcome is unavailable"):
+                host.claim(request)
+        self.assertEqual(commits, [self.place.witness, self.place.journal])
+        anchor = self.custody.read(self.meter)
+        pending = anchor.pending
+        assert pending is not None
+        self.assertEqual(anchor.pin.minimum, pending.previous)
+        self.assertEqual(json.loads(pending.body)["kind"], "charge")
+        with closing(sqlite3.connect(self.place.journal.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(
+                db.execute("SELECT seq, digest FROM events ORDER BY seq DESC LIMIT 1").fetchone(),
+                (pending.previous.sequence, pending.previous.digest),
+            )
+        with closing(sqlite3.connect(self.place.witness.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(
+                db.execute("SELECT seq, digest, body FROM floor").fetchone(),
+                (pending.entry.sequence, pending.entry.digest, pending.body),
+            )
+        interrupted = self.durable()
+        with self.assertRaisesRegex(core.Refused, "unresolved"):
+            self.admit(selected)
+        self.assertIsNone(host.claim(request))
+        self.assertEqual(self.durable(), interrupted)
+
+        self.assertEqual(self.controller.reconcile(self.meter), pending.entry)
+        self.assertIsNone(host.claim(request))
+        close = self.controller.close(selected.proof.scope, self.meter)
+        self.assertEqual(
+            self.controller.settle(close, self.meter), (core.ChargeRecord(request, pending.entry),)
+        )
+        before = self.durable()
+        with self.assertRaisesRegex(core.Refused, "outstanding or spent"):
+            self.choose(101)
+        self.assertEqual(self.durable(), before)
+
     def test_late_confirmed_debit_stays_charged_but_returns_no_live_ack(self) -> None:
         selected = self.choose()
         host = self.admit(selected)

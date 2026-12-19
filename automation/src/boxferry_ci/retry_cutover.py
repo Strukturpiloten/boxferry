@@ -1636,6 +1636,7 @@ def writer_contract(api: core.GitHub, source: str) -> str:
     """Hash the canonical writer workflow, local setup and complete Python package."""
     api.check_deadline()
     if source in api._writer_contracts:
+        core._require_blob_memo_scope(api)
         return api._writer_contracts[source]
     tree = (
         api.request("GET", f"/repos/Strukturpiloten/boxferry/git/trees/{source}?recursive=1")
@@ -1687,6 +1688,7 @@ def normalized_caller(content: bytes, source: str) -> bytes:
 
 def workflow_catalog(api: core.GitHub, head: str, normalized: bytes) -> str:
     api.check_deadline()
+    core._require_blob_memo_scope(api)
     if head not in api._writer_catalogs:
         modes: dict[str, str] = {}
         tree = recovery.inventory(api, head, modes=modes)

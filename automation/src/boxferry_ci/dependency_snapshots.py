@@ -16,6 +16,7 @@ from typing import Any
 
 from .git_source import INVENTORY
 from .operational import (
+    MAX_CACHE_BYTES,
     MAX_FILE_BYTES,
     MAX_TREE_ENTRIES,
     PODMAN_LENS_REPOSITORY,
@@ -23,6 +24,7 @@ from .operational import (
     SnapshotCache,
     inventory_blobs,
     snapshot_paths,
+    verify_snapshot_blob,
 )
 from .private_api_delta import LOCK_PATCH_PATH, PRODUCER_REPOSITORY
 
@@ -57,6 +59,8 @@ class HistoricalSnapshotCache(SnapshotCache):
     def __init__(self) -> None:
         super().__init__()
         self._inventories: dict[str, dict[str, tuple[str, str]]] = {}
+        self.require_cached = False
+        self._optional_bodies: set[str] = set()
 
     def verify_inventory(self, head: str, tree: dict[str, Any], blobs: dict[str, str]) -> None:
         # inventory_blobs has already checked that every selected row is
@@ -74,12 +78,38 @@ class HistoricalSnapshotCache(SnapshotCache):
         if data is not None:
             # Reuse the same digest verification as a newly downloaded blob.
             self.put(sha, data)
+        elif self.require_cached:
+            # The cold reproof reserved no reacquisition for verified blobs.
+            raise AcquisitionError("cold retained reproof lost a verified snapshot blob")
         return data
+
+    def put_snapshot_blob(self, sha: str, data: bytes, *, optional: bool) -> None:
+        if optional and sha not in self.contents:
+            if self.size + len(data) > MAX_CACHE_BYTES:
+                verify_snapshot_blob(sha, data)
+                return
+            self.put(sha, data)
+            self._optional_bodies.add(sha)
+            return
+        if not optional:
+            while (
+                sha not in self.contents
+                and self.size + len(data) > MAX_CACHE_BYTES
+                and self._optional_bodies
+            ):
+                self.size -= len(self.contents.pop(self._optional_bodies.pop()))
+            self.keep_required(sha)
+        self.put(sha, data)
+
+    def keep_required(self, sha: str) -> None:
+        """A blob shared with a required input retains its original cache priority."""
+        self._optional_bodies.discard(sha)
 
     def clear(self) -> None:
         self.contents.clear()
         self.size = 0
         self._inventories.clear()
+        self._optional_bodies.clear()
 
 
 def _revision(value: str) -> None:
@@ -286,6 +316,38 @@ def changed_paths(base: str, tested: str, read_json: ReadJSON) -> tuple[str, ...
     return tuple(sorted(paths))
 
 
+def snapshot_inventory(
+    tree: dict[str, Any], repository: str | None
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    extra = (
+        (INVENTORY, PODMAN_NATIVE_PINS) if repository == PODMAN_LENS_REPOSITORY else (INVENTORY,)
+    )
+    if repository == PRODUCER_REPOSITORY:
+        extra += (LOCK_PATCH_PATH,)
+    return inventory_blobs(tree, extra_paths=extra), extra
+
+
+def snapshot_selection(
+    paths: Sequence[str],
+    lock_paths: Sequence[str],
+    blobs: dict[str, str],
+    extra: Sequence[str],
+    *,
+    operational: set[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    manifests = {
+        path
+        for path in paths
+        if path == "Cargo.toml" or re.fullmatch(r"crates/[^/]+/Cargo.toml", path)
+    }
+    if operational is None:
+        operational = snapshot_paths(paths)
+    operational.update(snapshot_paths(list(blobs)))
+    operational.update(path for path in extra if path in blobs)
+    selected = {_path(path) for path in lock_paths} | manifests | {"Cargo.toml"} | operational
+    return operational, selected
+
+
 def materialize(
     head: str,
     destination: Path,
@@ -301,25 +363,41 @@ def materialize(
     """Read bounded regular metadata at one exact revision; never execute its bytes."""
     _revision(head)
     validated = tuple(_path(path) for path in paths)
-    manifests = {
-        path
-        for path in validated
-        if path == "Cargo.toml" or re.fullmatch(r"crates/[^/]+/Cargo.toml", path)
-    }
     operational = snapshot_paths(validated)
     # Always acquire the canonical inventory, including unchanged rows. The full
     # tree shares the caller's existing run-wide request/deadline budget.
-    extra = (
-        (INVENTORY, PODMAN_NATIVE_PINS) if repository == PODMAN_LENS_REPOSITORY else (INVENTORY,)
+    optional_locks = (
+        set(lock_paths) - {"Cargo.lock"} if isinstance(cache, HistoricalSnapshotCache) else set()
     )
-    if repository == PRODUCER_REPOSITORY:
-        extra += (LOCK_PATCH_PATH,)
     tree = read_json(f"git/trees/{head}?recursive=1")
-    blobs = inventory_blobs(tree, extra_paths=extra)
+    blobs, extra = snapshot_inventory(tree, repository)
     if isinstance(cache, HistoricalSnapshotCache):
+        # Locks already belong to the separate, fixed dependency inputs. Do not
+        # count them against the existing operational inventory file bound.
+        lock_rows = [row for row in tree["tree"] if row["path"] in optional_locks]
+        blobs.update(
+            inventory_blobs(
+                {"truncated": False, "tree": lock_rows}, extra_paths=tuple(optional_locks)
+            )
+        )
+        parents = {
+            str(parent)
+            for path in optional_locks & blobs.keys()
+            for parent in Path(path).parents
+            if parent != Path(".")
+        }
+        seen = set()
+        for row in tree["tree"]:
+            if row["path"] in parents:
+                if row["path"] in seen or (row.get("mode"), row.get("type")) != ("040000", "tree"):
+                    raise AcquisitionError("historical optional lock has an unsafe parent")
+                seen.add(row["path"])
+        if seen != parents:
+            raise AcquisitionError("historical optional lock lacks its parent tree")
         cache.verify_inventory(head, tree, blobs)
-    operational.update(snapshot_paths(list(blobs)))
-    operational.update(path for path in extra if path in blobs)
+    operational, selected = snapshot_selection(
+        validated, lock_paths, blobs, extra, operational=operational
+    )
     pending: dict[str, bytes] = {}
     total = 0
     if (
@@ -329,7 +407,6 @@ def materialize(
         and read_regular_file(LOCK_PATCH_PATH, head) is not None
     ):
         raise AcquisitionError("private tool lock patch read contradicts its absence from the tree")
-    selected = {_path(path) for path in lock_paths} | manifests | {"Cargo.toml"} | operational
     for path in sorted(selected):
         sha = blobs.get(path)
         if path in operational and sha is None:
@@ -343,10 +420,20 @@ def materialize(
                         "owned operational blob is missing from its exact snapshot"
                     )
                 continue
+            if path in optional_locks and sha is None:
+                raise AcquisitionError(
+                    "historical optional lock contradicts its absence from the tree"
+                )
             if not isinstance(data, bytes) or len(data) > MAX_FILE_BYTES:
                 raise AcquisitionError("candidate metadata file is not a bounded regular file")
             if sha is not None:
-                cache.put(sha, data)
+                if isinstance(cache, HistoricalSnapshotCache):
+                    cache.put_snapshot_blob(sha, data, optional=path in optional_locks)
+                else:
+                    cache.put(sha, data)
+        elif isinstance(cache, HistoricalSnapshotCache) and path not in optional_locks:
+            assert sha is not None
+            cache.keep_required(sha)
         total += len(data)
         if total > max_bytes:
             raise AcquisitionError("candidate dependency snapshot exceeds its size budget")

@@ -11,8 +11,9 @@ from asyncio import current_task
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from hmac import compare_digest, digest
 from pathlib import Path
 from threading import Lock, get_ident
 from typing import TYPE_CHECKING, Never, Protocol
@@ -60,6 +61,51 @@ class BridgePorts:
     covers_senders: Callable[
         [ledger.RunScope, tuple[ledger.Writer, str] | None, RequestMeter], bool
     ]
+
+
+@dataclass(frozen=True)
+class ApprovedOrdinaryTransport:
+    """Independent owner appointment for a dedicated stock transport invocation.
+
+    The owner must use its own approved client, receiver and adapters and
+    exclude other work and out-of-band I/O in this process. This accessor is
+    local and performs no I/O. The challenge only binds its current reply.
+    """
+
+    challenge: str
+    execution: LocalExecution
+    principal: Principal
+    api: core.GitHub
+    receiver: recovery.ServiceContext
+    provider: subject.ScopedSubjectController
+    ports: BridgePorts
+    implementation: str
+
+
+@dataclass(frozen=True, slots=True)
+class OrdinaryBlobReader:
+    """The protected owner's pre-service appointment for exactly one read client."""
+
+    execution: LocalExecution
+    principal: Principal
+    api: core.GitHub = field(repr=False)
+    _key: bytes = field(repr=False)
+    _credential: bytes = field(repr=False)
+
+    @classmethod
+    def for_client(cls, execution: LocalExecution, api: core.GitHub, /) -> OrdinaryBlobReader:
+        key = secrets.token_bytes(32)
+        return cls(
+            execution, execution.principal, api, key, digest(key, api.token.encode(), "sha256")
+        )
+
+    def matches(self, execution: LocalExecution, api: core.GitHub, /) -> bool:
+        return (
+            self.execution is execution
+            and self.principal is execution.principal
+            and self.api is api
+            and compare_digest(digest(self._key, api.token.encode(), "sha256"), self._credential)
+        )
 
 
 @dataclass(frozen=True)
@@ -308,13 +354,16 @@ class _LiveHost:
 
         appointed = self._appointed
         window = core._RETAINED_RETRY_WINDOW.get()
+        blobs = core._ORDINARY_BLOB_VISIT.get()
         receiver = appointed.receiver()
         require(
             window is not None and receiver is not None,
             "local execution requires its live receiver and precharged transport window",
         )
         assert window is not None and receiver is not None
-        appointed.execution.cutoff(self._initiation, witness, receiver, self._meter, window.client)
+        appointed.execution.cutoff(
+            self._initiation, witness, receiver, self._meter, window.client, blobs=blobs
+        )
         appointed.execution.take_sink(appointed.receiver())
 
     def close_writer(self, scope: ledger.RunScope) -> None:
@@ -343,6 +392,8 @@ class ScopedLocalHostBridge:
         issue_deadline: float,
         allow_cold_retained: bool = False,
         approve_cold_retained: Callable[[ColdRetainedVisit], bool] | None = None,
+        allow_bounded_ordinary: bool = False,
+        allow_immutable_blob_batches: bool = False,
     ) -> None:
         require(
             type(issue_deadline) is float
@@ -356,7 +407,22 @@ class ScopedLocalHostBridge:
         )
         self._issue_deadline = issue_deadline
         self._auth = ports.authenticate
+        require(
+            type(limits) is ledger.Limits and limits != subject.BOUNDED_ORDINARY_LIMITS,
+            "bounded ordinary limits cannot be installed directly",
+        )
         self._bounds, self._limits = bounds, limits
+        require(
+            not allow_bounded_ordinary or self.ordinary_only,
+            "bounded ordinary pricing requires the existing ordinary controller",
+        )
+        self._bounded_ordinary = allow_bounded_ordinary is True
+        require(
+            not allow_immutable_blob_batches or self._bounded_ordinary,
+            "immutable blob batches require bounded ordinary pricing",
+        )
+        self._immutable_blob_batches = allow_immutable_blob_batches is True
+        self._ports = ports
         self._entry = bounds.selection_authority + bounds.scoped.live_write
         setup = self._entry + bounds.scoped.admission
         self._quote = subject.ScopedAdmissionQuote(
@@ -381,6 +447,7 @@ class ScopedLocalHostBridge:
         self._lock = Lock()
         self._request: _RequestedSelection | None = None
         self._selection_started = False
+        self._blob_visit_started = False
         self._local_selected = False
         self._appointed: _AppointedExecution | None = None
         self.owner = local.open_scoped_lifetime(
@@ -447,19 +514,232 @@ class ScopedLocalHostBridge:
     def ordinary_only(self) -> bool:
         return type(self._limits) is ledger.Limits and self._limits == subject.ORDINARY_LIMITS
 
+    @property
+    def bounded_ordinary(self) -> bool:
+        appointed = self._appointed
+        return (
+            self._bounded_ordinary
+            and appointed is not None
+            and appointed.execution.supports_stock_transport()
+        )
+
+    @contextmanager
+    def ordinary_blob_visit(self, api: core.GitHub, /) -> Generator[None]:
+        """Appoint read-only acquisition for the protected caller's exact client."""
+        from . import admission_job, fresh_binding
+        from . import eligibility as core
+
+        active = core._ORDINARY_BLOB_VISIT.get()
+        if active is not None:
+            active.invalidate()
+            raise recovery.RecoveryRefused("immutable blob visit cannot be nested")
+        appointed = self._appointed
+        require(
+            self._immutable_blob_batches
+            and self.bounded_ordinary
+            and appointed is not None
+            and type(api) is core.GitHub
+            and api.repository == core.PRODUCER_REPOSITORY,
+            "immutable blobs lack the protected ordinary transport appointment",
+        )
+        assert appointed is not None
+        execution = appointed.execution
+        principal = execution.principal
+        scope, writer = principal.scope, principal.scope.proposer.scope
+        edge = scope.boundary
+        numeric = fresh_binding.IDENTITIES[core.PRODUCER_REPOSITORY][0]
+        require(
+            execution.uses(self._auth, self.owner)
+            and scope.retained is None
+            and scope.deadline == self.issue_deadline
+            and edge.minimum == self.minimum
+            and edge.generation == self._generation
+            and edge.branch == "main"
+            and writer.repository == api.repository
+            and writer.repository_id == numeric
+            and writer.workflow == core.WORKFLOW_PATH
+            and writer.workflow_id == admission_job.LISTENER_ID
+            and writer.attempt == 1,
+            "immutable blobs differ from the protected ordinary scope",
+        )
+        require(self._lock.acquire(blocking=False), "scoped bridge selection is busy")
+        try:
+            require(
+                not self._selection_started and not self._blob_visit_started,
+                "immutable blob visit was already appointed",
+            )
+            self._blob_visit_started = True
+        finally:
+            self._lock.release()
+        # The owner chooses from its pre-service appointment without seeing the proposed client.
+        try:
+            reader = execution.ordinary_blob_reader()
+        except ledger.Refused as error:
+            raise recovery.RecoveryRefused(
+                "immutable blob reader appointment is unavailable"
+            ) from error
+        owner = _visit_owner()
+
+        def require_binding() -> None:
+            if (
+                _visit_owner() != owner
+                or self._appointed is not appointed
+                or execution.principal is not principal
+                or not execution.uses(self._auth, self.owner)
+                or api.repository != writer.repository
+                or datetime.now(UTC) >= scope.expires
+                or not reader.matches(execution, api)
+            ):
+                raise recovery.RecoveryRefused("immutable blobs lost the protected ordinary owner")
+
+        def require_owner() -> None:
+            try:
+                execution.ordinary_blob_reader(expected=reader)
+            except ledger.Refused as error:
+                raise recovery.RecoveryRefused("immutable blob owner is unavailable") from error
+
+        original = edge.original
+        batches = core._OrdinaryBlobBatches(
+            api,
+            self,
+            numeric,
+            (
+                writer.run,
+                writer.attempt,
+                writer.workflow_id,
+                writer.caller_sha,
+                writer.implementation,
+            ),
+            core.Candidate(
+                original.base,
+                original.tested,
+                original.pr,
+                original.source,
+                "renovate[bot]",
+                "Bot",
+                "pull_request",
+            ),
+            (edge.original_run, edge.original_attempt),
+            min(
+                scope.deadline,
+                time.monotonic() + (scope.expires - datetime.now(UTC)).total_seconds(),
+            ),
+            require_binding,
+            require_owner,
+            reader,
+        )
+        with core._ordinary_blob_visit(batches):
+            yield
+
+    def require_ordinary_transport(
+        self,
+        api: core.GitHub,
+        receiver: recovery.ServiceContext,
+        provider: subject.ScopedSubjectController,
+        implementation: str,
+    ) -> LocalExecution:
+        appointed = self._appointed
+        require(
+            self.bounded_ordinary
+            and appointed is not None
+            and appointed.execution.uses(self._auth, self.owner)
+            and appointed.receiver() is receiver,
+            "bounded ordinary transport lacks the protected local appointment",
+        )
+        assert appointed is not None
+        execution = appointed.execution
+        principal = execution.principal
+        scope = principal.scope
+        require(
+            scope.retained is None
+            and scope.proposer.scope.implementation == implementation
+            and scope.boundary.minimum == self.minimum
+            and scope.boundary.generation == self._generation
+            and scope.deadline == self.issue_deadline,
+            "bounded ordinary transport differs from the protected owner scope",
+        )
+        settlement = retry_selection.require_subject_settlement(
+            receiver, scope.boundary, scope.proposer.scope
+        )
+        challenge = secrets.token_hex(32)
+        approved = execution.approve_stock_transport(challenge)
+        require(
+            type(approved) is ApprovedOrdinaryTransport
+            and approved.challenge == challenge
+            and approved.execution is execution
+            and approved.principal is principal
+            and execution.principal is principal
+            and execution.uses(self._auth, self.owner)
+            and appointed.receiver() is receiver
+            and approved.api is api
+            and approved.receiver is receiver
+            and approved.provider is provider
+            and approved.ports is self._ports
+            and approved.implementation == implementation,
+            "bounded ordinary transport lacks exact independent owner approval",
+        )
+        retry_selection.require_subject_settlement(
+            receiver, scope.boundary, scope.proposer.scope, prior=settlement
+        )
+        return execution
+
     def require_priced_route(self, route: ledger.Route) -> None:
         if self.ordinary_only:
             require(
                 route is ledger.Route.ORDINARY, "ordinary reservation cannot price a retained route"
             )
+        elif route is ledger.Route.ORDINARY:
+            require(
+                self._limits.before_claim.requests >= subject.ORDINARY_LIMITS.before_claim.requests
+                and self._limits.before_reproof.requests - self._limits.before_confirmation.requests
+                >= subject._ORDINARY_FINAL_REQUESTS,
+                "generic ordinary reservation requires full price",
+            )
+
+    def _require_stock_price(self, grant: subject.ScopedSubjectGrant, proof: RouteProof) -> None:
+        from .scoped_retry import _STOCK_ORDINARY, _OrdinaryProof
+
+        visit = _STOCK_ORDINARY.get()
+        appointed = self._appointed
+        require(
+            self.bounded_ordinary
+            and appointed is not None
+            and visit is not None
+            and visit.approved
+            and visit.execution is appointed.execution
+            and visit.scoped.selection._bridge is self
+            and type(visit.proof) is _OrdinaryProof
+            and visit.proof.grant is grant
+            and visit.initial is proof
+            and appointed.execution.scope.proposer == grant.writer
+            and appointed.execution.invocation == grant.invocation
+            and appointed.execution.uses(self._auth, self.owner)
+            and appointed.receiver() is visit.receiver,
+            "bounded ordinary price lacks this independently approved stock proof",
+        )
+        assert visit is not None and appointed is not None
+        appointed.execution.require_current()
+        visit.require_reader()
 
     def admission_quote(
         self, grant: subject.ScopedSubjectGrant, proof: RouteProof
     ) -> subject.ScopedAdmissionQuote:
         self.require_priced_route(grant.route)
         if self.ordinary_only:
-            subject._require_ordinary_admission(self, grant, proof)
+            visit = subject._require_ordinary_admission(self, grant, proof)
             subject._check_route(grant, proof)
+            if visit.limits == subject.BOUNDED_ORDINARY_LIMITS:
+                self._require_stock_price(grant, proof)
+            require(
+                visit.limits == self._limits
+                or (
+                    self.bounded_ordinary
+                    and visit.limits == subject.BOUNDED_ORDINARY_LIMITS
+                    and visit.revalidate is not None
+                ),
+                "ordinary bridge received a different quote profile",
+            )
+            return subject.ScopedAdmissionQuote(self._quote.setup, visit.limits.before_claim)
         return self._quote
 
     @contextmanager
@@ -715,6 +995,11 @@ class ScopedLocalHostBridge:
             self._cold_scope.get() is None,
             "full scoped host requires leaving cold retained pricing",
         )
+        if self.ordinary_only:
+            require(type(grant) is subject.ScopedSubjectGrant, "scoped bridge lacks an exact grant")
+            self.require_priced_route(grant.route)
+            visit = subject._require_ordinary_admission(self, grant, proof)
+            return self._host(grant, proof, deadline, meter, visit.limits, visit.revalidate)
         return self._host(grant, proof, deadline, meter, self._limits, None)
 
     def _host(
@@ -729,7 +1014,22 @@ class ScopedLocalHostBridge:
         require(type(grant) is subject.ScopedSubjectGrant, "scoped bridge lacks an exact grant")
         self.require_priced_route(grant.route)
         if self.ordinary_only:
-            subject._require_ordinary_admission(self, grant, proof, meter=meter)
+            visit = subject._require_ordinary_admission(self, grant, proof, meter=meter)
+            if limits == subject.BOUNDED_ORDINARY_LIMITS:
+                self._require_stock_price(grant, proof)
+            require(
+                visit.limits == limits
+                and visit.revalidate is revalidate_price
+                and (
+                    limits == self._limits
+                    or (
+                        self.bounded_ordinary
+                        and limits == subject.BOUNDED_ORDINARY_LIMITS
+                        and revalidate_price is not None
+                    )
+                ),
+                "ordinary host differs from its quoted profile",
+            )
         subject._check_route(grant, proof)
         require(
             type(deadline) is float
@@ -995,6 +1295,20 @@ class ExecutionOwner(Protocol):
     ) -> Reply: ...
 
 
+class StockTransportOwner(ExecutionOwner, Protocol):
+    """Optional independent appointment evidence for the dedicated stock transport."""
+
+    def approve_stock_transport(
+        self, execution: LocalExecution, challenge: str, /
+    ) -> ApprovedOrdinaryTransport | None:
+        """Independently attest the exact dedicated host, transport and adapters."""
+        ...
+
+    def ordinary_blob_reader(self, execution: LocalExecution, /) -> OrdinaryBlobReader | None:
+        """Return the pre-established reader. This and require_current perform no I/O."""
+        ...
+
+
 @dataclass(frozen=True)
 class ExecutionPorts:
     """Only trusted host code may bind these handles from the same stock bridge."""
@@ -1042,7 +1356,10 @@ class LocalExecution:
         self._first: ledger.VerifiedClaim | None = None
         self._final: ledger.VerifiedClaim | None = None
         self._cutoff: local._Initiation | None = None
+        self._cutoff_blobs: core._OrdinaryBlobBatches | None = None
+        self._cutoff_reader: OrdinaryBlobReader | None = None
         self._window: core._RetryPostWindow | None = None
+        self._consumed_stock_window: core._RetryPostWindow | None = None
 
     @property
     def owner(self) -> ExecutionOwner:
@@ -1118,6 +1435,72 @@ class LocalExecution:
     def require_current(self) -> None:
         with self._operation():
             self._current()
+
+    def _stock_approval(
+        self,
+    ) -> Callable[[LocalExecution, str], ApprovedOrdinaryTransport | None] | None:
+        approval = getattr(self.owner, "approve_stock_transport", None)
+        return approval if callable(approval) else None
+
+    def supports_stock_transport(self) -> bool:
+        return self._stock_approval() is not None
+
+    def ordinary_blob_reader(
+        self, *, expected: OrdinaryBlobReader | None = None
+    ) -> OrdinaryBlobReader:
+        with self._operation():
+            self._current()
+            reader = self._read_ordinary_blob_reader(expected)
+            self._current()
+            return reader
+
+    def _read_ordinary_blob_reader(self, expected: OrdinaryBlobReader | None) -> OrdinaryBlobReader:
+        read = getattr(self.owner, "ordinary_blob_reader", None)
+        require(callable(read), "local owner has no protected immutable reader appointment")
+        assert callable(read)
+        reader = read(self)
+        require(
+            type(reader) is OrdinaryBlobReader
+            and reader.execution is self
+            and reader.principal is self.principal
+            and (expected is None or reader is expected),
+            "local owner did not retain the exact immutable reader appointment",
+        )
+        assert type(reader) is OrdinaryBlobReader
+        return reader
+
+    def approve_stock_transport(self, challenge: str) -> ApprovedOrdinaryTransport | None:
+        with self._operation():
+            self._current()
+            approve = self._stock_approval()
+            require(approve is not None, "local owner has no stock transport approval capability")
+            assert approve is not None
+            approved = approve(self, challenge)
+            self._current()
+            return approved
+
+    def consumed_stock_cutoff(
+        self,
+        window: core._RetryPostWindow,
+        proof: RouteProof,
+        receiver: recovery.ServiceContext,
+        blobs: core._OrdinaryBlobBatches | None,
+    ) -> bool:
+        """Read the exact consumed sink. The caller still owns the transport deadline."""
+        visit, cutoff = self._visit, self._cutoff
+        return (
+            self._consumed
+            and self._consumed_stock_window is window is self._window
+            and self._cutoff_blobs is blobs
+            and (blobs is None or self._cutoff_reader is blobs.reader)
+            and visit is not None
+            and visit.receiver is receiver is self._receiver
+            and cutoff is not None
+            and cutoff is self._decision
+            and cutoff.consumed is True
+            and cutoff.selection is visit.selection
+            and cutoff.selection.proof == proof
+        )
 
     def uses(self, read: AuthenticateSelection, lifetime: local.ScopedLifetime, /) -> bool:
         ports = self._ports
@@ -1303,6 +1686,8 @@ class LocalExecution:
         receiver: recovery.ServiceContext,
         meter: RequestMeter,
         api: core.GitHub,
+        *,
+        blobs: core._OrdinaryBlobBatches | None = None,
     ) -> None:
         from . import eligibility as core
 
@@ -1331,6 +1716,17 @@ class LocalExecution:
                 "local execution requires the exact precharged transport window",
             )
             assert window is not None
+            reader: OrdinaryBlobReader | None = None
+            if blobs is not None:
+                blobs.require_consumer_scope(api)
+                appointed_reader = blobs.reader
+                require(
+                    type(appointed_reader) is OrdinaryBlobReader
+                    and appointed_reader.matches(self, api),
+                    "cutoff differs from the immutable reader",
+                )
+                assert type(appointed_reader) is OrdinaryBlobReader
+                reader = appointed_reader
             self._check_transport(window)
             ports.lifetime.consume_initiation(decision, witness, meter)
             self._check(witness.admission, receiver)
@@ -1340,6 +1736,7 @@ class LocalExecution:
                 "local execution lacks the stock ordered cutoff",
             )
             self._cutoff = decision
+            self._cutoff_blobs, self._cutoff_reader = blobs, reader
             self._window = window
 
     @staticmethod
@@ -1377,4 +1774,23 @@ class LocalExecution:
                 and cutoff.selection is self.selected,
                 "local inert sink lacks the ordered cutoff",
             )
+            blobs, reader = self._cutoff_blobs, self._cutoff_reader
+            if blobs is not None:
+                try:
+                    require(
+                        reader is not None and blobs.reader is reader,
+                        "cutoff differs from the immutable reader",
+                    )
+                    assert reader is not None
+                    blobs.require_consumer_scope(window.client)
+                    # This is the last owner lookup. The accepted reader is
+                    # linearized with the one-use sink before send commitment.
+                    self._read_ordinary_blob_reader(reader)
+                    require(not self._consumed, "local execution is fenced")
+                    blobs.require_consumer_scope(window.client)
+                    self._check_transport(window)
+                except BaseException:
+                    blobs.invalidate()
+                    raise
+            self._consumed_stock_window = window
             self.fence()

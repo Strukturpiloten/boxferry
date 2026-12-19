@@ -41,7 +41,7 @@ from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from threading import Lock
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -101,6 +101,13 @@ LOCK_PATHS = (
     "uv.lock",
     "automation/uv.lock",
 )
+_OPTIONAL_LOCK_PATHS = frozenset(LOCK_PATHS) - {"Cargo.lock"}
+_OPTIONAL_LOCK_TREE_PATHS = _OPTIONAL_LOCK_PATHS | {
+    str(parent)
+    for path in _OPTIONAL_LOCK_PATHS
+    for parent in Path(path).parents
+    if parent != Path(".")
+}
 MAX_API_SOCKET_SECONDS = 20
 RECEIPT_SERVICE_REQUESTS = 32
 RECEIPT_SERVICE_SECONDS = 40
@@ -616,6 +623,194 @@ class _OrdinaryAncestry:
 
 
 @dataclass
+class _OrdinaryBlobBatches:
+    """Metered immutable reads permitted by one protected ordinary appointment."""
+
+    api: GitHub
+    bridge: object
+    repository_id: int
+    writer: tuple[int, int, int, str, str]
+    original: Candidate
+    original_attempt: tuple[int, int]
+    deadline: float
+    require_binding: Callable[[], None]
+    require_owner: Callable[[], None]
+    reader: object
+    token: Token[_OrdinaryBlobBatches | None] | None = None
+    request: dict[str, Any] | None = None
+    attempted: int = 0
+    failed: bool = False
+    started: bool = False
+    startup_taken: bool = False
+    consumer: _OrdinaryObjects | None = None
+    expected: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
+    bodies: dict[tuple[str, str, str], bytes] = field(default_factory=dict)
+    body_bytes: int = 0
+    writer_catalogs: dict[str, str] = field(default_factory=dict)
+    writer_contracts: dict[str, str] = field(default_factory=dict)
+    receipt_bases: dict[tuple[str, str], bool] = field(default_factory=dict)
+
+    def clear_bodies(self) -> None:
+        self.bodies.clear()
+        self.body_bytes = 0
+
+    def invalidate(self) -> None:
+        self.failed = True
+        self.clear_bodies()
+        self.writer_catalogs.clear()
+        self.writer_contracts.clear()
+        self.receipt_bases.clear()
+
+    def require_scope(self, api: GitHub) -> None:
+        valid = False
+        try:
+            token = self.token
+            if (
+                self.failed
+                or token is None
+                or api is not self.api
+                or _ORDINARY_BLOB_VISIT.get() is not self
+            ):
+                raise EligibilityError("immutable blobs are outside their appointed visit")
+            try:
+                _ORDINARY_BLOB_VISIT.reset(token)
+            except ValueError as error:
+                raise EligibilityError("immutable blob visit cannot be copied") from error
+            self.token = _ORDINARY_BLOB_VISIT.set(self)
+            if time.monotonic() >= self.deadline:
+                raise ProofDeadline("ordinary immutable blob visit expired")
+            self.require_binding()
+            valid = True
+        finally:
+            if not valid:
+                self.invalidate()
+
+    def require_current(self, api: GitHub) -> None:
+        self.require_scope(api)
+        try:
+            self.require_owner()
+        except BaseException:
+            self.invalidate()
+            raise
+        self.require_scope(api)
+
+    def require_consumer(self, api: GitHub) -> None:
+        self.require_current(api)
+        self._check_consumer(api)
+
+    def require_consumer_scope(self, api: GitHub) -> None:
+        self.require_scope(api)
+        self._check_consumer(api)
+
+    def _check_consumer(self, api: GitHub) -> None:
+        if (
+            self.consumer is None
+            or self.consumer is not api._ordinary_objects
+            or api._writer_contracts is not self.writer_contracts
+            or api._writer_catalogs is not self.writer_catalogs
+            or api._admission_receipt_bases is not self.receipt_bases
+        ):
+            self.invalidate()
+            raise EligibilityError("immutable blobs lack their protected consumer")
+
+    def check_use_deadlines(self, api: GitHub) -> None:
+        try:
+            api.check_scheduled_work()
+            api.check_deadline()
+        except (ScheduledBudgetDeferred, ProofDeadline):
+            self.invalidate()
+            raise
+
+
+_ORDINARY_BLOB_VISIT: ContextVar[_OrdinaryBlobBatches | None] = ContextVar(
+    "ordinary_blob_visit", default=None
+)
+
+
+@contextmanager
+def _ordinary_blob_visit(batches: _OrdinaryBlobBatches) -> Generator[None]:
+    active = _ORDINARY_BLOB_VISIT.get()
+    if active is not None or batches.started or batches.token is not None:
+        if active is not None:
+            active.invalidate()
+        batches.invalidate()
+        raise EligibilityError("immutable blob visit cannot be reused or nested")
+    batches.token = _ORDINARY_BLOB_VISIT.set(batches)
+    try:
+        batches.require_current(batches.api)
+        yield
+    finally:
+        batches.invalidate()
+        token, batches.token = batches.token, None
+        assert token is not None
+        _ORDINARY_BLOB_VISIT.reset(token)
+
+
+def _start_ordinary_blob_batches(
+    api: GitHub,
+    repository: dict[str, Any],
+    current: dict[str, Any],
+    implementation: str,
+    branch: str,
+    *,
+    scoped: bool,
+) -> _OrdinaryBlobBatches | None:
+    batches = _ORDINARY_BLOB_VISIT.get()
+    if batches is None:
+        return None
+    run_repo = current.get("repository")
+    head_repo = current.get("head_repository")
+    if (
+        batches.failed
+        or batches.api is not api
+        or batches.started
+        or not scoped
+        or api.repository != PRODUCER_REPOSITORY
+        or branch != "main"
+        or current.get("event") != "schedule"
+        or repository.get("full_name") != api.repository
+        or type(repository.get("id")) is not int
+        or repository["id"] != batches.repository_id
+        or not isinstance(run_repo, dict)
+        or run_repo.get("full_name") != api.repository
+        or type(run_repo.get("id")) is not int
+        or run_repo["id"] != batches.repository_id
+        or not isinstance(head_repo, dict)
+        or head_repo.get("full_name") != api.repository
+        or type(head_repo.get("id")) is not int
+        or head_repo["id"] != batches.repository_id
+        or type(current.get("id")) is not int
+        or type(current.get("workflow_id")) is not int
+        or current.get("run_attempt") != 1
+        or current.get("status") != "in_progress"
+        or "conclusion" not in current
+        or current["conclusion"] is not None
+        or (
+            current["id"],
+            current["run_attempt"],
+            current["workflow_id"],
+            current["head_sha"],
+            implementation,
+        )
+        != batches.writer
+    ):
+        batches.invalidate()
+        raise EligibilityError("immutable blobs lack the exact live ordinary service identity")
+    batches.started = True
+    return batches
+
+
+def _take_startup_blob_batches(api: GitHub) -> _OrdinaryBlobBatches | None:
+    batches = _ORDINARY_BLOB_VISIT.get()
+    if batches is not None:
+        batches.require_current(api)
+        if not batches.started or batches.startup_taken or batches.failed:
+            raise EligibilityError("immutable blobs lack an unused startup closure")
+        batches.startup_taken = True
+    return batches
+
+
+@dataclass
 class _OrdinaryObjects:
     """Bounded positive Git objects scoped to one selected producer visit."""
 
@@ -628,10 +823,59 @@ class _OrdinaryObjects:
     selected_original: Candidate | None = None
     verified_scoped_reader: str | None = None
     ancestry: _OrdinaryAncestry | None = None
+    blob_batches: _OrdinaryBlobBatches | None = None
+    recheck_tree: str | None = None
+
+    @property
+    def batch_bodies(self) -> dict[tuple[str, str, str], bytes]:
+        assert self.blob_batches is not None
+        return self.blob_batches.bodies
 
 
 @contextmanager
-def _ordinary_immutable_scope(api: GitHub, enabled: bool) -> Generator[None]:
+def _ordinary_blob_consumer(api: GitHub, objects: _OrdinaryObjects | None) -> Generator[None]:
+    if objects is None:
+        yield
+        return
+    batches = objects.blob_batches
+    assert batches is not None
+    batches.require_current(api)
+    if batches.consumer is not None:
+        batches.invalidate()
+        raise EligibilityError("immutable blob consumers cannot be nested")
+    previous = api._ordinary_objects
+    memos = api._writer_contracts, api._writer_catalogs, api._admission_receipt_bases
+    api._writer_contracts = batches.writer_contracts
+    api._writer_catalogs = batches.writer_catalogs
+    api._admission_receipt_bases = batches.receipt_bases
+    api._ordinary_objects = batches.consumer = objects
+    try:
+        yield
+    finally:
+        batches.consumer = None
+        api._ordinary_objects = previous
+        api._writer_contracts, api._writer_catalogs, api._admission_receipt_bases = memos
+
+
+def _require_blob_memo_scope(api: GitHub) -> None:
+    objects = api._ordinary_objects
+    if objects is not None and objects.blob_batches is not None:
+        objects.blob_batches.require_consumer(api)
+        objects.blob_batches.check_use_deadlines(api)
+
+
+@contextmanager
+def _ordinary_immutable_scope(
+    api: GitHub, enabled: bool, *, blob_batches: _OrdinaryBlobBatches | None = None
+) -> Generator[None]:
+    if blob_batches is not None:
+        try:
+            with _ordinary_blob_consumer(api, _OrdinaryObjects(blob_batches=blob_batches)):
+                yield
+        finally:
+            blob_batches.clear_bodies()
+            blob_batches.expected.clear()
+        return
     previous = api._ordinary_objects
     api._ordinary_objects = _OrdinaryObjects() if enabled else None
     try:
@@ -669,6 +913,22 @@ class _RetainedObjects:
     bodies: dict[tuple[str, str, str, str], bytes] = field(default_factory=dict)
     effect_floors: dict[tuple[str, str], datetime] = field(default_factory=dict)
     body_bytes: int = 0
+    # Only the appointed P/O/H keys are installed by historical_snapshots.
+    optional_rows: dict[tuple[str, str], dict[str, tuple[str, str] | None] | None] = field(
+        default_factory=dict
+    )
+    optional_recheck: set[tuple[str, str]] = field(default_factory=set)
+
+    def observe_optional_rows(
+        self, key: tuple[str, str], entry: Callable[[str], tuple[str, str] | None]
+    ) -> None:
+        if key in self.optional_rows:
+            rows = {path: entry(path) for path in _OPTIONAL_LOCK_TREE_PATHS}
+            prior = self.optional_rows[key]
+            if prior is not None and prior != rows:
+                raise EligibilityError("retained optional lock graph changed at the same revision")
+            self.optional_rows[key] = rows
+            self.optional_recheck.discard(key)
 
 
 @contextmanager
@@ -687,9 +947,12 @@ def _refresh_retained_immutable_inventory(api: GitHub) -> None:
     if cache is not None:
         cache.recheck = set(cache.trees)
         cache.entries.clear()
+        cache.optional_recheck = set(cache.optional_rows)
 
 
-def immutable_tree(api: GitHub, head: str, *, canonical: bool = False) -> dict[str, Any]:
+def immutable_tree(
+    api: GitHub, head: str, *, canonical: bool = False, fresh: bool = False
+) -> dict[str, Any]:
     """Retain a complete exact tree while leaving interpretation to each consumer."""
     if api._retained_objects is not None:
         return _retained_immutable_tree(api, head)
@@ -701,7 +964,7 @@ def immutable_tree(api: GitHub, head: str, *, canonical: bool = False) -> dict[s
         api.check_scheduled_work()
         api.check_deadline()
         cached = cache.trees.get((repository, head))
-        if cached is not None:
+        if cached is not None and not fresh and cache.recheck_tree != head:
             result = deepcopy(cached)
             api.check_scheduled_work()
             api.check_deadline()
@@ -742,12 +1005,185 @@ def immutable_tree(api: GitHub, head: str, *, canonical: bool = False) -> dict[s
     result = {"truncated": False, "tree": normalized}
     api.check_scheduled_work()
     api.check_deadline()
+    prior = cache.trees.get((repository, head))
+    if cache.recheck_tree == head or prior is not None:
+        if prior is None or entries != {
+            row["path"]: (row["mode"], row["sha"]) for row in prior["tree"]
+        }:
+            if cache.blob_batches is not None:
+                cache.blob_batches.invalidate()
+            raise EligibilityError("tested immutable Git tree changed during ordinary proof")
+        cache.recheck_tree = None
+        return result
     if len(cache.trees) < 8 and len(cache.entries) + len(entries) <= 30_000:
         cache.trees[(repository, head)] = deepcopy(result)
         cache.entries.update(
             ((repository, head, path), identity) for path, identity in entries.items()
         )
     return result
+
+
+def _prefetch_ordinary_blobs(api: GitHub, slots: set[tuple[str, str]]) -> None:
+    """Hydrate a bounded positive working set from exact, validated Git tree entries."""
+    cache = api._ordinary_objects
+    batches = None if cache is None else cache.blob_batches
+    if batches is None or not slots:
+        return
+    from .retry_routes import scoped_proof_window
+
+    assert cache is not None
+    try:
+        with scoped_proof_window(api, batches.deadline):
+            _acquire_ordinary_blobs(api, cache, batches, slots)
+    except BaseException:
+        batches.invalidate()
+        raise
+
+
+def _acquire_ordinary_blobs(
+    api: GitHub,
+    cache: _OrdinaryObjects,
+    batches: _OrdinaryBlobBatches,
+    slots: set[tuple[str, str]],
+) -> None:
+    if batches.failed or batches.request is not None or batches.attempted >= 5:
+        raise EligibilityError("ordinary immutable blob acquisition is unavailable")
+    completed = False
+    try:
+        if (
+            api.repository != PRODUCER_REPOSITORY
+            or api._ordinary_stock is not None
+            or api._ordinary_final is not None
+            or api._retained_objects is not None
+            or len(slots) > 64
+        ):
+            raise EligibilityError("ordinary immutable blob acquisition is outside its bounds")
+        pending: dict[tuple[str, str, str], tuple[str, str]] = {}
+        for head, path in sorted(slots):
+            key = api.repository, revision(head), path
+            entry = cache.entries.get(key)
+            if entry is None or entry[0] not in {"100644", "100755"}:
+                raise EligibilityError(
+                    "ordinary immutable blob lacks a positive regular tree entry"
+                )
+            if key in batches.expected:
+                if batches.expected[key] != entry or key not in batches.bodies:
+                    raise EligibilityError("ordinary immutable blob working set changed")
+            elif key not in cache.bodies:
+                pending[key] = entry
+        if not pending:
+            completed = True
+            return
+        if len(cache.bodies) + len(batches.bodies) + len(pending) > 128:
+            raise EligibilityError("ordinary immutable blob count exceeds the visit cache")
+        owner, name = PRODUCER_REPOSITORY.split("/")
+        variables = {"owner": owner, "name": name}
+        arguments = ["$owner:String!", "$name:String!"]
+        selections = []
+        aliases = {}
+        for index, (key, entry) in enumerate(pending.items()):
+            variable, alias = f"oid{index}", f"blob{index}"
+            arguments.append(f"${variable}:GitObjectID!")
+            variables[variable] = entry[1]
+            selections.append(
+                f"{alias}:object(oid:${variable})"
+                "{__typename ... on Blob{oid byteSize isBinary isTruncated text "
+                "repository{nameWithOwner fullDatabaseId}}}"
+            )
+            aliases[alias] = key
+        request = {
+            "query": (
+                f"query ImmutableBlobs({','.join(arguments)})"
+                "{repository(owner:$owner,name:$name,followRenames:false)"
+                "{nameWithOwner fullDatabaseId " + " ".join(selections) + "}}"
+            ),
+            "variables": variables,
+        }
+        batches.require_consumer(api)
+        api.check_scheduled_work()
+        api.check_deadline()
+        batches.request = request
+        batches.attempted += 1
+        response = api.request("POST", "/graphql", request)
+        identity = {"nameWithOwner": api.repository, "fullDatabaseId": str(batches.repository_id)}
+        payload = (
+            response.get("data")
+            if isinstance(response, dict) and set(response) == {"data"}
+            else None
+        )
+        repo = (
+            payload.get("repository")
+            if isinstance(payload, dict) and set(payload) == {"repository"}
+            else None
+        )
+        if (
+            not isinstance(repo, dict)
+            or repo.keys() != identity.keys() | aliases.keys()
+            or any(repo[field] != expected for field, expected in identity.items())
+        ):
+            raise EligibilityError(
+                "ordinary immutable blob reply has incomplete repository evidence"
+            )
+        bodies = {}
+        total = cache.body_bytes + batches.body_bytes
+        for alias, key in aliases.items():
+            blob = repo[alias]
+            if (
+                not isinstance(blob, dict)
+                or set(blob)
+                != {
+                    "__typename",
+                    "oid",
+                    "byteSize",
+                    "isBinary",
+                    "isTruncated",
+                    "text",
+                    "repository",
+                }
+                or blob["__typename"] != "Blob"
+                or blob["oid"] != pending[key][1]
+                or type(blob["byteSize"]) is not int
+                or not 0 <= blob["byteSize"] <= MAX_FILE_BYTES
+                or blob["isBinary"] is not False
+                or blob["isTruncated"] is not False
+                or blob["repository"] != identity
+                or not isinstance(blob["text"], str)
+            ):
+                raise EligibilityError("ordinary immutable blob reply has invalid object evidence")
+            try:
+                content = blob["text"].encode("utf-8", errors="strict")
+            except UnicodeError as error:
+                raise EligibilityError("ordinary immutable blob is not exact UTF-8") from error
+            if len(content) != blob["byteSize"] or _git_blob_id(content) != pending[key][1]:
+                raise EligibilityError("ordinary immutable blob disagrees with tracked bytes")
+            total += len(content)
+            if total > 8 * MAX_FILE_BYTES:
+                raise EligibilityError("ordinary immutable blobs exceed the visit cache size")
+            bodies[key] = content
+        batches.require_consumer(api)
+        api.check_scheduled_work()
+        api.check_deadline()
+        if (
+            batches.failed
+            or api._ordinary_objects is not cache
+            or any(cache.entries.get(key) != entry for key, entry in pending.items())
+            or cache.bodies.keys() & bodies.keys()
+            or total != cache.body_bytes + batches.body_bytes + sum(map(len, bodies.values()))
+        ):
+            raise EligibilityError("ordinary immutable blob visit changed during acquisition")
+        batches.bodies.update(bodies)
+        batches.expected.update(pending)
+        batches.body_bytes = total - cache.body_bytes
+        completed = True
+    finally:
+        if not completed:
+            batches.invalidate()
+        batches.request = None
+
+
+def _git_blob_id(content: bytes) -> str:
+    material = f"blob {len(content)}\0".encode() + content
+    return hashlib.sha1(material, usedforsecurity=False).hexdigest()
 
 
 def _retained_immutable_tree(api: GitHub, head: str) -> dict[str, Any]:
@@ -763,6 +1199,9 @@ def _retained_immutable_tree(api: GitHub, head: str) -> dict[str, Any]:
         api.check_deadline()
         cached = cache.trees.get(tree_key)
         if cached is not None and tree_key not in cache.recheck:
+            cache.observe_optional_rows(
+                tree_key, lambda path: cache.entries.get((repository, head, path))
+            )
             result = deepcopy(cached)
             api.check_scheduled_work()
             api.check_deadline()
@@ -806,6 +1245,7 @@ def _retained_immutable_tree(api: GitHub, head: str) -> dict[str, Any]:
         raise EligibilityError("retained immutable tree changed at the same revision")
     api.check_scheduled_work()
     api.check_deadline()
+    cache.observe_optional_rows(tree_key, entries.get)
     if (cached is not None or len(cache.trees) < 8) and len(cache.entries) + len(entries) <= 30_000:
         cache.trees[tree_key] = deepcopy(result)
         cache.recheck.discard(tree_key)
@@ -848,6 +1288,205 @@ _RETAINED_RETRY_WINDOW: ContextVar[_RetryPostWindow | None] = ContextVar(
 )
 
 
+_ACTIVE_ORDINARY_FINAL: ContextVar[_OrdinaryFinalMeter | None] = ContextVar(
+    "active_ordinary_final", default=None
+)
+
+
+class _OrdinaryStock(Protocol):
+    api: GitHub
+    approved: bool
+    digests: dict[tuple[str, str, str, str, str], bytes] | None
+
+    def refuse_transport(self) -> None: ...
+    def require_send_window(self, window: _RetryPostWindow) -> None: ...
+    def commit_send(self, window: _RetryPostWindow) -> float: ...
+    def require_current(self) -> None: ...
+    def require_reader(self) -> None: ...
+    def seal_reader(self, digests: dict[tuple[str, str, str, str, str], bytes]) -> None: ...
+
+
+_STOCK_TRANSPORT_LOCK = Lock()
+_STOCK_TRANSPORT_VISIT: _OrdinaryStock | None = None
+_STOCK_TRANSPORT_IN_FLIGHT = 0
+
+
+@contextmanager
+def _exclusive_stock_transport(visit: _OrdinaryStock) -> Generator[None]:
+    global _STOCK_TRANSPORT_VISIT
+    with _STOCK_TRANSPORT_LOCK:
+        if _STOCK_TRANSPORT_VISIT is not None or _STOCK_TRANSPORT_IN_FLIGHT:
+            raise EligibilityError("bounded ordinary requires an idle dedicated stock transport")
+        _STOCK_TRANSPORT_VISIT = visit
+    try:
+        yield
+    finally:
+        with _STOCK_TRANSPORT_LOCK:
+            _STOCK_TRANSPORT_VISIT = None
+
+
+def _check_stock_transport(api: GitHub, visit: _OrdinaryStock | None) -> None:
+    if visit is not None:
+        if not visit.approved:
+            visit.refuse_transport()
+            raise EligibilityError("dedicated stock transport lacks completed owner approval")
+        if api is not visit.api:
+            visit.refuse_transport()
+            raise EligibilityError("foreign client cannot use dedicated stock transport")
+        try:
+            visit.require_current()
+        except (EligibilityError, ValueError):
+            visit.refuse_transport()
+            raise
+
+
+@contextmanager
+def _stock_transport(api: GitHub, *, registry: bool = False) -> Generator[None]:
+    global _STOCK_TRANSPORT_IN_FLIGHT
+    with _STOCK_TRANSPORT_LOCK:
+        visit = _STOCK_TRANSPORT_VISIT
+        _STOCK_TRANSPORT_IN_FLIGHT += 1
+    try:
+        if registry and visit is not None:
+            visit.refuse_transport()
+            raise EligibilityError(
+                "dedicated ordinary stock transport cannot acquire registry data"
+            )
+        _check_stock_transport(api, visit)
+        yield
+        _check_stock_transport(api, visit)
+    finally:
+        with _STOCK_TRANSPORT_LOCK:
+            _STOCK_TRANSPORT_IN_FLIGHT -= 1
+
+
+def _live_ordinary_final(api: GitHub) -> _OrdinaryFinalMeter | None:
+    window = api._ordinary_final or _ACTIVE_ORDINARY_FINAL.get()
+    if (
+        window is not None
+        and window.api._ordinary_final is window
+        and _STOCK_TRANSPORT_VISIT is window.visit
+    ):
+        return window
+    return None
+
+
+class _OrdinaryFinalMeter:
+    """One stock proof shares its real client's counter, including canonical reads."""
+
+    def __init__(self, visit: _OrdinaryStock, requests: int) -> None:
+        self.visit = visit
+        self.api = visit.api
+        self.paid = self.api.requests
+        self.deadline = self.api.deadline
+        self.ceiling = min(self.api.request_limit, self.paid + requests)
+        self.failed = False
+        self.io = False
+        self.in_port = False
+        self.local = False
+        self.in_transport = False
+
+    def require(self, condition: bool, message: str) -> None:
+        if not condition or self.failed:
+            self.visit.refuse_transport()
+            self.failed = True
+            raise EligibilityError(message)
+
+    def check(self, api: GitHub) -> None:
+        self.require(
+            api is self.api
+            and _ACTIVE_ORDINARY_FINAL.get() is self
+            and api._ordinary_final is self
+            and api.requests == self.paid
+            and api.deadline <= self.deadline,
+            "bounded ordinary proof changed client, owner or paid counter",
+        )
+        try:
+            self.visit.require_reader()
+        except BaseException:
+            self.failed = True
+            raise
+
+    @contextmanager
+    def read(self, api: GitHub) -> Generator[None]:
+        self.check(api)
+        self.require(not self.io and not self.in_port, "bounded ordinary provider read reentered")
+        self.io = True
+        try:
+            yield
+        finally:
+            self.io = False
+            if not self.failed:
+                self.check(api)
+
+    @contextmanager
+    def external(self) -> Generator[None]:
+        self.check(self.api)
+        self.require(not self.io and not self.in_port, "bounded ordinary protected read reentered")
+        self.in_port = True
+        try:
+            yield
+        finally:
+            self.in_port = False
+            if not self.failed:
+                self.check(self.api)
+
+    @contextmanager
+    def protected_charge(self) -> Generator[None]:
+        self.check(self.api)
+        self.require(self.in_port and not self.local, "bounded ordinary meter escaped its port")
+        self.local = True
+        try:
+            yield
+        finally:
+            self.local = False
+
+    @contextmanager
+    def transport(self) -> Generator[None]:
+        self.require(self.io and not self.in_transport, "bounded ordinary transport reentered")
+        self.in_transport = True
+        try:
+            yield
+        finally:
+            self.in_transport = False
+            if not self.failed:
+                self.check(self.api)
+
+    def charge(self, api: GitHub) -> None:
+        self.check(api)
+        self.require(
+            not self.in_transport
+            and self.io != self.local
+            and self.paid < min(self.ceiling, api.request_limit),
+            "bounded ordinary final request limit or meter use refused",
+        )
+        self.paid += 1
+
+    @contextmanager
+    def activate(self) -> Generator[None]:
+        api = self.api
+        self.require(
+            api._ordinary_final is None and _live_ordinary_final(api) is None,
+            "bounded ordinary meter cannot be nested",
+        )
+        previous = api.request_limit
+        token = _ACTIVE_ORDINARY_FINAL.set(self)
+        api._ordinary_final = self
+        api.request_limit = self.ceiling
+        try:
+            self.check(api)
+            yield
+            self.check(api)
+        finally:
+            api.request_limit = previous
+            api._ordinary_final = None
+            _ACTIVE_ORDINARY_FINAL.reset(token)
+            if api.requests != self.paid:
+                # Preserve the accounted counter even when a callback corrupted it.
+                api.requests = max(api.requests, self.paid)
+                raise EligibilityError("bounded ordinary paid counter changed")
+
+
 class GitHub:
     """Small fixed-origin, finite REST/GraphQL client; no candidate URLs or remotes."""
 
@@ -868,6 +1507,8 @@ class GitHub:
         self._admission_receipt_bases: dict[tuple[str, str], bool] = {}
         self._candidate_archive: tuple[tuple[object, ...], dict[str, Any]] | None = None
         self._ordinary_objects: _OrdinaryObjects | None = None
+        self._ordinary_final: _OrdinaryFinalMeter | None = None
+        self._ordinary_stock: _OrdinaryStock | None = None
         self._retained_objects: _RetainedObjects | None = None
         self._retained_quote: ColdProof | None = None
         self._scoped_reader_revision: str | None = None
@@ -877,8 +1518,12 @@ class GitHub:
         self._scheduled_work: ScheduledWork | None = None
 
     def _charge_request(self) -> None:
+        _check_stock_transport(self, _STOCK_TRANSPORT_VISIT)
         self.check_deadline()
-        if self.requests >= self.request_limit:
+        window = _live_ordinary_final(self)
+        if window is not None:
+            window.charge(self)
+        elif self.requests >= self.request_limit:
             raise EligibilityError("GitHub metadata request/time budget exhausted")
         self.requests += 1
 
@@ -1021,6 +1666,25 @@ class GitHub:
 
     def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
         """Request one bounded GitHub JSON response, without automatic retries."""
+        window = _live_ordinary_final(self)
+        if window is None:
+            return self._request(method, path, data)
+        with window.read(self):
+            window.require(
+                method == "GET", "bounded ordinary final proof requires read-only requests"
+            )
+            return self._request(method, path, data)
+
+    def _request(self, method: str, path: str, data: dict[str, Any] | None) -> object:
+        objects = self._ordinary_objects
+        batches = None if objects is None else objects.blob_batches
+        strict_blob_reply = (
+            method == "POST"
+            and path == "/graphql"
+            and data is not None
+            and batches is not None
+            and batches.request is data
+        )
         profile = self._retained_quote
         if profile is not None:
             profile.request(method, path)
@@ -1029,6 +1693,12 @@ class GitHub:
             retry.request_use.take()
         else:
             retry = None
+        visit = self._ordinary_stock
+        if visit is not None and method != "GET" and retry is None:
+            visit.refuse_transport()
+            raise EligibilityError("dedicated stock transport lacks an authorized POST")
+        if visit is not None and retry is not None:
+            visit.require_send_window(retry)
         self._charge_request()
         if not path.startswith("/") or path.startswith("//"):
             raise EligibilityError("GitHub API path must be relative to its fixed origin")
@@ -1046,15 +1716,24 @@ class GitHub:
         )
         timeout = MAX_API_SOCKET_SECONDS
         try:
-            opener = build_opener(NoRedirect)
-            timeout = self._timeout()
-            open_request = opener.open
-            if retry is not None:
-                self._retry_post_timeout(retry)
-                retry.authorize()
-                timeout = self._retry_post_timeout(retry)
-            with open_request(request, timeout=timeout) as response:
-                raw = response.read(MAX_JSON_BYTES + 1)
+            window = self._ordinary_final
+            with (
+                _stock_transport(self),
+                window.transport() if window is not None else nullcontext(),
+            ):
+                opener = build_opener(NoRedirect)
+                timeout = self._timeout()
+                open_request = opener.open
+                if retry is not None:
+                    self._retry_post_timeout(retry)
+                    retry.authorize()
+                    timeout = (
+                        self._retry_post_timeout(retry)
+                        if visit is None
+                        else visit.commit_send(retry)
+                    )
+                with open_request(request, timeout=timeout) as response:
+                    raw = response.read(MAX_JSON_BYTES + 1)
         except HTTPError as error:
             if error.code == 404:
                 if profile is not None:
@@ -1084,7 +1763,12 @@ class GitHub:
         if not raw:
             return None
         try:
-            result = json.loads(raw)
+            if strict_blob_reply:
+                from .recovery import unique_object
+
+                result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+            else:
+                result = json.loads(raw)
         except (ValueError, RecursionError):
             if self._queue_reply_deadline is not None:
                 self._check_reply_deadline()
@@ -1174,13 +1858,25 @@ class GitHub:
         )
 
     def _download(self, endpoint: str, maximum: int, resource: str) -> bytes:
+        window = _live_ordinary_final(self)
+        if window is None:
+            return self._read_download(endpoint, maximum, resource)
+        with window.read(self):
+            return self._read_download(endpoint, maximum, resource)
+
+    def _read_download(self, endpoint: str, maximum: int, resource: str) -> bytes:
         def read(request: Request) -> bytes:
             timeout = MAX_API_SOCKET_SECONDS
             try:
-                opener = build_opener(NoRedirect)
-                timeout = self._timeout()
-                with opener.open(request, timeout=timeout) as response:
-                    return response.read(maximum + 1)
+                window = self._ordinary_final
+                with (
+                    _stock_transport(self),
+                    window.transport() if window is not None else nullcontext(),
+                ):
+                    opener = build_opener(NoRedirect)
+                    timeout = self._timeout()
+                    with opener.open(request, timeout=timeout) as response:
+                        return response.read(maximum + 1)
             except HTTPError:
                 raise
             except (OSError, HTTPException) as error:
@@ -3007,6 +3703,8 @@ def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
     cache = retained if retained is not None else ordinary
     identity = cache.entries.get(key) if cache is not None else None
     retained_key = (api.repository, path, *identity) if identity is not None else None
+    batches = None if ordinary is None or retained is not None else ordinary.blob_batches
+    expected = None if batches is None else batches.expected.get(key)
     cached = (
         retained.bodies.get(retained_key)
         if retained is not None and retained_key is not None
@@ -3014,14 +3712,38 @@ def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
         if ordinary is not None
         else None
     )
+    if expected is not None:
+        assert batches is not None
+        batches.require_consumer(api)
+        cached = batches.bodies.get(key)
+        body_changed = cached is not None and (
+            type(cached) is not bytes
+            or len(cached) > MAX_FILE_BYTES
+            or _git_blob_id(cached) != expected[1]
+        )
+        if body_changed or (identity is not None and identity != expected):
+            batches.invalidate()
+            raise EligibilityError("ordinary immutable blob working set changed")
+        if cached is None or identity is None:
+            stock, final = api._ordinary_stock, _live_ordinary_final(api)
+            if stock is None or stock.digests is None or final is None:
+                batches.invalidate()
+                raise EligibilityError("ordinary immutable blob missing before final proof")
+            # Only stock final reproof can pay for a cache miss after the reader seal.
+            final.check(api)
+            cached = None
     if cached is not None:
-        api.check_scheduled_work()
-        api.check_deadline()
+        if expected is not None:
+            assert batches is not None
+            batches.check_use_deadlines(api)
+        else:
+            api.check_scheduled_work()
+            api.check_deadline()
         return cached
     try:
         value = api.get(f"contents/{quote(path, safe='/')}?ref={head}")
     except MissingResource as error:
-        if identity is not None:
+        if identity is not None or expected is not None:
             raise EligibilityError("immutable tracked content is missing") from error
         return None
     if (
@@ -3038,12 +3760,20 @@ def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
         raise EligibilityError("candidate metadata file content is malformed") from error
     if len(data) != value.get("size"):
         raise EligibilityError("candidate metadata file size does not match its content")
-    if identity is not None or (api.repository == PRODUCER_REPOSITORY and path == LOCK_PATCH_PATH):
-        blob = hashlib.sha1(
-            f"blob {len(data)}\0".encode() + data, usedforsecurity=False
-        ).hexdigest()
+    if (
+        identity is not None
+        or expected is not None
+        or (api.repository == PRODUCER_REPOSITORY and path == LOCK_PATCH_PATH)
+    ):
+        blob = _git_blob_id(data)
     else:
         blob = None
+    if expected is not None:
+        assert batches is not None
+        batches.require_consumer(api)
+        if blob != expected[1]:
+            batches.invalidate()
+            raise EligibilityError("ordinary final Contents read disagrees with the verified blob")
     if api.repository == PRODUCER_REPOSITORY and path == LOCK_PATCH_PATH:
         if value.get("sha") != blob:
             raise EligibilityError("private tool lock patch response disagrees with its blob bytes")
@@ -3058,15 +3788,26 @@ def file_bytes(api: GitHub, path: str, head: str) -> bytes | None:
     if cache is not None and identity is not None:
         if identity[0] not in {"100644", "100755"} or identity[1] != blob:
             raise EligibilityError("immutable content disagrees with its tracked mode or blob")
-        api.check_scheduled_work()
-        api.check_deadline()
-        if len(cache.bodies) < 128 and cache.body_bytes + len(data) <= 8 * MAX_FILE_BYTES:
+        if expected is None:
+            api.check_scheduled_work()
+            api.check_deadline()
+        batch_count, batch_size = (
+            (0, 0) if batches is None else (len(batches.bodies), batches.body_bytes)
+        )
+        if (
+            expected is None
+            and len(cache.bodies) + batch_count < 128
+            and cache.body_bytes + batch_size + len(data) <= 8 * MAX_FILE_BYTES
+        ):
             if retained is not None:
                 assert retained_key is not None
                 retained.bodies[retained_key] = data
             elif ordinary is not None:
                 ordinary.bodies[key] = data
             cache.body_bytes += len(data)
+    if expected is not None:
+        assert batches is not None
+        batches.check_use_deadlines(api)
     return data
 
 
@@ -3136,17 +3877,60 @@ def _snapshot_base(
     snapshot(api, candidate.base, destination, paths, cache)
 
 
+def _prefetch_ordinary_snapshots(
+    api: GitHub, candidate: Candidate, paths: list[str]
+) -> dict[str, Any] | None:
+    from .dependency_snapshots import snapshot_inventory, snapshot_selection
+
+    objects = api._ordinary_objects
+    if (
+        objects is None
+        or objects.blob_batches is None
+        or objects.blob_batches.failed
+        or objects.selected_original != candidate
+        or objects.materialize_base_for != candidate
+        or (base := objects.trees.get((api.repository, candidate.base))) is None
+    ):
+        return None
+    tested = immutable_tree(api, candidate.head, fresh=True)
+    if (api.repository, candidate.head) not in objects.trees:
+        raise EligibilityError("tested immutable tree exceeds the visit inventory cache")
+    slots = set()
+    operational_cache = set()
+    for head, tree in ((candidate.base, base), (candidate.head, tested)):
+        blobs, extra = snapshot_inventory(tree, api.repository)
+        operational, selected = snapshot_selection(paths, LOCK_PATHS, blobs, extra)
+        for path in sorted(selected):
+            entry = objects.entries.get((api.repository, head, path))
+            if entry is None and path in operational:
+                # Materialization still owns absence and contradiction checks.
+                continue
+            known_blob = blobs.get(path)
+            if entry is not None and (known_blob is None or known_blob not in operational_cache):
+                slots.add((head, path))
+            if known_blob is not None:
+                operational_cache.add(known_blob)
+    _prefetch_ordinary_blobs(api, slots)
+    # Keep the independent tested inventory read in the later stock proof.
+    objects.recheck_tree = candidate.head
+    return tested
+
+
 def registry_fetch(api: GitHub, url: str, headers: dict[str, str] | None = None) -> bytes:
     """Share a run-wide network/deadline budget with bounded registry acquisition."""
-    if api.requests >= min(450, api.request_limit) or time.monotonic() >= api.deadline - 30:
-        api.defer_scheduled_work()
-        raise URLError("trusted eligibility metadata budget exhausted; next schedule retries")
-    if api._retained_quote is not None:
-        api._retained_quote.registry(url)
-    api.requests += 1
-    from .dependencies import fetch_metadata
+    with _stock_transport(api, registry=True):
+        window = _live_ordinary_final(api)
+        if window is not None:
+            window.require(False, "bounded ordinary final proof cannot acquire registry data")
+        if api.requests >= min(450, api.request_limit) or time.monotonic() >= api.deadline - 30:
+            api.defer_scheduled_work()
+            raise URLError("trusted eligibility metadata budget exhausted; next schedule retries")
+        if api._retained_quote is not None:
+            api._retained_quote.registry(url)
+        api.requests += 1
+        from .dependencies import fetch_metadata
 
-    return fetch_metadata(url, headers)
+        return fetch_metadata(url, headers)
 
 
 class _HistoricalSnapshots:
@@ -3185,27 +3969,79 @@ class _HistoricalSnapshots:
                 raise EligibilityError("historical snapshot reuse is outside its evaluation visit")
             self.__busy = True
             self.__remaining -= 1
+            profile = api._retained_quote
+            self.__cache.require_cached = profile is not None and profile.final
             yield self.__cache
         except BaseException:
             self.close()
             raise
         finally:
             self.__busy = False
+            self.__cache.require_cached = False
             if self.__remaining == 0:
                 self.close()
 
-    def cold_cargo_ready(self) -> bool:
+    def optional_locks(self, *, include_source: bool = False) -> dict[str, tuple[str, str] | None]:
+        """Reconcile the independent evaluator inventories with the retained graph."""
         inventories = self.__cache._inventories
-        return (
-            self.__remaining == 1
-            and not self.__busy
-            and self.__paths == ("Cargo.lock",)
-            and set(inventories) == {self.__candidate.base, self.__candidate.head}
-            and all(
-                all(self.__cache.get(blob) is not None for _, blob in rows.values())
+        p, o = self.__candidate.base, self.__candidate.head
+        before = {path: inventories[p].get(path) for path in _OPTIONAL_LOCK_PATHS}
+        if any(inventories[o].get(path) != identity for path, identity in before.items()):
+            raise EligibilityError("historical optional lock changed across the Cargo-only pair")
+        graph = self.__api._retained_objects
+        if graph is not None:
+            repo = self.__api.repository
+            profile = self.__api._retained_quote
+            final_cold = profile is not None and profile.final
+            heads = (p, o, self.__candidate.source_head) if include_source or final_cold else (p, o)
+            if final_cold:
+                assert profile is not None
+                if any(
+                    (repo, head) not in graph.trees or (repo, head) in graph.recheck
+                    for head in (*heads, profile.target)
+                ):
+                    raise EligibilityError("cold retained reproof lost a fresh retained inventory")
+            for head in heads:
+                key = repo, head
+                rows = graph.optional_rows.get(key)
+                if (
+                    rows is None
+                    or key in graph.optional_recheck
+                    or any(rows[path] != identity for path, identity in before.items())
+                ):
+                    raise EligibilityError(
+                        "historical optional lock disagrees with the retained graph"
+                    )
+                for path, identity in before.items():
+                    if identity is not None and any(
+                        (rows[str(parent)] or ("", ""))[0] != "040000"
+                        for parent in Path(path).parents
+                        if parent != Path(".")
+                    ):
+                        raise EligibilityError(
+                            "historical optional lock has an unsafe graph parent"
+                        )
+        return before
+
+    def cold_cargo_ready(self) -> bool:
+        from .operational import OperationalError
+
+        inventories = self.__cache._inventories
+        if (
+            self.__remaining != 1
+            or self.__busy
+            or self.__paths != ("Cargo.lock",)
+            or set(inventories) != {self.__candidate.base, self.__candidate.head}
+        ):
+            return False
+        try:
+            return all(
+                self.__cache.get(blob) is not None
                 for rows in inventories.values()
+                for _, blob in rows.values()
             )
-        )
+        except OperationalError:
+            return False
 
     def verify_paths(self, paths: list[str]) -> None:
         current = tuple(paths)
@@ -3224,9 +4060,19 @@ def historical_snapshots(api: GitHub, candidate: Candidate) -> Generator[_Histor
     ):
         raise EligibilityError("historical snapshot reuse requires an exact BoxFerry PR")
     session = _HistoricalSnapshots(api, candidate)
+    graph = api._retained_objects
+    if graph is not None:
+        previous_rows, previous_recheck = graph.optional_rows, graph.optional_recheck
+        graph.optional_rows = {
+            (api.repository, head): None
+            for head in (candidate.base, candidate.head, candidate.source_head)
+        }
+        graph.optional_recheck = set(graph.optional_rows)
     try:
         yield session
     finally:
+        if graph is not None:
+            graph.optional_rows, graph.optional_recheck = previous_rows, previous_recheck
         session.close()
 
 
@@ -3297,8 +4143,14 @@ def _evaluate(
         if cache is None:
             cache = SnapshotCache()
         try:
+            tested = None if historical else _prefetch_ordinary_snapshots(api, candidate, paths)
             _snapshot_base(api, candidate, base, paths, cache, historical=historical)
-            snapshot(api, candidate.head, head, paths, cache)
+            if tested is None:
+                snapshot(api, candidate.head, head, paths, cache)
+            else:
+                snapshot(api, candidate.head, head, paths, cache, read_tree=lambda: tested)
+            if snapshots is not None and paths == ["Cargo.lock"]:
+                snapshots.optional_locks()
             validate_pair(base, head, paths, repository=api.repository)
         except (AcquisitionError, OperationalError) as error:
             raise EligibilityError(str(error)) from error
@@ -4094,6 +4946,12 @@ def service(
     scoped_retry: ScopedRetry | None = None,
 ) -> dict[str, Any]:
     """One serialized trusted service run; policy failure still persists evidence."""
+    active = _ORDINARY_BLOB_VISIT.get()
+    if active is not None:
+        active.require_scope(api)
+        if active.started:
+            active.invalidate()
+            raise EligibilityError("immutable blob service cannot be entered twice")
     api._candidate_archive = None
     now = now or datetime.now(UTC)
     revision(implementation)
@@ -4128,6 +4986,14 @@ def service(
         "identical",
     }:
         raise EligibilityError("current service policy is outside trusted default-branch history")
+    blobs = _start_ordinary_blob_batches(
+        api,
+        repository,
+        current_run,
+        implementation,
+        default_branch,
+        scoped=scoped_retry is not None,
+    )
     ordinary = retained = False
     if scoped_retry is not None:
         from .recovery import scoped_reader_closure
@@ -4142,15 +5008,25 @@ def service(
             raise EligibilityError("scoped selection requires the exact protected adapter")
         ordinary = event_name == "schedule" and scoped_retry.retained is None
         retained = event_name == "schedule" and scoped_retry.has_retained_observation
+        if blobs is not None and (
+            not ordinary
+            or not blobs.startup_taken
+            or scoped_retry.selection._bridge is not blobs.bridge
+            or scoped_retry.birth.repository != api.repository
+            or scoped_retry.birth.repository_id != blobs.repository_id
+            or (scoped_retry.birth.run, scoped_retry.birth.attempt) != blobs.original_attempt
+        ):
+            raise EligibilityError("immutable blobs differ from the verified scoped adapter")
     previous_reader = api._scoped_reader_revision
     api._scoped_reader_revision = implementation if retained else None
+    protected = _OrdinaryObjects(blob_batches=blobs) if blobs is not None else None
     try:
         with (
             _ordinary_immutable_scope(api, ordinary),
             _retained_immutable_scope(api, retained),
             _requested_callback_cost(api, event_name, event) as phase,
         ):
-            objects = api._ordinary_objects
+            objects = protected if protected is not None else api._ordinary_objects
             if ordinary and objects is not None and scoped_retry is not None:
                 birth = scoped_retry.birth
                 if birth.repository == api.repository == PRODUCER_REPOSITORY:
@@ -4164,6 +5040,11 @@ def service(
                         "Bot",
                         "pull_request",
                     )
+                    if blobs is not None and objects.selected_original != blobs.original:
+                        blobs.invalidate()
+                        raise EligibilityError(
+                            "immutable blobs differ from the verified original graph"
+                        )
             return _service_after_identity(
                 api,
                 event_name=event_name,
@@ -4178,6 +5059,7 @@ def service(
                 service_attempt=service_attempt,
                 default_branch=default_branch,
                 phase=phase,
+                protected=protected,
             )
     finally:
         api._scoped_reader_revision = previous_reader
@@ -4198,6 +5080,7 @@ def _service_after_identity(
     service_attempt: int,
     default_branch: str,
     phase: _CallbackPhase,
+    protected: _OrdinaryObjects | None = None,
 ) -> dict[str, Any]:
     from .retry_selection import ProducerPolicy, observer_frontier, source_policy
 
@@ -4217,7 +5100,7 @@ def _service_after_identity(
         service_context,
     )
 
-    with phase("history_reconcile"):
+    with phase("history_reconcile"), _ordinary_blob_consumer(api, protected):
         effect_context = service_context(
             api, current_run, previous, implementation, default_branch, now, observations=history
         )
@@ -4649,12 +5532,32 @@ def _service_after_identity(
 
     def evaluate_candidate(candidate: Candidate) -> bool:
         nonlocal dependency_state
-        from .admission_job import enrolled_receipt_base
+        from .admission_job import PINNED_WORKFLOWS, POLICY, enrolled_receipt_base
+        from .recovery import MANIFEST_PATH
 
         try:
             before = None
             admission_context = None
             with phase("status_confirmation"):
+                objects = api._ordinary_objects
+                if (
+                    objects is not None
+                    and objects.blob_batches is not None
+                    and not objects.blob_batches.failed
+                    and objects.selected_original == candidate
+                    and all(
+                        objects.entries.get((api.repository, candidate.base, path), ("", ""))[0]
+                        == "100644"
+                        for path in (*PINNED_WORKFLOWS, MANIFEST_PATH, POLICY)
+                    )
+                ):
+                    _prefetch_ordinary_blobs(
+                        api,
+                        {
+                            (candidate.base, path)
+                            for path in (*PINNED_WORKFLOWS, MANIFEST_PATH, POLICY)
+                        },
+                    )
                 if enrolled_receipt_base(api, candidate.base, implementation):
                     admission_context = admission_status_name(
                         implementation,
@@ -4842,15 +5745,23 @@ def _service_after_identity(
                     and current_receipt is not None
                     and scoped_available(candidate)
                 ):
-                    scoped_retry.dispatch(
+                    with scoped_retry.stock_ordinary_visit(
                         api,
                         effect_context,
                         candidate,
                         current_receipt,
                         implementation,
                         default_branch,
-                        record_scoped_spend,
-                    )
+                    ):
+                        scoped_retry.dispatch(
+                            api,
+                            effect_context,
+                            candidate,
+                            current_receipt,
+                            implementation,
+                            default_branch,
+                            record_scoped_spend,
+                        )
                 return True
             if ready_receipt and effect_context.can_effect and candidate.head not in ledger:
                 try:
@@ -4962,6 +5873,14 @@ def _service_after_identity(
         from . import fresh_binding
 
         number = pr["number"]
+        optimized = (
+            protected
+            if protected is not None
+            and protected.blob_batches is not None
+            and not protected.blob_batches.failed
+            and protected.blob_batches.original.number == number
+            else None
+        )
         with ExitStack() as proof:
             try:
                 if (
@@ -4978,6 +5897,7 @@ def _service_after_identity(
                 if probe_retained(api, number, default_branch, source_head=pr["head"]["sha"]):
                     evaluate_retained(number, None)
                     return
+                proof.enter_context(_ordinary_blob_consumer(api, optimized))
                 proof.enter_context(_ordinary_ancestry_scope(api, number))
                 candidate = pr_candidate(api, number)
             except (EligibilityError, RecoveryRefused):
@@ -4986,7 +5906,19 @@ def _service_after_identity(
                     f"PR {number}: merge candidate unavailable; scheduled rotation rechecks"
                 )
                 return
-            evaluate_candidate(candidate)
+            if optimized is not None and candidate != optimized.selected_original:
+                proof.close()
+            try:
+                evaluate_candidate(candidate)
+            finally:
+                if (
+                    optimized is not None
+                    and optimized.blob_batches is not None
+                    and optimized.blob_batches.failed
+                    and candidate == optimized.selected_original
+                ):
+                    reports.pop(candidate.head, None)
+                    pending_statuses.pop(candidate.head, None)
 
     def can_start_candidate() -> bool:
         return api.requests < min(250, api.request_limit) and time.monotonic() < api.deadline - 150
