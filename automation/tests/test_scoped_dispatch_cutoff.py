@@ -230,17 +230,20 @@ class ScopedDispatchCutoffTests(unittest.TestCase):
                 self.api._charge_request()
             return proof
 
-        retry_routes._dispatch(
-            self.api,
-            admit,
-            proof,
-            final,
-            lambda: None,
-            lambda: None,
-            authorization_deadline=subject.live_deadline(grant),
-            consume_initiation=lambda proved: self.hosts[0].consume_initiation(proved),
-            initiation_deadline=lambda: self.hosts[0].initiation_deadline,
-        )
+        with patch.object(
+            retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.SINGLE_ORIGINAL
+        ):
+            retry_routes._dispatch(
+                self.api,
+                admit,
+                proof,
+                final,
+                lambda: None,
+                lambda: None,
+                authorization_deadline=subject.live_deadline(grant),
+                consume_initiation=lambda proved: self.hosts[0].consume_initiation(proved),
+                initiation_deadline=lambda: self.hosts[0].initiation_deadline,
+            )
 
     def assert_burned(self) -> None:
         post, expiry = self.posts[0]

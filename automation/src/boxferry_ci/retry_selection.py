@@ -25,9 +25,10 @@ class ProducerPolicy(Enum):
     LEGACY = "legacy"
     CLEAN_ENROLLMENT = "clean-enrollment"
     SINGLE_ORIGINAL = "single-original"
+    NATIVE_PREFIX = "native-prefix"
 
 
-_PRODUCER_POLICY: Final[ProducerPolicy] = ProducerPolicy.LEGACY
+_PRODUCER_POLICY: Final[ProducerPolicy] = ProducerPolicy.NATIVE_PREFIX
 
 
 def source_policy(repository: str) -> ProducerPolicy | None:

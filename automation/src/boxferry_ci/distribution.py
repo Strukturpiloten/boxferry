@@ -37,23 +37,59 @@ class API(GitHub):
         super().__init__(REPOSITORY, token)
         self.deadline = time.monotonic() + 180
 
-    def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
+    def _validate_distribution_request(
+        self, method: str, path: str, data: dict[str, Any] | None
+    ) -> None:
         prefix = f"/repos/{REPOSITORY}/"
-        if self.requests >= MAX_REQUESTS:
-            raise DistributionError("distribution API request budget exhausted")
-        if not (path == prefix[:-1] or path.startswith(prefix)):
+        if (
+            self.repository != REPOSITORY
+            or type(path) is not str
+            or not (path == prefix[:-1] or path.startswith(prefix))
+        ):
             raise DistributionError("distribution only reads the canonical repository")
-        if method != "GET" and not (
+        if type(method) is not str:
+            raise DistributionError("distribution requires an exact HTTP method")
+        if method == "GET":
+            return
+        if not (
             method == "PATCH"
             and path == prefix + REF
-            and data is not None
-            and set(data) == {"sha", "force"}
+            and type(data) is dict
+            and data.keys() == {"sha", "force"}
+            and all(type(key) is str for key in data)
             and data["force"] is False
         ):
             raise DistributionError("only a non-forced automation-v1 update is permitted")
-        if method == "PATCH":
-            revision(data["sha"] if data else None)
+        revision(data["sha"])
+
+    def request(self, method: str, path: str, data: dict[str, Any] | None = None) -> object:
+        self._validate_distribution_request(method, path, data)
         return super().request(method, path, data)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        data: dict[str, Any] | None,
+        *,
+        preparation_dispatch: bool = False,
+    ) -> object:
+        # Check before the shared transport can enter any listener-specific frame.
+        if preparation_dispatch:
+            raise DistributionError("distribution cannot dispatch retry preparation")
+        self._validate_distribution_request(method, path, data)
+        return super()._request(method, path, data)
+
+    def _native_outbound_guard(
+        self, method: str, path: str, data: dict[str, Any] | None, *, consume: bool
+    ) -> None:
+        # This client has its own outbound policy even inside an inherited helper.
+        self._validate_distribution_request(method, path, data)
+
+    def _charge_request(self) -> None:
+        if self.requests >= MAX_REQUESTS:
+            raise DistributionError("distribution API request budget exhausted")
+        super()._charge_request()
 
 
 @dataclass(frozen=True)

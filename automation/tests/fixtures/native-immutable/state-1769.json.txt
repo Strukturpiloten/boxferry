@@ -1,0 +1,179 @@
+{
+  "deferred_candidates": [],
+  "dependency_state": {
+    "first_seen": {
+      "0d394fd93c4d49eb3ecc7b980e9a3318dfa100bdae484f15d66574bb7c3ff087": "2026-11-04T04:52:10.189204Z",
+      "11d2b29ae6c9add18064683333408836649e5d7b145da2da4f1a36e2d442231e": "2026-11-04T04:51:15.518282Z",
+      "127c5f540cab4f646b732add77be703c1b31f914a31413ab1077e09c0e3104bc": "2026-12-18T11:12:46.632524Z",
+      "2eb49cc85e14359653e624cb8cd1d18f05b0ee7451d000c3770e68d604a817c3": "2026-11-25T13:12:33.584119Z",
+      "3be9b3cb9fae82b4f3d0d1290514289ef115f96320425caa2d323dde1ff78abb": "2026-11-04T04:51:15.518282Z",
+      "57e720f142595b1a108fd7682ed20644c7adc872136e7b648273098088743554": "2026-11-04T04:52:10.189204Z",
+      "63de95d2c6d27ab6e51bd63de57e9787cd93493d61ed146eacb549dc36e89254": "2026-11-17T22:39:33.188950Z",
+      "829ac3278ffbd79c31bd93dfe2ddff6e2f2b53a524db09294e77eafd7e6e098b": "2026-11-08T12:59:07.194595Z",
+      "875ac8c251d579617758bee892e7ea0c3e3800618fb9ea4f14f781f10bd9dcd2": "2026-11-04T04:51:15.518282Z",
+      "916acd22d8d47c02b8699700432c3cbb98aed58294ba882e835fdc3eb1c2ecfa": "2026-12-18T11:12:46.632524Z",
+      "b4c8002f441fee704d449d859d9cd911e8e4a9128b6f9767813c52ba77ff83b7": "2026-11-25T13:12:33.584119Z",
+      "b7f5ef65fd39e0b6532cc53abb054bc8ceb3fcadc98c479197eb6cc991ada350": "2026-11-04T04:52:10.189204Z",
+      "be360e677e4506976f6b6052a8d641daa1b939748ac5ad50a476fd7b9427e115": "2026-11-04T04:51:15.518282Z",
+      "bee47bba0fe384c7c3c46ff01cadf56366f1c3c5bccda479c96814523f8605be": "2026-11-13T12:45:43.152505Z",
+      "c8fcd289e4835146d6f47c7bd90d9b9399211a7b3b9b647e41f8e09429cf006a": "2026-11-25T13:12:33.584119Z",
+      "d47b3c7f37d7ef1e33ea6136c5e345931b093bdb1479feab56e16405a7c78809": "2026-11-25T13:12:33.584119Z",
+      "d89acd731b11336384c94cba59cf717fdab6d29bdef527f1f91ff8db82ea0ae2": "2026-11-04T04:52:10.189204Z",
+      "e8e96c9d6aa5135d9d5dcc4ccc914495140c9c878d656d1d57c9c288aa1a34aa": "2026-12-18T11:12:46.632524Z",
+      "eab508b337bd01d1bd9a3f760ccab9f1efa67bb8dc284e6386e412b979d61dbd": "2026-11-25T11:27:08.180987Z",
+      "fa83a6347772b55a9ccecca5de3ae63b2d821326713fdcced1614f31810219af": "2026-11-25T13:12:33.584119Z",
+      "fd3c7750cf82859ad73ecaadd5daa22a2a98d06a6f9423e4619aede77650fbb4": "2026-12-14T03:08:43.394650Z"
+    },
+    "schema_version": 1
+  },
+  "implementation_revision": "ef1554bedf673b56e395b88a4876c0437cf9d0d6",
+  "infrastructure_errors": [
+    "Prior dependency observations remain incomplete within the history window",
+    "Recovery suspended: service checkpoint history is incomplete; effect budget is suspended",
+    "Recovery deferred: another service attempt has no completed closure yet",
+    "PR 362: merge candidate unavailable; scheduled rotation rechecks",
+    "PR 464: merge candidate unavailable; scheduled rotation rechecks",
+    "PR 489: merge candidate unavailable; scheduled rotation rechecks",
+    "Remaining candidates deferred to preserve evaluation/state budget"
+  ],
+  "no_action_candidates": [],
+  "observed_at": "2026-12-20T06:17:13.238586+00:00",
+  "ordinary_subjects": {},
+  "recoveries": {},
+  "recovery_frontier": {
+    "authority": false,
+    "cutover_refused": false,
+    "fence": "service checkpoint history is incomplete; effect budget is suspended",
+    "floor": "2026-12-19T22:58:16+00:00",
+    "observation_gaps": [
+      49192036356,
+      49192317607,
+      49207467220,
+      49209229628,
+      49209447315,
+      49209447433,
+      49219199253,
+      49236091992,
+      49236414042,
+      49497115168,
+      49497508657,
+      49497539094,
+      49499555207,
+      49499818170,
+      49500090938,
+      49537829977,
+      49544299630,
+      49769010279,
+      49772872435,
+      49776709277,
+      49790102299,
+      49795632135,
+      49807790439,
+      49810562709,
+      49811471527,
+      49813881926,
+      49813900403,
+      49837454562,
+      49841647459,
+      49848205612,
+      49850940201,
+      49852069272,
+      49928546392,
+      49930644944,
+      49931765644,
+      49934024528,
+      49934343423,
+      49934362759,
+      49976299036,
+      50025789283,
+      50102147698,
+      50113341587,
+      50116152035,
+      50118430246,
+      50193276596,
+      50242083824,
+      50282652928,
+      50292910801,
+      50319058743,
+      50322832956,
+      50343500425,
+      50343820112,
+      50346530008,
+      50393186601,
+      50396573297,
+      50465946851,
+      50539799765,
+      50563699895
+    ],
+    "observation_metadata_coverage": {
+      "since": "2026-12-14T01:29:06+00:00",
+      "through": "2026-12-20T06:17:03+00:00"
+    },
+    "observation_only": true,
+    "pending": [
+      {
+        "run_attempt": 1,
+        "run_id": 49192351215
+      },
+      {
+        "run_attempt": 1,
+        "run_id": 49193913547
+      },
+      {
+        "run_attempt": 1,
+        "run_id": 49204630591
+      },
+      {
+        "run_attempt": 1,
+        "run_id": 49209447433
+      },
+      {
+        "run_attempt": 1,
+        "run_id": 49497539094
+      },
+      {
+        "run_attempt": 1,
+        "run_id": 49795592059
+      },
+      {
+        "run_attempt": 1,
+        "run_id": 50343820112
+      }
+    ],
+    "predecessor_run_id": null,
+    "protocol": 1,
+    "service_created_at": "2026-12-20T06:17:03+00:00"
+  },
+  "reports": {
+    "3e2342409d463546511ece1a9d99ae20d24c23df": {
+      "base_sha": "6d716d21d0d8967891a463b297e6d52314cfc292",
+      "candidate_sha": "3e2342409d463546511ece1a9d99ae20d24c23df",
+      "first_party_exempt": false,
+      "first_party_reason": "actor is not the trusted Renovate application",
+      "operational_coverage_gaps": [],
+      "pull_request": 519,
+      "results": [],
+      "retry_at": null,
+      "retry_eligible": false,
+      "schema_version": 1,
+      "scope": "pull_request",
+      "source_head_sha": "4f373884d89f8432cf42f0fb5a1a9450bc2d3db9",
+      "status": "pass"
+    }
+  },
+  "repository": "Strukturpiloten/boxferry",
+  "reruns": {},
+  "run_attempt": 1,
+  "run_id": 50590256585,
+  "scan_after": "Y3Vyc29yOnYyOpK0MjAyNi0xMC0yOFQyMzoxMzozN1rPAAAAAS2NEDE=",
+  "scan_cursor": 519,
+  "scan_ordinary_next": false,
+  "scan_recovery": {
+    "after": "Y3Vyc29yOnYyOpK0MjAyNi0xMC0yNFQyMzoxMjoxN1rPAAAAASoGKBI=",
+    "number": 489,
+    "refusals": 0
+  },
+  "schema": 1,
+  "state_source": "incomplete-observation",
+  "workflow_path": ".github/workflows/dependency-eligibility.yml"
+}

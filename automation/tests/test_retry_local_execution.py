@@ -175,6 +175,7 @@ class StockLocalExecutionTests(unittest.TestCase):
         refusals: dict[str, str] = {}
         consumed: list[str] = []
         inert_open = case.api.open
+        outer_policy = retry_selection.source_policy(case.api.repository)
 
         def authenticate(challenge: str, meter: RequestMeter) -> scoped_bridge.ApprovedSelection:
             nonlocal expected
@@ -358,11 +359,8 @@ class StockLocalExecutionTests(unittest.TestCase):
             (original_visit,) = receiver_changes
             self.assertIs(case.receiver, original_visit.receiver)
             self.assertIsNot(live_receiver(), original_visit.receiver)
-            # The stock service has restored its unselected source policy.
-            self.assertIs(
-                retry_selection.source_policy(case.api.repository),
-                retry_selection.ProducerPolicy.LEGACY,
-            )
+            # The scoped fixture must restore the policy of the enclosing source.
+            self.assertIs(retry_selection.source_policy(case.api.repository), outer_policy)
             with self.assertRaisesRegex(
                 recovery.RecoveryRefused, "^subject reconciliation lacks the exact live receiver$"
             ):

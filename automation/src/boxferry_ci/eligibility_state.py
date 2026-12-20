@@ -14,9 +14,13 @@ BOXFERRY_REPOSITORY = "Strukturpiloten/boxferry"
 ADMISSION_RECEIPT_CONTEXT = "admission_receipt_context"
 ADMISSION_CONTEXT_PREFIX = "boxferry admission v2/"
 HISTORICAL_REPORT = "independently-evaluated-historical-hint"
+NATIVE_OBSERVATION_ROOT = "native_observation_root"
+NATIVE_OBSERVATION_INTERRUPTED = "native_observation_interrupted"
+NATIVE_OBSERVATION_DEFERRED = "native_observation_deferred"
 MAX_OBSERVATION_GAPS = 100
 MAX_PENDING = 100
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+NATIVE_RETAINED_PREPARATION_LOCATOR = "native_retained_preparation_locator"
 SCOPED_RETAINED_OBSERVATION = "scoped_retained_observation"
 
 
@@ -309,6 +313,38 @@ def decode_scoped_observation(payload: dict[str, Any]) -> dict[str, Any]:
     return raw
 
 
+def decode_native_retained_locator(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """A carried locator can point to S, but cannot itself establish S or R."""
+    if NATIVE_RETAINED_PREPARATION_LOCATOR not in payload:
+        return None
+    raw = _observation_record(
+        payload[NATIVE_RETAINED_PREPARATION_LOCATOR],
+        "implementation run attempt pr original target",
+    )
+    if not (
+        payload.get("repository") == BOXFERRY_REPOSITORY
+        and _observation_hash(raw["implementation"], 40)
+        and raw["implementation"] == payload.get("implementation_revision")
+        and _observation_hash(raw["target"], 40)
+        and all(_observation_id(raw[key]) for key in ("run", "attempt", "pr", "original"))
+        and type(payload.get("run_id")) is int
+        and raw["attempt"] == 1
+        and raw["pr"] < 2**31
+        and raw["original"] < raw["run"] <= payload["run_id"]
+    ):
+        raise EligibilityError("invalid native retained preparation locator")
+    if raw["run"] == payload["run_id"]:
+        observation = decode_scoped_observation(payload)
+        binding = observation["binding"]
+        if observation["stage"] != "preparation" or (raw["pr"], raw["original"], raw["target"]) != (
+            binding["birth"]["pr"],
+            binding["birth"]["run"],
+            binding["target"],
+        ):
+            raise EligibilityError("native retained locator does not bind this preparation")
+    return raw
+
+
 def validate_state(
     value: dict[str, Any],
     *,
@@ -331,6 +367,25 @@ def validate_state(
         type(value["run_attempt"]) is not int or value["run_attempt"] < 1
     ):
         raise EligibilityError("trusted service artifact has an invalid run attempt")
+    native_markers = value.keys() & {
+        NATIVE_OBSERVATION_ROOT,
+        NATIVE_OBSERVATION_INTERRUPTED,
+        NATIVE_OBSERVATION_DEFERRED,
+    }
+    if native_markers:
+        root = value[next(iter(native_markers))]
+        frontier = value.get("recovery_frontier")
+        if (
+            len(native_markers) != 1
+            or repository != BOXFERRY_REPOSITORY
+            or (NATIVE_OBSERVATION_INTERRUPTED not in value and value.get("run_attempt") != 1)
+            or not isinstance(root, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", root)
+            or not isinstance(frontier, dict)
+            or frontier.get("observation_only") is not True
+            or frontier.get("authority") is not False
+        ):
+            raise EligibilityError("native observation root is invalid for this checkpoint")
     observed = utc(value.get("observed_at"))
     if observed > now:
         raise EligibilityError("trusted artifact observation is in the future")

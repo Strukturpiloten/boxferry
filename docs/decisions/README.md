@@ -8,6 +8,9 @@ active table; superseded records are history and are read only when that history
 
 ## Proposed decisions
 
+[ADR 0107](0107-native-dependency-retry-prefix.md) proposes GitHub-native preparation and
+one-use accounting for a bounded BoxFerry dependency retry.
+
 [ADR 0106](0106-durable-dependency-retry-accounting.md) proposes default-off same-job
 accounting for dependency PR retries, with durable charges and verified writer closure.
 

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.request import Request
 
 from boxferry_ci import eligibility as core
+from boxferry_ci import retry_selection
 
 ORIGINAL = 42
 ENDPOINT = f"actions/runs/{ORIGINAL}/rerun-failed-jobs"
@@ -15,6 +16,9 @@ ENDPOINT = f"actions/runs/{ORIGINAL}/rerun-failed-jobs"
 
 class RetainedRetryTransportTests(TestCase):
     def setUp(self) -> None:
+        self.enterContext(
+            patch.object(retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.LEGACY)
+        )
         self.wall = datetime(2026, 12, 17, tzinfo=UTC)
         self.monotonic = 100.0
         self.opens: list[tuple[Request, float]] = []

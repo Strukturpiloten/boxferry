@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from hashlib import sha256
 from hmac import compare_digest, digest
 from secrets import token_bytes
 from threading import Lock
@@ -115,13 +116,22 @@ def _run_scope(
     run: dict[str, Any],
     birth: subject.Subject,
 ) -> ledger.RunScope:
+    _require(api.repository == birth.repository, "selected writer repository or branch changed")
+    return _run_scope_for_repository(api, run, birth.repository_id)
+
+
+def _run_scope_for_repository(
+    api: core.GitHub,
+    run: dict[str, Any],
+    repository_id: int,
+) -> ledger.RunScope:
     repo = run.get("repository")
     if not isinstance(repo, dict):
         raise recovery.RecoveryRefused("selected writer lacks numeric repository identity")
     _require(
-        repo.get("full_name") == api.repository == birth.repository
+        repo.get("full_name") == api.repository
         and type(repo.get("id")) is int
-        and repo["id"] == birth.repository_id
+        and repo["id"] == repository_id
         and run.get("head_branch") == "main",
         "selected writer repository or branch changed",
     )
@@ -150,9 +160,15 @@ def _run_scope(
 
 def _receipt(
     api: core.GitHub,
-    grant: selection.ScopedSubjectGrant,
     original: core.Candidate,
     receipt: core.VerifiedCandidateReceipt,
+    *,
+    reader: str,
+    repository_id: int,
+    earliest_publication: datetime,
+    writer_run: int,
+    writer_created_at: datetime,
+    verify_body: bool = False,
 ) -> ledger.ReceiptBinding:
     report = receipt.report
     publisher = receipt.publisher_identity
@@ -161,7 +177,7 @@ def _receipt(
         and len(publisher) == 12
         and recovery.report_matches(report, original)
         and core.admission_report_context(report)
-        == core.admission_status_name(grant.original_reader, "pull_request", original.number)
+        == core.admission_status_name(reader, "pull_request", original.number)
         and "ordinary_receipt_context" not in report
         and "fresh_binding" not in report
         and "evidence_kind" not in report
@@ -172,29 +188,30 @@ def _receipt(
     opened, completed = core.utc(publisher[7]), core.utc(publisher[8])
     metadata = receipt.enrolled_metadata
     _require(
-        grant.original_created_at <= opened <= completed < grant.writer_created_at
+        earliest_publication <= opened <= completed < writer_created_at
         and type(publisher[11]) is int
-        and publisher[11] == grant.birth.subject.repository_id
+        and publisher[11] == repository_id
         and publisher[10] == api.repository
         and metadata is not None
-        and receipt.run_id < grant.writer.scope.run,
+        and receipt.run_id < writer_run,
         "selected receipt or preparation has contradictory publisher chronology",
     )
     artifact = receipt.artifact_identity
-    _require(
-        artifact is not None
-        and len(artifact) == 3
-        and isinstance(artifact[2], str)
-        and artifact[2].startswith("sha256:")
-        and subject._sha(artifact[2][7:], 64),
-        "selected receipt lacks the live authenticated archive digest",
-    )
+    digest_value = artifact[2] if artifact is not None and len(artifact) == 3 else None
+    if (
+        not isinstance(digest_value, str)
+        or not digest_value.startswith("sha256:")
+        or not subject._sha(digest_value[7:], 64)
+    ):
+        raise recovery.RecoveryRefused(
+            "selected receipt lacks the live authenticated archive digest"
+        )
     assert metadata is not None
     exact_publisher, exact_archive = metadata
     assert isinstance(exact_archive, tuple)
     timeline = tuple(value for value in exact_archive[3:] if isinstance(value, datetime))
     _require(len(timeline) == 4, "selected archive lacks exact timing evidence")
-    context = core.admission_status_name(grant.original_reader, "pull_request", original.number)
+    context = core.admission_status_name(reader, "pull_request", original.number)
     status = next((row for row in receipt.status_page or () if row.context == context), None)
     _require(
         status is not None
@@ -203,10 +220,33 @@ def _receipt(
         "selected status chronology disagrees with the completed publisher",
     )
     with api.receipt_budget():
+        if verify_body:
+            _require(
+                publisher[4] == original.base and publisher[9] == reader,
+                "selected receipt publisher differs from the exact base and reader",
+            )
+            state = core.validate_state(
+                core.run_artifact(
+                    api,
+                    receipt.run_id,
+                    require_explicit_live_artifact=True,
+                    expected_digest=digest_value[7:],
+                ),
+                repository=api.repository,
+                run_id=receipt.run_id,
+                implementation=reader,
+                now=writer_created_at,
+            )
+            _require(
+                state["run_attempt"] == receipt.run_attempt
+                and core.utc(state["observed_at"]) == receipt.observed_at
+                and state["reports"].get(original.head) == report,
+                "selected receipt body differs from its authenticated archive",
+            )
         _require(core.live_candidate_receipts(api, receipt), "selected completed receipt moved")
     return ledger.ReceiptBinding.from_receipt(
         ledger.Graph.from_candidate(original),
-        grant.original_reader,
+        reader,
         receipt,
         retry_routes._digest(
             publisher,
@@ -221,6 +261,36 @@ def _receipt(
     )
 
 
+def _live_writer(
+    api: core.GitHub,
+    context: recovery.ServiceContext,
+    repository_id: int,
+    implementation: str,
+    branch: str,
+) -> tuple[ledger.RunScope, dict[str, Any]]:
+    actor = api.get(f"actions/runs/{context.run_id}")
+    writer = _run_scope_for_repository(api, actor, repository_id)
+    exact = api.get(f"actions/runs/{writer.run}/attempts/{writer.attempt}")
+    admission_job.check_receipt_registration(api)
+    for details in (actor, exact):
+        admission_job.check_receipt_publisher_origin(api, details)
+    _require(
+        writer.run == context.run_id
+        and writer.attempt == context.attempt == 1
+        and all(
+            key in exact and key in actor and exact[key] == actor[key]
+            for key in admission_job.PUBLISHER_FIELDS
+        )
+        and actor.get("status") == "in_progress"
+        and "conclusion" in actor
+        and actor["conclusion"] is None
+        and fresh_binding.provider_second(actor.get("created_at")) == context.created_at
+        and core.trusted_run(api, actor, implementation, branch, require_success=False),
+        "selected live writer chronology changed",
+    )
+    return writer, actor
+
+
 def _writer(
     api: core.GitHub,
     scoped: ScopedRetry,
@@ -230,29 +300,14 @@ def _writer(
     implementation: str,
     branch: str,
 ) -> ledger.RunScope:
-    actor = api.get(f"actions/runs/{context.run_id}")
-    writer = _run_scope(api, actor, scoped.birth)
-    exact = api.get(f"actions/runs/{writer.run}/attempts/{writer.attempt}")
-    admission_job.check_receipt_registration(api)
-    for details in (actor, exact):
-        admission_job.check_receipt_publisher_origin(api, details)
+    _require(api.repository == scoped.birth.repository, "selected writer repository changed")
+    writer, _ = _live_writer(api, context, scoped.birth.repository_id, implementation, branch)
     _require(
         writer == grant.writer.scope
-        and writer.attempt == context.attempt == 1
-        and all(
-            key in exact and key in actor and exact[key] == actor[key]
-            for key in admission_job.PUBLISHER_FIELDS
-        )
-        and actor.get("status") == "in_progress"
-        and "conclusion" in actor
-        and actor["conclusion"] is None
-        and fresh_binding.provider_second(actor.get("created_at"))
-        == context.created_at
-        == grant.writer_created_at
+        and context.created_at == grant.writer_created_at
         and fresh_binding.provider_second(run.get("created_at"))
         == grant.original_created_at
-        <= context.created_at
-        and core.trusted_run(api, actor, implementation, branch, require_success=False),
+        <= context.created_at,
         "selected original or live writer chronology changed",
     )
     return writer
@@ -283,6 +338,357 @@ def _jobs(api: core.GitHub, grant: selection.ScopedSubjectGrant, run: dict[str, 
     )
 
 
+def _ordinary_protection(
+    api: core.GitHub, original: core.Candidate, branch: str
+) -> tuple[list[dict[str, Any]], str]:
+    _require(
+        core.pr_candidate(api, original.number, expected_target=branch) == original,
+        "selected ordinary graph changed",
+    )
+    return recovery.active_queue_protection(api, branch)
+
+
+def _ordinary_hint(
+    api: core.GitHub, run: dict[str, Any], original: core.Candidate
+) -> dict[str, Any] | None:
+    hint = recovery.hint_artifact(api, run)
+    if hint is None:
+        return None
+    exact_hint = recovery.candidate_hint(api, run, original, artifact=hint)
+    _require(
+        (exact_hint["candidate_sha"], exact_hint["base_sha"]) == (original.head, original.base),
+        "selected original attempt hint names another graph",
+    )
+    return exact_hint
+
+
+def _ordinary_policy(
+    api: core.GitHub,
+    original: core.Candidate,
+    implementation: str,
+    tree: dict[str, str] | None = None,
+) -> tuple[str, str, bytes]:
+    policy = recovery.authority(
+        api, original.base, recovery.inventory(api, original.base) if tree is None else tree
+    )
+    _require(policy[0] == implementation, "selected original reader policy changed")
+    return policy
+
+
+@dataclass(frozen=True, slots=True)
+class OrdinaryEvidence:
+    """Provider facts for admission and reproof, without an effect capability."""
+
+    original: core.Candidate
+    run: dict[str, Any]
+    jobs: list[dict[str, Any]]
+    original_created_at: datetime
+    waited_until: datetime
+    mature_at: datetime
+    original_attempt_digest: str
+    jobs_digest: str
+    receipt: ledger.ReceiptBinding
+    writer: ledger.RunScope
+    writer_job: int
+    writer_created_at: datetime
+    graph_digest: str
+    policy_digest: str
+    protection_digest: str
+    hint_digest: str | None
+    repository_id: int
+    pr_id: int
+    pr_node: str
+    source_ref: str
+
+    @property
+    def original_run(self) -> int:
+        return self.run["id"]
+
+    @property
+    def original_workflow_id(self) -> int:
+        return self.run["workflow_id"]
+
+
+def _native_pr(
+    api: core.GitHub, original: core.Candidate, repository_id: int
+) -> tuple[int, str, str]:
+    pr = api.get(f"pulls/{original.number}")
+    _require(
+        core.pr_identity(pr, api.repository, original.number, expected_target="main")
+        == ("main", original.head, original.source_head, original.actor_login, original.actor_type)
+        and pr.get("draft") is False
+        and type(pr.get("id")) is int
+        and pr["id"] > 0
+        and isinstance(pr.get("node_id"), str)
+        and bool(pr["node_id"])
+        and isinstance(pr["head"].get("ref"), str)
+        and bool(pr["head"]["ref"])
+        and type(pr["user"].get("id")) is int
+        and pr["user"]["id"] == 29139614
+        and pr["base"].get("sha") == original.base
+        and all(
+            isinstance(repo := pr[key].get("repo"), dict)
+            and type(repo.get("id")) is int
+            and repo["id"] == repository_id
+            and repo.get("full_name") == api.repository
+            for key in ("base", "head")
+        ),
+        "original does not have the same-repository native Renovate PR identity",
+    )
+    return pr["id"], pr["node_id"], pr["head"]["ref"]
+
+
+def _native_cargo_graph(api: core.GitHub, original: core.Candidate) -> tuple[dict[str, str], str]:
+    base, head, tested = original.base, original.source_head, original.head
+    recovery.ordered_merge(api, tested, base, head)
+    comparison = api.get(f"compare/{base}...{head}")
+    files = comparison.get("files")
+    _require(
+        comparison.get("status") == "ahead"
+        and isinstance(merge_base := comparison.get("merge_base_commit"), dict)
+        and merge_base.get("sha") == base
+        and isinstance(base_commit := comparison.get("base_commit"), dict)
+        and base_commit.get("sha") == base
+        and isinstance(files, list)
+        and len(files) == 1
+        and isinstance(files[0], dict)
+        and files[0].get("filename") == "Cargo.lock",
+        "original native source is not a same-base Cargo.lock-only update",
+    )
+    modes: dict[str, dict[str, str]] = {sha: {} for sha in (base, head, tested)}
+    trees = {sha: recovery.inventory(api, sha, modes=modes[sha]) for sha in modes}
+    recovery.ordinary_native_changes(api, comparison, original, base, trees, modes)
+    _require(
+        all(mode.get("Cargo.lock") == "100644" for mode in modes.values())
+        and trees[base]["Cargo.lock"] != trees[head]["Cargo.lock"]
+        and trees[head]["Cargo.lock"] == trees[tested].get("Cargo.lock")
+        and core.changed_paths(api, original) == ["Cargo.lock"]
+        and modes[base] == modes[tested]
+        and {path for path in trees[base] if trees[base][path] != trees[tested][path]}
+        == {"Cargo.lock"},
+        "original tested graph is not the regular Cargo.lock-only update",
+    )
+    _require(
+        modes[base].get(core.WORKFLOW_PATH) == "100644",
+        "protected listener caller is not a regular file",
+    )
+    return trees[base], trees[base][core.WORKFLOW_PATH]
+
+
+def _earliest_original(
+    api: core.GitHub, original: core.Candidate, repository_id: int, workflow_id: int, ref: str
+) -> dict[str, Any]:
+    source = core.revision(original.source_head)
+    page = api.get(
+        f"actions/workflows/{workflow_id}/runs?head_sha={source}&event=pull_request&per_page=20"
+    )
+    rows = page.get("workflow_runs")
+    if (
+        not isinstance(rows, list)
+        or type(page.get("total_count")) is not int
+        or not 1 <= page["total_count"] == len(rows) < 20
+    ):
+        raise recovery.RecoveryRefused("original CI registration census is incomplete")
+    for run in rows:
+        _require(
+            isinstance(run, dict)
+            and core.candidate_run(api, run, source)
+            and run.get("event") == "pull_request"
+            and type(run.get("workflow_id")) is int
+            and run["workflow_id"] == workflow_id
+            and type(run.get("run_number")) is int
+            and run["run_number"] > 0
+            and type(run.get("id")) is int
+            and run["id"] > 0
+            and run.get("head_branch") == ref
+            and all(
+                type(run[key].get("id")) is int and run[key]["id"] == repository_id
+                for key in ("repository", "head_repository")
+            )
+            and isinstance(prs := run.get("pull_requests"), list)
+            and len(prs) == 1
+            and isinstance(prs[0], dict)
+            and type(prs[0].get("number")) is int
+            and prs[0]["number"] == original.number,
+            "original CI census has ambiguous event, registration or PR associations",
+        )
+    ordered = sorted(rows, key=lambda run: run["run_number"])
+    chronology = [fresh_binding.provider_second(run.get("created_at")) for run in ordered]
+    _require(
+        chronology == sorted(chronology)
+        and all(len({run[key] for run in rows}) == len(rows) for key in ("run_number", "id")),
+        "original CI census has contradictory sequence or chronology",
+    )
+    return ordered[0]
+
+
+def _native_ordinary_reader_blobs(
+    api: core.GitHub, original: core.Candidate, implementation: str, deadline: float
+) -> None:
+    """Authenticate the fixed reader closure once in this proof's empty digest scope."""
+    objects = api._ordinary_objects
+    digests = api._retained_reader_digests
+    _require(
+        objects is not None
+        and objects.selected_original == original
+        and api._scheduled_work is not None
+        and digests is not None
+        and not digests,
+        "ordinary reader batch requires the exact fresh native proof scope",
+    )
+    assert objects is not None and digests is not None
+    tree = core.immutable_tree(api, implementation, fresh=True)
+    modes: dict[str, str] = {}
+    files = recovery._inventory_from_tree(tree, modes)
+    paths = recovery.READER_CLOSURE
+    _require(
+        all(
+            (api.repository, revision) in objects.trees
+            for revision in (original.base, original.source_head, original.head, implementation)
+        )
+        and len(set(paths)) == len(paths)
+        and all(modes.get(path) == "100644" for path in paths),
+        "ordinary reader batch lacks complete bounded regular tree inventories",
+    )
+    entries = {path: (modes[path], files[path]) for path in paths}
+    bodies = core._read_native_immutable_blobs(api, implementation, entries, deadline=deadline)
+    _require(
+        bodies.keys() == entries.keys(),
+        "ordinary reader batch differs from the protected closure",
+    )
+    # The stock reader_closure still matches local executing bytes and reader
+    # contract 2 against these digests and the same exact tree. Neither the
+    # bodies nor the tree are transferred to the final pass.
+    digests.update(
+        ((api.repository, implementation, path, mode, oid), sha256(bodies[path]).digest())
+        for path, (mode, oid) in entries.items()
+    )
+
+
+def authenticate_ordinary(
+    api: core.GitHub,
+    context: recovery.ServiceContext,
+    original: core.Candidate,
+    receipt: core.VerifiedCandidateReceipt,
+    implementation: str,
+    branch: str,
+    *,
+    batch_reader: bool = False,
+) -> OrdinaryEvidence:
+    """Read the exact native same-base evidence inside the caller's paid proof window."""
+    from . import retry_cutover
+
+    _require(
+        api.repository == admission_job.REPOSITORY
+        and branch == "main"
+        and not context.can_effect
+        and not context.can_prepare
+        and context.retry_accounting is None
+        and type(context.run_id) is int
+        and context.run_id > 0
+        and type(context.attempt) is int
+        and context.attempt == 1
+        and type(original.number) is int
+        and original.number > 0
+        and (original.scope, original.actor_login, original.actor_type)
+        == ("pull_request", "renovate[bot]", "Bot"),
+        "native ordinary evidence requires the fenced first BoxFerry PR listener invocation",
+    )
+    api.check_scheduled_work()
+    repository_id, workflow_id = fresh_binding.repository_identity(api)
+    pr_id, pr_node, source_ref = _native_pr(api, original, repository_id)
+    protection = _ordinary_protection(api, original, branch)
+    tree, caller_blob = _native_cargo_graph(api, original)
+    writer, actor = _live_writer(api, context, repository_id, implementation, branch)
+    _require(
+        actor["event"] == "schedule"
+        and writer.caller_sha == original.base
+        and len(actor["referenced_workflows"]) == 1,
+        "native ordinary evidence requires the exact protected scheduled writer",
+    )
+    caller = recovery.required_file(api, core.WORKFLOW_PATH, writer.caller_sha, tree)
+    retry_cutover.normalized_caller(caller, implementation)
+    jobs = fresh_binding.exact_attempt_jobs(api, writer.run, writer.attempt)
+    _require(len(jobs) == 1, "scheduled writer has no unique effect job")
+    writer_job = fresh_binding.job_provider(
+        api,
+        actor,
+        name=fresh_binding.LISTENER_JOB,
+        jobs=jobs,
+        active_states=frozenset({"in_progress"}),
+    )
+    earliest = _earliest_original(api, original, repository_id, workflow_id, source_ref)
+    if batch_reader:
+        _native_ordinary_reader_blobs(api, original, implementation, api.deadline)
+    failure = retry_evidence.boxferry_age_failure(
+        api,
+        original,
+        earliest["id"],
+        implementation,
+        require_all_checks=True,
+        require_native_caller=True,
+    )
+    run = failure.run
+    _require(
+        all(
+            run.get(key) == earliest.get(key)
+            for key in ("id", "run_number", "workflow_id", "head_branch", "created_at")
+        )
+        and fresh_binding.provider_second(run["created_at"])
+        <= failure.waited_until
+        <= fresh_binding.provider_second(run["updated_at"])
+        < context.created_at
+        and receipt.observed_at is not None
+        and failure.mature_at <= receipt.observed_at,
+        "ordinary original or its matured receipt has contradictory chronology",
+    )
+    hint = _ordinary_hint(api, run, original)
+    receipt_binding = _receipt(
+        api,
+        original,
+        receipt,
+        reader=implementation,
+        repository_id=repository_id,
+        earliest_publication=failure.waited_until,
+        writer_run=writer.run,
+        writer_created_at=context.created_at,
+        verify_body=True,
+    )
+    policy = _ordinary_policy(api, original, implementation, tree)
+    _require(
+        _native_pr(api, original, repository_id) == (pr_id, pr_node, source_ref)
+        and _earliest_original(api, original, repository_id, workflow_id, source_ref) == earliest
+        and api.get(f"actions/runs/{run['id']}") == run
+        and api.get(f"actions/runs/{writer.run}") == actor
+        and core.target_revision(api, branch) == original.base,
+        "ordinary protected source, original census, PR or scheduled writer changed",
+    )
+    api.check_scheduled_work()
+    api.check_deadline()
+    return OrdinaryEvidence(
+        original=original,
+        run=run,
+        jobs=failure.jobs,
+        original_created_at=fresh_binding.provider_second(run["created_at"]),
+        waited_until=failure.waited_until,
+        mature_at=failure.mature_at,
+        original_attempt_digest=retry_routes.attempt_digest(run),
+        jobs_digest=retry_routes._digest(failure.jobs),
+        receipt=receipt_binding,
+        writer=writer,
+        writer_job=writer_job["id"],
+        writer_created_at=context.created_at,
+        graph_digest=retry_routes._digest(asdict(original), None, original.base),
+        policy_digest=retry_routes._digest(policy[0], policy[1], policy[2].hex(), caller_blob),
+        protection_digest=retry_routes._digest(protection),
+        hint_digest=retry_routes._digest(hint) if hint is not None else None,
+        repository_id=repository_id,
+        pr_id=pr_id,
+        pr_node=pr_node,
+        source_ref=source_ref,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _OrdinaryProof:
     api: core.GitHub
@@ -301,28 +707,25 @@ class _OrdinaryProof:
         target = original.base
         route = ledger.Route.ORDINARY
         _subject(api, scoped, original, branch)
-        _require(
-            core.pr_candidate(api, original.number, expected_target=branch) == original,
-            "selected ordinary graph changed",
-        )
-        protection = recovery.active_queue_protection(api, branch)
+        protection = _ordinary_protection(api, original, branch)
         run = retry_evidence.prove_boxferry_age_failure(
             api, original, scoped.birth.run, implementation
         )
-        hint = recovery.hint_artifact(api, run)
-        if hint is not None:
-            exact_hint = recovery.candidate_hint(api, run, original, artifact=hint)
-            _require(
-                (exact_hint["candidate_sha"], exact_hint["base_sha"])
-                == (original.head, original.base),
-                "selected original attempt hint names another graph",
-            )
+        _ordinary_hint(api, run, original)
         writer = _writer(api, scoped, context, grant, run, implementation, branch)
         _jobs(api, grant, run)
-        receipt_binding = _receipt(api, grant, original, receipt)
+        receipt_binding = _receipt(
+            api,
+            original,
+            receipt,
+            reader=grant.original_reader,
+            repository_id=grant.birth.subject.repository_id,
+            earliest_publication=grant.original_created_at,
+            writer_run=writer.run,
+            writer_created_at=grant.writer_created_at,
+        )
         original_digest = retry_routes.attempt_digest(run)
-        policy = recovery.authority(api, original.base, recovery.inventory(api, original.base))
-        _require(policy[0] == implementation, "selected original reader policy changed")
+        policy = _ordinary_policy(api, original, implementation)
         return retry_routes.RouteProof(
             writer,
             ledger.Binding(

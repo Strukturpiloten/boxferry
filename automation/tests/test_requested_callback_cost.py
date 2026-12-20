@@ -26,6 +26,7 @@ from test_eligibility import (
     REPOSITORY,
     SOURCE,
     ci_run,
+    legacy_producer,
     pr_metadata,
     run_metadata,
     state_payload,
@@ -335,6 +336,12 @@ class RequestedCallbackCostTests(unittest.TestCase):
         return cost
 
     def test_requested_ordinary_pass_hold_and_queue_preserve_evidence_and_effects(self) -> None:
+        for legacy in (False, True):
+            mode = legacy_producer if legacy else nullcontext()
+            with self.subTest(legacy=legacy), mode:
+                self.check_requested_ordinary_pass_hold_and_queue(legacy=legacy)
+
+    def check_requested_ordinary_pass_hold_and_queue(self, *, legacy: bool) -> None:
         for scope, hold in (
             ("pull_request", False),
             ("pull_request", True),
@@ -364,11 +371,25 @@ class RequestedCallbackCostTests(unittest.TestCase):
                     if name != "post_identity_total" and row is not None
                 ]
                 if scope == "pull_request":
-                    self.assertEqual(total["requests"] - sum(row["requests"] for row in named), 1)
                     self.assertEqual(
-                        total["elapsed_ms"] - sum(row["elapsed_ms"] for row in named), 125
+                        total["requests"] - sum(row["requests"] for row in named), int(legacy)
                     )
-                    self.assertIn("/actions/workflows/ci.yml/runs?", observed.provider.opens[-1][1])
+                    self.assertEqual(
+                        total["elapsed_ms"] - sum(row["elapsed_ms"] for row in named),
+                        125 if legacy else 0,
+                    )
+                    legacy_run_list = (
+                        f"/actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
+                    )
+                    if legacy:
+                        self.assertTrue(observed.provider.opens[-1][1].endswith(legacy_run_list))
+                    else:
+                        self.assertFalse(
+                            any(
+                                url.endswith(legacy_run_list)
+                                for _, url, _ in observed.provider.opens
+                            )
+                        )
                 for name in ("source_selection", "evaluation", "status_confirmation"):
                     row = cost[name]
                     self.assertGreater(row["requests"], 0)
@@ -581,6 +602,7 @@ class RequestedCallbackCostTests(unittest.TestCase):
             self.assertEqual(observed.costs, [])
             self.assertEqual(observed.error is not None, refuse)
 
+    @legacy_producer
     def test_requested_retained_path_marks_reached_fenced_processing(self) -> None:
         candidate = core.Candidate(BASE, HEAD, 17, SOURCE, "renovate[bot]", "Bot", "pull_request")
         binding = recovery.RetainedBinding(candidate, BASE, "1" * 64)
@@ -599,6 +621,29 @@ class RequestedCallbackCostTests(unittest.TestCase):
             cost["retained_processing"],
             {"elapsed_ms": 0, "requests": 0, "shared_ancestry_requests": 0},
         )
+        self.assertIsNone(cost["evaluation"])
+        self.assertIsNone(cost["status_confirmation"])
+
+    def test_native_requested_retained_path_stays_observation_only(self) -> None:
+        candidate = core.Candidate(BASE, HEAD, 17, SOURCE, "renovate[bot]", "Bot", "pull_request")
+        binding = recovery.RetainedBinding(candidate, BASE, "1" * 64)
+        with (
+            patch.object(recovery, "probe_retained", return_value=binding),
+            patch.object(recovery, "recover_retained", wraps=recovery.recover_retained) as recover,
+            patch.object(recovery, "native_listener", wraps=recovery.native_listener) as native,
+        ):
+            observed = self.visit("pull_request", measured=True)
+        recover.assert_not_called()
+        native.assert_not_called()
+        self.assertIsNone(observed.error)
+        assert observed.state is not None
+        self.assertTrue(observed.state["recovery_frontier"]["observation_only"])
+        self.assertEqual(observed.state["reports"], {})
+        self.assertEqual(observed.state["reruns"], {})
+        self.assertEqual(observed.state["recoveries"], {})
+        self.assertEqual(observed.provider.posts, [])
+        (cost,) = observed.costs
+        self.assertIsNone(cost["retained_processing"])
         self.assertIsNone(cost["evaluation"])
         self.assertIsNone(cost["status_confirmation"])
 

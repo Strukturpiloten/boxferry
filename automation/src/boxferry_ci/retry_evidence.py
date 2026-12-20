@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -304,21 +305,52 @@ def prove_boxferry_age_failure(
     *,
     retained: RetainedBinding | None = None,
 ) -> dict[str, Any]:
-    """Prove O/P/H's failed first PR attempt within the owner's existing proof window."""
+    """Prove the failed first PR attempt for the existing route."""
+    return boxferry_age_failure(api, candidate, run_id, authority, retained=retained).run
+
+
+@dataclass(frozen=True)
+class BoxFerryAgeFailure:
+    run: dict[str, Any]
+    jobs: list[dict[str, Any]]
+    waited_until: datetime
+    mature_at: datetime
+
+
+def boxferry_age_failure(
+    api: core.GitHub,
+    candidate: core.Candidate,
+    run_id: int,
+    authority: str,
+    *,
+    retained: RetainedBinding | None = None,
+    require_all_checks: bool = False,
+    require_native_caller: bool = False,
+) -> BoxFerryAgeFailure:
+    """Return the paid attempt inventory and consumed age evidence, without authority."""
     from .admission_job import WAITER, attempt_graph_current, prove_failed_attempt
 
     if candidate.scope != "pull_request":
         raise core.EligibilityError("BoxFerry queue waiter has no PR age-only failure contract")
-    run, jobs = prove_failed_attempt(api, candidate, run_id, authority, retained=retained)
-    # This marker was written by the ordinary waiter at the original PR graph.
-    _prove_age_failure(api, run, candidate, jobs, authority, WAITER, None)
+    run, jobs = prove_failed_attempt(
+        api,
+        candidate,
+        run_id,
+        authority,
+        retained=retained,
+        require_all_checks=require_all_checks,
+        require_native_caller=require_native_caller,
+    )
+    timing = _prove_age_failure(api, run, candidate, jobs, authority, WAITER, None)
+    if timing is None:
+        raise core.EligibilityError("BoxFerry admission waiter lacks timed v2 evidence")
     if (
         not attempt_graph_current(api, candidate, retained)
         or api.get(f"actions/runs/{run_id}") != run
     ):
         raise core.EligibilityError("BoxFerry age proof graph or original attempt moved")
     api.check_deadline()
-    return run
+    return BoxFerryAgeFailure(run, jobs, *timing)
 
 
 def _prove_age_failure(
@@ -329,7 +361,7 @@ def _prove_age_failure(
     authority: str,
     waiter: str,
     historical_queue: bool | None,
-) -> None:
+) -> tuple[datetime, datetime] | None:
     from .fresh_binding import job_provider
 
     failures = [job.get("name") for job in jobs if job.get("conclusion") == "failure"]
@@ -350,6 +382,7 @@ def _prove_age_failure(
     lines = STAMP.findall(api.step_log(reader["id"], step["number"]))
     waited_before = core.utc(step.get("completed_at"))
     markers = log_json(lines, HOLD_MARKER.encode())
+    mature_at = None
     if not markers:
         if waiter != AGE_JOB:
             raise core.EligibilityError(
@@ -401,6 +434,9 @@ def _prove_age_failure(
             raise core.EligibilityError(
                 "original release-age marker differs from its waiting receipt"
             )
+        mature_at = max(
+            core.utc(row["retry_at"]) for row in report["results"] if row["status"] == "waiting"
+        )
     gate = job_provider(
         api, run, completed=True, name="Required CI", conclusion="failure", jobs=jobs
     )
@@ -419,3 +455,4 @@ def _prove_age_failure(
         raise core.EligibilityError(
             "Required CI did not report the age job as its sole selected failure"
         )
+    return (waited_before, mature_at) if mature_at is not None else None

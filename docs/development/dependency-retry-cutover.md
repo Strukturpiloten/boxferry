@@ -12,11 +12,21 @@ The listener's declared scopes cover effective branch rules and Actions check ev
 
 Retained-graph and retained-original retries publish the historical report under the context selected by the original immutable reader at its protected tested base. An adopted reader uses its own PR and authority context. A legacy reader at a base without the record uses the shared context. A historical failed-jobs request needs a prior completed, exact report that the original waiter can discover in that context. A current publication alone cannot authorize an effect. The historical evidence kind, retained-original queue requirement and stricter protections still apply. A newer hold blocks reuse of an old pass. An authority handoff cannot publish a receipt on behalf of the old reader.
 
+An enrolled hosted waiter confirms scoped status order after reading the exact archive and checks
+live expiry before returning it. A newer hold or failure in that scope blocks an older pass even
+when its archive is missing, expired or cannot be verified. An already observed incomplete success
+may still permit the prior exact receipt. The complete read fits the same per-poll limits and
+one 120-second waiter window.
+
+A live requested or completed merge-group callback locates the tested SHA. The listener
+independently verifies the current protected queue graph and publishes its own exact evaluation.
+The callback alone establishes neither a CI outcome nor retry authority.
+
 An enrolled hosted BoxFerry queue waiter can accept the newest scoped pass when the latest-run and exact-attempt responses differ only in their whole-second `updated_at` values. Both timestamps must enclose the publication and observation chronology and must be at or before the poll cutoff. After archive verification, the same poll confirms the exact attempt, latest run and complete ordered status page again, then checks the live expiry and deadline. All reads and archive redirects share the existing 12-request, ten-second lookup. Evidence that no longer fits that lookup remains unavailable. Only the exact queue wait receives this report. All PR, retained, publication and retry proofs continue to require exact publisher agreement.
 
 The hosted ordinary wait includes the scope and repository reads. A fresh-binding wait starts after initial source admission and includes the final source confirmation for a passing receipt. The client clamps socket timeouts and rejects proof after the deadline, including after a body read, JSON or archive decoding and cached proof lookup. These limits prevent late results from authorizing effects or passing a waiter. A body read can still return after the deadline because the socket timeout bounds blocking operations, and JSON and archive decoding run to completion. The enclosing workflow retains its own runtime limit.
 
-## Proposed retry for one BoxFerry PR
+## Proposed same-job accounting for one BoxFerry PR
 
 The installed producer still selects legacy behavior and has no installed protected owner for this route.
 The global version-2 cutover below reconciles the registered workflow's writer history.
@@ -41,6 +51,154 @@ The route remains proposed under [ADR 0106](../decisions/0106-durable-dependency
 Offline controls establish local behavior. Activation requires an approved protected owner, independently verified durable custody and writer isolation, and proof that the cold route fits the existing limits.
 A separately authorized hosted rehearsal with outbound effects disabled must show real pending-run replacement, complete sender coverage and no possible unrecorded charge or action.
 Hosted acceptance also needs unattended receipt reuse after intervening visits, a genuine post-maturity retry and a separate green protected queue run.
+
+## GitHub-native BoxFerry rollout
+
+[ADR 0107](../decisions/0107-native-dependency-retry-prefix.md) proposes the separate GitHub-native
+route. Its preparation workflow records the debit, and the same live scheduled listener visit
+must verify the ordered history and repeat admission before requesting one failed-jobs rerun.
+The earlier retained-original preparation observation and the eligibility receipt each keep
+their own role. Preparation registration, a new branch or a new reader pin grants no retry.
+
+1. **Land and distribute the compatible reader first.** Keep the existing workflow catalog for
+   this change. Independently qualify the signed distributed producer and both v2 receipt roles,
+   including the old event-base reader. Adopt the exact signed producer through a coherent pin
+   update while the old CI caller is still selected.
+2. **Admit the native opening marker, then register preparation.** Land the fixed pre-checkout
+   step in the native `Validation plan` after the compatible reader is selected. Review the
+   changed caller and full catalog. Then admit `.github/workflows/dependency-retry-prepare.yml`
+   with the real immutable producer pinned, its read-only metadata permissions and independent
+   runner capacity while the scheduled listener waits. Bind its actual numeric registration.
+   Keep the preparation registration unused before activation. Never use a placeholder pin.
+3. **Rehearse on the signed preactivation caller F.** Independently deny preparation dispatch,
+   failed-jobs dispatch and label writes. Record the replaced pending C attempt on F, along
+   with its observed registration and ordinal and the complete intervening writer history.
+   Verify the sender boundary in a later visit. A terminal result or missing archive alone
+   cannot prove what an unconfined writer did.
+
+   A cancelled callback can serve as the rehearsal only through the protected callback witness.
+   Review the exact F listener attempt and job, actual pending admission and a provider-owned
+   same-group replacement reason as separate evidence. Independently establish that preparation,
+   retries, labels and ref writes were physically denied for every payload and credential over
+   the covered interval. Bind separate scheduled C/1 executions on F before and after the
+   cancellation. Bind each execution to its numeric job and exact successful attempt.
+   The later schedule may also publish the protected observation checkpoint. Use the same
+   checkpoint and archive in the callback review and the observation root.
+
+   Record the pending admission, replacement observation and later terminal read separately.
+   Use `replaced_at` as the authenticated upper observation bound for displacement. A positively
+   identified terminal or group transition must show that the same R has already been replaced.
+   Independently bind the scheduler reason to that R and group and preserve the request spans.
+   The upper bound must precede the following schedule's actual execution. An observation at or
+   after that execution cannot close the bracket. Do not derive the bound from the runner-less
+   job's `started_at`, terminal `updated_at`, later page retrieval or a presumed replacing request.
+
+   For `executed_at`, capture an independently authenticated early execution marker from the exact
+   numeric job. When that schedule also publishes the checkpoint, the marker must be at or before
+   the archive's internal `observed_at`. An early evaluation step can supply this evidence. The
+   bypass-visibility log follows the state save and supplies separate protection evidence.
+   Record the publisher's internal state timestamp, later archive acquisition and independent
+   review before adoption. Generic annotations, group snapshots and empty job fields alone leave
+   the replacement unqualified. Keep the upstream run, replacing request and other effects
+   unresolved unless separately proved.
+
+   In the numeric job log of a completed F schedule, find
+   `Dependency eligibility preactivation bypass visibility:` followed by one JSON object.
+   The service emits it after saving state and sending normal status updates.
+   Match its `run`, `attempt`, `workflow`, `caller` and `reader` to the independently
+   verified C/1 execution. Positive evidence has `rules: "stable"`, `qualified: true`, and
+   `status: "visible"` for both organization ruleset 17023551 and repository ruleset 26438060.
+   Each visible entry includes `actor_count` and `actors_sha256` for the validated actor
+   projection. The statuses `omitted`, `unavailable` and `not-read`, an unstable rules
+   bracket, or a missing log line leave visibility unqualified. This observation supplies
+   no retry authority and does not replace the live protection reads.
+
+4. **Capture and review a successful pre-root observation.** On F, verify a genuinely completed
+   publisher and record its exact run, ordinal, caller, reader and raw archive digest. Carry the
+   held observation anchor and its inherited obligations into that later archive. Account for
+   every intervening scheduled or callback writer across adoption and verify the actual
+   publisher chronology. Hold activation if the transition does not fit the bounded proof.
+
+   An outage before the exact observation root is authenticated may interrupt continuity.
+   Bounded recovery can reopen at most two authenticated deferred visits. Exact publisher
+   disagreement, including a timestamp mismatch, refuses recovery. Restored history can
+   still leave a retry over budget or past expiry. Recovery neither refunds a charge nor
+   refreshes or extends any approved window.
+
+5. **Admit the protected records together, then allow an opening.** The signed activation B
+   is F's direct first-parent successor, with unchanged listener and admission pins.
+   First fix `automation/data/retry-prefix-epoch.json` and copy its complete contents into
+   `epoch` in `automation/data/retry-native-policy.json`. The policy binds F and the observed
+   IDs. The independent `automation/data/retry-native-approval.json` binds owner evidence,
+   source inventory and the policy's exact digest. Then construct
+   `automation/data/retry-native-observations.json` from the reviewed checkpoint, custody,
+   held anchor and the known approval, epoch and listener workflow blob identities. Admit
+   these records together on B. Their contents need neither B's own SHA nor a future ordinal.
+   Keep the exact observation root within the protected writer interval.
+
+   The retained policy in `.github/dependency-native-retained-policy.json` binds the same
+   approval and the separate bypass and Required CI proof before the opening. Both routes
+   verify the common effective rules and Required CI. Every retained stage also checks the
+   retained protection.
+
+   The dedicated Cargo supplier must be in place by activation and before the first genuine
+   opening. Preserve open mixed PR #362. The approved interval pins `.github/renovate.json`.
+   Authenticate the new PR identity, actual CI opening marker and original reader, exact graph
+   and complete PR/source and queue history. A missing or ambiguous opening marker leaves the
+   original ineligible. A branch spelling alone cannot establish a fresh opening.
+
+6. **Qualify the complete path in the hosted service.** Confirm the real token's access to
+   the plan log, provider attempt and Check metadata, full PR and queue history, exact returned
+   preparation run and immutable archive. Require effective rules and visible applicable bypass
+   information for retained originals. Reserve a cold visit before dispatch, including all
+   archive redirects, polling, prefix preflight, initial and final proof and the one send.
+   Preflight consumes paid reads on the same live C client and refuses overlapping spend or
+   exhausted capacity before dispatch. The native
+   listener uses the existing 500-request, 480-second visit envelope with 32 requests and
+   40 seconds reserved for service work. The separate preparation proof has a 120-request,
+   60-second metadata envelope. A changed input, missing proof, expired window,
+   unavailable provider view or insufficient budget defers the effect. A failed preparation
+   stays fenced unless the exact closed first attempt can be positively verified as non-issuing
+   under the immutable successful-preparation requirement. An uncertain dispatch cannot be
+   repeated. A committed debit stays spent after a listener interruption, including after
+   successful preparation.
+
+Bounded startup restores reviewed observations within the existing request and time reserves.
+It preserves ages, gaps, pending writers and known spend. The writer census and complete
+preparation prefix still decide whether a send may proceed. Without an observation root the
+listener uses stock restoration. Once a prior continuation is known, losing its root or marker
+fences native sends. Invalid roots or unsupported callback sequences also defer the effect
+while stock eligibility and receipt handling continue as available. An interrupted or unmarked
+success can keep subsequent visits fenced. Review the actual publisher chronology and carried
+archive before resuming. Re-adding the file alone establishes no continuity. A separately
+corroborated pending callback fits the writer proof only within its explicit single-callback
+bound. Unknown or additional pending writers defer the effect.
+
+Set one upfront epoch of at most twelve days and a measured ordinal cap before the first opening.
+For two weekly openings, allow time for both age holds, intervening visits and separate
+protected dispositions before the earliest epoch, approval or archive expiry. A moved-base
+second original needs all three retained stages within that same window. Fix capacity and its
+maximum lookup cost upfront. The exact protected record must fit its byte ceiling with all
+bridge rows and review evidence intact. A cancellation or failure uses an ordinal and leaves the original
+unspent only when the protected prefix proves no debit. A successful preparation charge spends
+that original's allowance permanently, including after a lost reply or C archive. The prefix
+can still block a duplicate after that loss. Same-topic reuse also needs the authenticated
+prior spend mirror, so losing it can fence a later opening without refunding the earlier one.
+
+Use the native retry line in the service job summary to distinguish a known preparation run,
+a charged allowance, an opener without confirmed acceptance, and an accepted request. The
+general recovery fence still applies. An accepted request leaves CI and queue results to be
+verified separately.
+
+Record unattended ordinary receipt reuse after intervening visits and a genuine ordinary retry
+after the age hold. Qualify moved-base recovery separately using a completed earlier retained
+preparation and an exact historical receipt for the original reader. If that visible receipt
+is missing, expired or unverifiable, leave the original fenced without an automatic refresh.
+Keep the exact original merge and independently confirm current main. A lagging retained PR base
+must agree across the authenticated PR reads and lie on the protected first-parent interval.
+In both cases record the separate protected queue result against current main. Preserve known
+spends and unresolved historical restrictions throughout. The finite preparation window closes on expiry or exhausted
+capacity. A new window requires separate review and accounted continuity.
 
 ## Activation and continuity
 

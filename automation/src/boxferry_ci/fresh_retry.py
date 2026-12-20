@@ -16,6 +16,8 @@ from . import fresh_binding as fresh
 from . import recovery
 from . import retry_evidence as age
 from .contracts import ContractError, object_value
+from .fresh_binding import LISTENER_JOB as LISTENER_JOB
+from .fresh_binding import exact_attempt_jobs as exact_attempt_jobs
 from .gate import verify_devcontainer_gate, verify_native_conformance
 from .planner import Comparison
 from .policy import Policy
@@ -31,7 +33,6 @@ GATE_JOB = "Required CI"
 GATE_STEP = "Require selected jobs and only planned skips"
 PODMAN = "Strukturpiloten/podman-lens"
 LISTENER_ID = 406751919
-LISTENER_JOB = "Trusted dependency metadata / Trusted dependency metadata"
 # Frozen #745 caller plus the fresh evidence opt-in, with automation literals normalized.
 CALLER_SHA256 = "40ca3efa462555ebff394c3981e5a15a3d111c8b3dc569b5f691a67a579b41e2"
 JOBS = {
@@ -157,20 +158,6 @@ class OriginalHold:
     publication: Publication
     wait_completed: datetime
     retry_at: datetime
-
-
-def exact_attempt_jobs(api: core.GitHub, run_id: int, attempt: int) -> list[dict[str, Any]]:
-    listing = api.get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-    jobs = listing.get("jobs")
-    if (
-        not isinstance(jobs, list)
-        or len(jobs) >= 100
-        or type(listing.get("total_count")) is not int
-        or listing["total_count"] != len(jobs)
-        or any(not isinstance(job, dict) for job in jobs)
-    ):
-        fresh.fail("fresh retry attempt inventory is incomplete")
-    return jobs
 
 
 def required_marker(raw: bytes, prefix: str) -> dict[str, Any]:

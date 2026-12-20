@@ -219,19 +219,6 @@ class OperatorDiagnostics(unittest.TestCase):
     def test_service_diagnostics_change_neither_requests_nor_checkpoint(self) -> None:
         candidate = core.Candidate(BASE, HEAD, 17, SOURCE, "renovate[bot]", "Bot", "pull_request")
         run = run_metadata(11)
-        older_base = "d" * 40
-        provider = {
-            "id": 50,
-            "run_attempt": 1,
-            "workflow_id": 60,
-            "event": "pull_request",
-            "head_sha": SOURCE,
-            "repository": {"full_name": REPOSITORY},
-            "head_repository": {"full_name": REPOSITORY},
-            "name": "CI",
-            "path": ".github/workflows/ci.yml",
-            "pull_requests": [{"number": 17, "head": {"sha": SOURCE}, "base": {"sha": older_base}}],
-        }
         visits = []
         observations = core.OperatorObservations()
         for diagnostics in (None, observations):
@@ -242,9 +229,6 @@ class OperatorDiagnostics(unittest.TestCase):
                     "actions/runs/11": run,
                     f"compare/{BASE}...main": {"status": "identical"},
                     "pulls?state=open&per_page=100&sort=updated&direction=desc": [{"number": 17}],
-                    f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20": {
-                        "workflow_runs": [provider]
-                    },
                 }
             )
             state = {"schema_version": 1, "first_seen": {}}
@@ -283,8 +267,8 @@ class OperatorDiagnostics(unittest.TestCase):
         self.assertEqual(payload["reruns"], {})
         self.assertEqual(payload["recoveries"], {})
         text = core.service_operator_summary(payload, observations)
-        self.assertIn("source association only", text)
-        self.assertIn("original event base, tested object and reader unverified", text)
+        self.assertIn("Exact CI run and attempt: unknown to this visit", text)
+        self.assertIn("no effect authority for this visit", text)
         self.assertIn("no matching receipt was found", text)
 
     def test_podman_212_hold_precedes_independent_old_base_rust_failures(self) -> None:

@@ -39,10 +39,11 @@ from datetime import UTC, datetime, timedelta
 from email.message import Message
 from enum import IntFlag, auto
 from functools import partial
+from hmac import compare_digest
 from http.client import HTTPException
 from pathlib import Path
-from threading import Lock
-from typing import IO, TYPE_CHECKING, Any, Protocol
+from threading import Lock, get_ident
+from typing import IO, TYPE_CHECKING, Any, Literal, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -51,6 +52,11 @@ from .eligibility_state import (
     ADMISSION_RECEIPT_CONTEXT,
     BOXFERRY_REPOSITORY,
     MAX_OBSERVATION_GAPS,
+    NATIVE_OBSERVATION_DEFERRED,
+    NATIVE_OBSERVATION_INTERRUPTED,
+    NATIVE_OBSERVATION_ROOT,
+    NATIVE_RETAINED_PREPARATION_LOCATOR,
+    SCOPED_RETAINED_OBSERVATION,
     SHA,
     WORKFLOW_PATH,
     EligibilityError,
@@ -58,6 +64,8 @@ from .eligibility_state import (
     ScheduledScan,
     admission_report_context,
     admission_status_name,
+    decode_native_retained_locator,
+    decode_scoped_observation,
     ordinary_status_name,
     revision,
     scheduled_cursor,
@@ -73,6 +81,7 @@ if TYPE_CHECKING:
     from .operational import SnapshotCache
     from .recovery import ServiceContext
     from .retained_quote import ColdProof
+    from .retry_accounting import Binding as RetryBinding
     from .scoped_retry import ScopedRetry
 
 ADMISSION_READER_CONTRACT = 2
@@ -118,6 +127,29 @@ MAX_STATE_BYTES = 2 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_SCHEDULED_PRS = 20
 _RETAINED_ADMISSION_DIAGNOSTIC = "retained proof deferred: no admission issued"
+_QUEUE_ENTRIES_QUERY = (
+    "query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){"
+    "mergeQueue(branch:$branch){entries(first:100){totalCount nodes{baseCommit{oid} "
+    "headCommit{oid} pullRequest{number headRefOid}}}}}}"
+)
+_NATIVE_TIMELINE_QUERY = """query NativeRetryHistory($number:Int!) {
+  repository(owner:"Strukturpiloten",name:"boxferry") {
+    nameWithOwner databaseId
+    ref(qualifiedName:"refs/heads/main") { target { oid } }
+    pullRequest(number:$number) {
+      id number state createdAt headRefName headRefOid baseRefName baseRefOid
+      isCrossRepository mergeQueueEntry { id }
+      commits(first:2) {
+        totalCount pageInfo { hasNextPage }
+        nodes { commit { oid parents(first:2) { totalCount nodes { oid } } } }
+      }
+      timelineItems(first:100) {
+        totalCount pageInfo { hasNextPage hasPreviousPage }
+        nodes { __typename ... on PullRequestCommit { commit { oid } } }
+      }
+    }
+  }
+}"""
 _SCHEDULED_OPEN_PR_QUERY = (
     "query($owner:String!,$name:String!,$first:Int!,$after:String){"
     "repository(owner:$owner,name:$name){nameWithOwner "
@@ -598,6 +630,9 @@ class ScheduledWork:
     request_limit: int
     deadline: float
     deferred: bool = False
+    # Only the exact candidate object from a paid, stable PR read may select
+    # native startup. This observation is not part of a candidate proof digest.
+    ordinary_source_ref: tuple[Candidate, str] | None = None
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -1077,90 +1112,22 @@ def _acquire_ordinary_blobs(
             return
         if len(cache.bodies) + len(batches.bodies) + len(pending) > 128:
             raise EligibilityError("ordinary immutable blob count exceeds the visit cache")
-        owner, name = PRODUCER_REPOSITORY.split("/")
-        variables = {"owner": owner, "name": name}
-        arguments = ["$owner:String!", "$name:String!"]
-        selections = []
-        aliases = {}
-        for index, (key, entry) in enumerate(pending.items()):
-            variable, alias = f"oid{index}", f"blob{index}"
-            arguments.append(f"${variable}:GitObjectID!")
-            variables[variable] = entry[1]
-            selections.append(
-                f"{alias}:object(oid:${variable})"
-                "{__typename ... on Blob{oid byteSize isBinary isTruncated text "
-                "repository{nameWithOwner fullDatabaseId}}}"
-            )
-            aliases[alias] = key
-        request = {
-            "query": (
-                f"query ImmutableBlobs({','.join(arguments)})"
-                "{repository(owner:$owner,name:$name,followRenames:false)"
-                "{nameWithOwner fullDatabaseId " + " ".join(selections) + "}}"
-            ),
-            "variables": variables,
-        }
+        request, aliases = _immutable_blob_query(pending)
         batches.require_consumer(api)
         api.check_scheduled_work()
         api.check_deadline()
         batches.request = request
         batches.attempted += 1
         response = api.request("POST", "/graphql", request)
-        identity = {"nameWithOwner": api.repository, "fullDatabaseId": str(batches.repository_id)}
-        payload = (
-            response.get("data")
-            if isinstance(response, dict) and set(response) == {"data"}
-            else None
+        bodies = _verified_blob_reply(
+            api.repository,
+            batches.repository_id,
+            pending,
+            aliases,
+            response,
+            existing_bytes=cache.body_bytes + batches.body_bytes,
         )
-        repo = (
-            payload.get("repository")
-            if isinstance(payload, dict) and set(payload) == {"repository"}
-            else None
-        )
-        if (
-            not isinstance(repo, dict)
-            or repo.keys() != identity.keys() | aliases.keys()
-            or any(repo[field] != expected for field, expected in identity.items())
-        ):
-            raise EligibilityError(
-                "ordinary immutable blob reply has incomplete repository evidence"
-            )
-        bodies = {}
-        total = cache.body_bytes + batches.body_bytes
-        for alias, key in aliases.items():
-            blob = repo[alias]
-            if (
-                not isinstance(blob, dict)
-                or set(blob)
-                != {
-                    "__typename",
-                    "oid",
-                    "byteSize",
-                    "isBinary",
-                    "isTruncated",
-                    "text",
-                    "repository",
-                }
-                or blob["__typename"] != "Blob"
-                or blob["oid"] != pending[key][1]
-                or type(blob["byteSize"]) is not int
-                or not 0 <= blob["byteSize"] <= MAX_FILE_BYTES
-                or blob["isBinary"] is not False
-                or blob["isTruncated"] is not False
-                or blob["repository"] != identity
-                or not isinstance(blob["text"], str)
-            ):
-                raise EligibilityError("ordinary immutable blob reply has invalid object evidence")
-            try:
-                content = blob["text"].encode("utf-8", errors="strict")
-            except UnicodeError as error:
-                raise EligibilityError("ordinary immutable blob is not exact UTF-8") from error
-            if len(content) != blob["byteSize"] or _git_blob_id(content) != pending[key][1]:
-                raise EligibilityError("ordinary immutable blob disagrees with tracked bytes")
-            total += len(content)
-            if total > 8 * MAX_FILE_BYTES:
-                raise EligibilityError("ordinary immutable blobs exceed the visit cache size")
-            bodies[key] = content
+        total = cache.body_bytes + batches.body_bytes + sum(map(len, bodies.values()))
         batches.require_consumer(api)
         api.check_scheduled_work()
         api.check_deadline()
@@ -1180,6 +1147,331 @@ def _acquire_ordinary_blobs(
         if not completed:
             batches.invalidate()
         batches.request = None
+
+
+def _immutable_blob_query(
+    pending: dict[tuple[str, str, str], tuple[str, str]],
+) -> tuple[dict[str, Any], dict[str, tuple[str, str, str]]]:
+    owner, name = PRODUCER_REPOSITORY.split("/")
+    variables = {"owner": owner, "name": name}
+    arguments = ["$owner:String!", "$name:String!"]
+    selections = []
+    aliases = {}
+    for index, (key, entry) in enumerate(pending.items()):
+        variable, alias = f"oid{index}", f"blob{index}"
+        arguments.append(f"${variable}:GitObjectID!")
+        variables[variable] = entry[1]
+        selections.append(
+            f"{alias}:object(oid:${variable})"
+            "{__typename ... on Blob{oid byteSize isBinary isTruncated text "
+            "repository{nameWithOwner fullDatabaseId}}}"
+        )
+        aliases[alias] = key
+    request = {
+        "query": (
+            f"query ImmutableBlobs({','.join(arguments)})"
+            "{repository(owner:$owner,name:$name,followRenames:false)"
+            "{nameWithOwner fullDatabaseId " + " ".join(selections) + "}}"
+        ),
+        "variables": variables,
+    }
+    return request, aliases
+
+
+def _verified_blob_reply(
+    repository: str,
+    repository_id: int,
+    pending: dict[tuple[str, str, str], tuple[str, str]],
+    aliases: dict[str, tuple[str, str, str]],
+    response: object,
+    *,
+    existing_bytes: int = 0,
+    lane: str = "ordinary",
+) -> dict[tuple[str, str, str], bytes]:
+    identity = {"nameWithOwner": repository, "fullDatabaseId": str(repository_id)}
+    payload = (
+        response.get("data") if isinstance(response, dict) and set(response) == {"data"} else None
+    )
+    repo = (
+        payload.get("repository")
+        if isinstance(payload, dict) and set(payload) == {"repository"}
+        else None
+    )
+    if (
+        not isinstance(repo, dict)
+        or repo.keys() != identity.keys() | aliases.keys()
+        or any(repo[field] != expected for field, expected in identity.items())
+    ):
+        raise EligibilityError(f"{lane} immutable blob reply has incomplete repository evidence")
+    bodies = {}
+    total = existing_bytes
+    for alias, key in aliases.items():
+        blob = repo[alias]
+        if (
+            not isinstance(blob, dict)
+            or set(blob)
+            != {
+                "__typename",
+                "oid",
+                "byteSize",
+                "isBinary",
+                "isTruncated",
+                "text",
+                "repository",
+            }
+            or blob["__typename"] != "Blob"
+            or blob["oid"] != pending[key][1]
+            or type(blob["byteSize"]) is not int
+            or not 0 <= blob["byteSize"] <= MAX_FILE_BYTES
+            or blob["isBinary"] is not False
+            or blob["isTruncated"] is not False
+            or blob["repository"] != identity
+            or not isinstance(blob["text"], str)
+        ):
+            raise EligibilityError(f"{lane} immutable blob reply has invalid object evidence")
+        try:
+            content = blob["text"].encode("utf-8", errors="strict")
+        except UnicodeError as error:
+            raise EligibilityError(f"{lane} immutable blob is not exact UTF-8") from error
+        if len(content) != blob["byteSize"] or _git_blob_id(content) != pending[key][1]:
+            raise EligibilityError(f"{lane} immutable blob disagrees with tracked bytes")
+        total += len(content)
+        if total > 8 * MAX_FILE_BYTES:
+            raise EligibilityError(f"{lane} immutable blobs exceed the visit cache size")
+        bodies[key] = content
+    return bodies
+
+
+@dataclass
+class _NativeBlobRead:
+    payload: dict[str, Any]
+    query: str
+    variables: dict[str, str]
+    wire: bytes
+    opened: bool = False
+
+
+@dataclass
+class _NativeRetainedReads:
+    api: GitHub
+    work: ScheduledWork
+    objects: _RetainedObjects
+    credential: bytes
+    implementation: str
+    number: int
+    deadline: float
+    expires: datetime
+    context_token: Token[_NativeRetainedReads | None] | None = None
+    reader_tree: dict[str, Any] | None = None
+    candidate: Candidate | None = None
+    acquired: set[str] = field(default_factory=set)
+    pending: _NativeBlobRead | None = None
+    failed: bool = False
+
+    def require_current(self, api: GitHub) -> None:
+        token = self.context_token
+        if (
+            self.failed
+            or token is None
+            or _NATIVE_RETAINED_READS.get() is not self
+            or _NATIVE_EFFECT_REQUEST.get() is not None
+            or self.api is not api
+            or api.repository != PRODUCER_REPOSITORY
+            or api._scheduled_work is not self.work
+            or api._retained_objects is not self.objects
+            or not compare_digest(self.credential, hashlib.sha256(api.token.encode()).digest())
+        ):
+            raise EligibilityError("native immutable lookup lost its protected client or scope")
+        try:
+            _NATIVE_RETAINED_READS.reset(token)
+        except ValueError as error:
+            raise EligibilityError("native immutable lookup cannot use a copied visit") from error
+        self.context_token = _NATIVE_RETAINED_READS.set(self)
+        if time.monotonic() >= self.deadline or datetime.now(UTC) >= self.expires:
+            raise ProofDeadline("native immutable lookup expired")
+        api.check_scheduled_work()
+        api.check_deadline()
+
+
+_NATIVE_RETAINED_READS: ContextVar[_NativeRetainedReads | None] = ContextVar(
+    "native_retained_reads", default=None
+)
+
+
+def _authorize_native_blob_request(
+    api: GitHub, method: str, path: str, data: dict[str, Any] | None
+) -> bool:
+    """Consume only the guard's one outstanding, internally assembled read."""
+    frame = _NATIVE_RETAINED_READS.get()
+    if method != "POST" or path != "/graphql" or frame is None or frame.pending is None:
+        return False
+    request = frame.pending
+    try:
+        frame.require_current(api)
+        if (
+            request.opened
+            or data is not request.payload
+            or set(data) != {"query", "variables"}
+            or data["query"] != request.query
+            or data["variables"] != request.variables
+        ):
+            raise EligibilityError("native immutable lookup request changed or was already opened")
+        request.opened = True
+        return True
+    except BaseException:
+        frame.failed = True
+        raise
+
+
+def _native_retained_candidate(api: GitHub, candidate: Candidate) -> None:
+    frame = _NATIVE_RETAINED_READS.get()
+    if frame is None:
+        return
+    frame.require_current(api)
+    if candidate.number != frame.number or (
+        frame.candidate is not None and frame.candidate != candidate
+    ):
+        raise EligibilityError("native immutable lookup candidate changed")
+    frame.candidate = candidate
+
+
+def _native_retained_blob_batch(
+    api: GitHub,
+    kind: str,
+    head: str,
+    entries: dict[str, tuple[str, str]],
+) -> dict[str, bytes]:
+    """Buy only the first positive reader or protected P workflow bodies."""
+    from .fresh_binding import IDENTITIES
+
+    frame = _NATIVE_RETAINED_READS.get()
+    if frame is None:
+        raise EligibilityError("native immutable lookup has no appointed scope")
+    frame.require_current(api)
+    if (
+        kind not in {"reader", "workflows"}
+        or frame.pending is not None
+        or kind in frame.acquired
+        or not 1 <= len(entries) <= 64
+    ):
+        raise EligibilityError("native immutable lookup exceeds its two bounded reads")
+    pending = {}
+    for path, (mode, blob) in sorted(entries.items()):
+        if mode not in {"100644", "100755"}:
+            raise EligibilityError("retained immutable blob lacks a positive regular tree entry")
+        pending[(api.repository, revision(head), path)] = mode, revision(blob)
+    request, aliases = _immutable_blob_query(pending)
+    frame.acquired.add(kind)
+    frame.pending = _NativeBlobRead(
+        request, request["query"], dict(request["variables"]), json.dumps(request).encode()
+    )
+    try:
+        response = api.request("POST", "/graphql", request)
+        bodies = _verified_blob_reply(
+            api.repository,
+            IDENTITIES[PRODUCER_REPOSITORY][0],
+            pending,
+            aliases,
+            response,
+            lane="retained",
+        )
+        frame.require_current(api)
+        return {key[2]: body for key, body in bodies.items()}
+    except BaseException:
+        frame.failed = True
+        raise
+    finally:
+        frame.pending = None
+
+
+@dataclass
+class _NativeImmutableRequest:
+    api: GitHub
+    work: ScheduledWork
+    wire: bytes
+    payload: dict[str, Any]
+    credential: bytes
+    owner: tuple[int, int]
+    deadline: float
+    opened: bool = False
+
+    def check(self, api: GitHub) -> None:
+        if (
+            _NATIVE_IMMUTABLE_REQUEST.get() is not self
+            or api is not self.api
+            or api.repository != PRODUCER_REPOSITORY
+            or api._scheduled_work is not self.work
+            or self.owner != (os.getpid(), get_ident())
+            or not compare_digest(self.credential, hashlib.sha256(api.token.encode()).digest())
+            or _NATIVE_EFFECT_REQUEST.get() is not None
+            or _RETAINED_RETRY_WINDOW.get() is not None
+        ):
+            raise EligibilityError("native immutable read escaped its protected client or visit")
+        if time.monotonic() >= self.deadline:
+            raise ProofDeadline("native immutable read expired")
+        api.check_scheduled_work()
+        api.check_deadline()
+
+
+_NATIVE_IMMUTABLE_REQUEST: ContextVar[_NativeImmutableRequest | None] = ContextVar(
+    "native_immutable_request", default=None
+)
+
+
+def _read_native_immutable_blobs(
+    api: GitHub, head: str, entries: dict[str, tuple[str, str]], *, deadline: float
+) -> dict[str, bytes]:
+    """Fetch exact regular blobs selected by a trusted, complete tree reader."""
+    from .fresh_binding import IDENTITIES
+    from .retry_routes import scoped_proof_window
+    from .retry_selection import ProducerPolicy, source_policy
+
+    work = api._scheduled_work
+    if (
+        work is None
+        or source_policy(api.repository) is not ProducerPolicy.NATIVE_PREFIX
+        or api.repository != PRODUCER_REPOSITORY
+        or _NATIVE_IMMUTABLE_REQUEST.get() is not None
+        or api._ordinary_stock is not None
+        or api._ordinary_final is not None
+        or not 1 <= len(entries) <= 64
+    ):
+        raise EligibilityError("native immutable read requires bounded scheduled work")
+    head = revision(head)
+    pending = {}
+    for path, (mode, oid) in sorted(entries.items()):
+        if mode not in {"100644", "100755"}:
+            raise EligibilityError("native immutable read lacks a positive regular tree entry")
+        pending[(api.repository, head, path)] = mode, revision(oid)
+    request, aliases = _immutable_blob_query(pending)
+    with scoped_proof_window(api, deadline):
+        frame = _NativeImmutableRequest(
+            api,
+            work,
+            json.dumps(request).encode(),
+            request,
+            hashlib.sha256(api.token.encode()).digest(),
+            (os.getpid(), get_ident()),
+            api.deadline,
+        )
+        token = _NATIVE_IMMUTABLE_REQUEST.set(frame)
+        try:
+            frame.check(api)
+            response = api.request("POST", "/graphql", request)
+            if not frame.opened:
+                raise EligibilityError("native immutable read missed its stock transport")
+            bodies = _verified_blob_reply(
+                api.repository,
+                IDENTITIES[PRODUCER_REPOSITORY][0],
+                pending,
+                aliases,
+                response,
+                lane="native",
+            )
+            frame.check(api)
+            return {key[2]: body for key, body in bodies.items()}
+        finally:
+            _NATIVE_IMMUTABLE_REQUEST.reset(token)
 
 
 def _git_blob_id(content: bytes) -> str:
@@ -1241,7 +1533,10 @@ def _retained_immutable_tree(api: GitHub, head: str) -> dict[str, Any]:
         entries[path] = mode, blob
         normalized.append({"path": path, "mode": mode, "type": kind, "sha": blob})
     normalized.sort(key=lambda row: row["path"])
-    result = {"truncated": False, "tree": normalized}
+    result: dict[str, Any] = {"truncated": False, "tree": normalized}
+    tree_id = tree.get("sha")
+    if isinstance(tree_id, str) and re.fullmatch(r"[a-f0-9]{40}", tree_id):
+        result["sha"] = tree_id
     if cached is not None and result != cached:
         raise EligibilityError("retained immutable tree changed at the same revision")
     api.check_scheduled_work()
@@ -1300,6 +1595,121 @@ class _RetryPostWindow:
     deadline: float
     authorize: Callable[[], None]
     request_use: _RetryPostUse = field(default_factory=_RetryPostUse)
+
+
+_RETRY_PREPARATION_LOCK = Lock()
+_RETRY_PREPARATION_PATH = (
+    f"/repos/{PRODUCER_REPOSITORY}/actions/workflows/dependency-retry-prepare.yml/dispatches"
+)
+
+
+@dataclass(slots=True)
+class _NativeEffectRequest:
+    api: GitHub
+    path: str
+    payload: dict[str, Any]
+    credential: bytes
+    deadline: float
+    owner: tuple[int, int]
+    available: bool = True
+
+    def permits(
+        self, api: GitHub, path: str, data: dict[str, Any] | None, *, consume: bool
+    ) -> bool:
+        if (
+            not self.available
+            or api is not self.api
+            or path != self.path
+            or data != self.payload
+            or self.owner != (os.getpid(), get_ident())
+            or self.credential != hashlib.sha256(api.token.encode()).digest()
+            or time.monotonic() >= self.deadline
+        ):
+            return False
+        if consume:
+            self.available = False
+        return True
+
+
+_NATIVE_EFFECT_REQUEST: ContextVar[_NativeEffectRequest | None] = ContextVar(
+    "native_effect_request", default=None
+)
+
+
+def _retry_preparation_input(intent: bytes) -> dict[str, Any]:
+    if type(intent) is not bytes or not 1 <= len(intent) <= 4096:
+        raise EligibilityError("retry preparation requires a bounded input")
+    try:
+        proposal = intent.decode("utf-8")
+    except UnicodeDecodeError:
+        raise EligibilityError("retry preparation input must be UTF-8") from None
+    return {"ref": "main", "inputs": {"proposal": proposal}}
+
+
+@contextmanager
+def _native_effect_request(
+    api: GitHub, deadline: float, *, intent: bytes | None = None, original_run: int | None = None
+) -> Generator[None]:
+    """Authorize only the fixed preparation or exact original retry request."""
+    if _NATIVE_EFFECT_REQUEST.get() is not None or api.repository != PRODUCER_REPOSITORY:
+        raise EligibilityError("native effect request cannot change client or be nested")
+    if intent is not None and original_run is None:
+        path, data = _RETRY_PREPARATION_PATH, _retry_preparation_input(intent)
+    elif intent is None and type(original_run) is int and 0 < original_run < 10**20:
+        path, data = f"/repos/{api.repository}/actions/runs/{original_run}/rerun-failed-jobs", {}
+    else:
+        raise EligibilityError("native effect requires one exact protected operation")
+    request = _NativeEffectRequest(
+        api,
+        path,
+        data,
+        hashlib.sha256(api.token.encode()).digest(),
+        deadline,
+        (os.getpid(), get_ident()),
+    )
+    token = _NATIVE_EFFECT_REQUEST.set(request)
+    try:
+        yield
+    finally:
+        request.available = False
+        _NATIVE_EFFECT_REQUEST.reset(token)
+
+
+@dataclass(slots=True)
+class _NativeTimelineRead:
+    api: GitHub
+    work: ScheduledWork
+    number: int
+    deadline: float
+    owner: tuple[int, int]
+    active: bool = True
+
+
+_NATIVE_TIMELINE_READ: ContextVar[_NativeTimelineRead | None] = ContextVar(
+    "native_timeline_read", default=None
+)
+
+
+@contextmanager
+def _native_timeline_scope(api: GitHub, number: int, deadline: float) -> Generator[None]:
+    work = api._scheduled_work
+    if (
+        work is None
+        or work.deferred
+        or _NATIVE_TIMELINE_READ.get() is not None
+        or api.repository != PRODUCER_REPOSITORY
+        or type(number) is not int
+        or not 0 < number < 2**31
+        or time.monotonic() >= deadline
+    ):
+        raise EligibilityError("native timeline requires its protected scheduled visit")
+    bound = _NativeTimelineRead(api, work, number, deadline, (os.getpid(), get_ident()))
+    token = _NATIVE_TIMELINE_READ.set(bound)
+    try:
+        yield
+    finally:
+        bound.active = False
+        _NATIVE_TIMELINE_READ.reset(token)
 
 
 _RETAINED_RETRY_WINDOW: ContextVar[_RetryPostWindow | None] = ContextVar(
@@ -1533,11 +1943,13 @@ class GitHub:
         self._ordinary_stock: _OrdinaryStock | None = None
         self._retained_objects: _RetainedObjects | None = None
         self._retained_quote: ColdProof | None = None
+        self._native_retained_reads_used = False
         self._scoped_reader_revision: str | None = None
         self._retained_content: dict[tuple[str, str, str], tuple[str, str, bytes]] | None = None
         self._retained_graph_proof: dict[tuple[str, str, str, str], str] | None = None
         self._retained_reader_digests: dict[tuple[str, str, str, str, str], bytes] | None = None
         self._scheduled_work: ScheduledWork | None = None
+        self._retry_preparation_attempted = False
 
     def _charge_request(self) -> None:
         _check_stock_transport(self, _STOCK_TRANSPORT_VISIT)
@@ -1697,7 +2109,35 @@ class GitHub:
             )
             return self._request(method, path, data)
 
-    def _request(self, method: str, path: str, data: dict[str, Any] | None) -> object:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        data: dict[str, Any] | None,
+        *,
+        preparation_dispatch: bool = False,
+    ) -> object:
+        if preparation_dispatch and (method != "POST" or path != _RETRY_PREPARATION_PATH):
+            raise EligibilityError("retry preparation requires the fixed workflow dispatch route")
+        immutable = _NATIVE_IMMUTABLE_REQUEST.get()
+        if immutable is not None:
+            immutable.check(self)
+            if (
+                method != "POST"
+                or path != "/graphql"
+                or immutable.opened
+                or data is not immutable.payload
+                or json.dumps(data).encode() != immutable.wire
+            ):
+                raise EligibilityError("native immutable read changed or was already opened")
+            immutable.opened = True
+        else:
+            self._native_outbound_guard(method, path, data, consume=True)
+        native = _NATIVE_RETAINED_READS.get()
+        if native is None or native.pending is None or native.pending.payload is not data:
+            native = None
+        elif not native.pending.opened or method != "POST" or path != "/graphql":
+            raise EligibilityError("native immutable lookup was not admitted by transport")
         objects = self._ordinary_objects
         batches = None if objects is None else objects.blob_batches
         strict_blob_reply = (
@@ -1731,10 +2171,13 @@ class GitHub:
             headers={
                 "Authorization": f"Bearer {self.token}",
                 "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
+                "X-GitHub-Api-Version": "2026-03-10" if preparation_dispatch else "2022-11-28",
                 "User-Agent": "boxferry-eligibility-v1",
                 "Content-Type": "application/json",
             },
+        )
+        retry_observation = (
+            _native_retry_observation(self) if preparation_dispatch or retry is not None else None
         )
         timeout = MAX_API_SOCKET_SECONDS
         try:
@@ -1758,9 +2201,53 @@ class GitHub:
                             if visit is None
                             else visit.commit_send(retry)
                         )
+                if native is not None:
+                    native.require_current(self)
+                    if (
+                        native.pending is None
+                        or request.data != native.pending.wire
+                        or not compare_digest(
+                            request.get_header("Authorization", ""), f"Bearer {self.token}"
+                        )
+                    ):
+                        raise EligibilityError(
+                            "native immutable lookup wire bytes or bearer changed"
+                        )
+                if immutable is not None:
+                    immutable.check(self)
+                    if (
+                        not immutable.opened
+                        or request.data != immutable.wire
+                        or not compare_digest(
+                            request.get_header("Authorization", ""), f"Bearer {self.token}"
+                        )
+                    ):
+                        raise EligibilityError("native immutable read changed before outbound")
+                if retry_observation is not None:
+                    if preparation_dispatch:
+                        retry_observation.preparation_opened = True
+                    elif retry is not None:
+                        retry_observation.request_opened = True
                 with open_request(request, timeout=timeout) as response:
-                    raw = response.read(MAX_JSON_BYTES + 1)
+                    if retry_observation is not None and retry is not None:
+                        status = getattr(response, "status", None)
+                        if type(status) is int:
+                            retry_observation.request_reply = (
+                                "accepted" if 200 <= status < 300 else "unconfirmed"
+                            )
+                    if preparation_dispatch and response.status != 200:
+                        raise EligibilityError(
+                            "retry preparation dispatch has no exact run response"
+                        )
+                    maximum = 4096 if preparation_dispatch else MAX_JSON_BYTES
+                    raw = response.read(maximum + 1)
         except HTTPError as error:
+            if (
+                retry_observation is not None
+                and retry is not None
+                and retry_observation.request_opened
+            ):
+                retry_observation.request_reply = "unconfirmed"
             if error.code == 404:
                 if profile is not None:
                     profile.missing(path)
@@ -1784,12 +2271,17 @@ class GitHub:
             message = f"GitHub metadata transport failed: {type(error).__name__}"
             raise self._transport_error(error, timeout, message) from None
         self._check_reply_deadline()
-        if len(raw) > MAX_JSON_BYTES:
+        if len(raw) > maximum:
             raise EligibilityError("GitHub metadata response exceeds its size budget")
         if not raw:
             return None
         try:
-            if strict_blob_reply:
+            if (
+                strict_blob_reply
+                or preparation_dispatch
+                or native is not None
+                or immutable is not None
+            ):
                 from .recovery import unique_object
 
                 result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
@@ -1803,6 +2295,65 @@ class GitHub:
         if profile is not None:
             profile.result(path, result)
         return result
+
+    def _native_outbound_guard(
+        self, method: str, path: str, data: dict[str, Any] | None, *, consume: bool
+    ) -> None:
+        if self.repository != PRODUCER_REPOSITORY or method == "GET":
+            return
+        from .retry_selection import ProducerPolicy, source_policy
+
+        if source_policy(self.repository) is not ProducerPolicy.NATIVE_PREFIX:
+            return
+        if method == "POST" and (
+            re.fullmatch(rf"/repos/{PRODUCER_REPOSITORY}/statuses/[0-9a-f]{{40}}", path)
+            or (
+                path == "/graphql"
+                and data is not None
+                and data.get("query") in (_SCHEDULED_OPEN_PR_QUERY, _QUEUE_ENTRIES_QUERY)
+            )
+        ):
+            return
+        timeline = _NATIVE_TIMELINE_READ.get()
+        if (
+            method == "POST"
+            and path == "/graphql"
+            and timeline is not None
+            and timeline.active
+            and timeline.api is self
+            and timeline.work is self._scheduled_work
+            and timeline.owner == (os.getpid(), get_ident())
+            and time.monotonic() < timeline.deadline
+            and type(data) is dict
+            and data.keys() == {"query", "variables"}
+            and data["query"] == _NATIVE_TIMELINE_QUERY
+            and type(variables := data["variables"]) is dict
+            and variables.keys() == {"number"}
+            and type(number := variables["number"]) is int
+            and number == timeline.number
+        ):
+            self.check_scheduled_work()
+            return
+        if (
+            consume
+            and method == "POST"
+            and path == "/graphql"
+            and _authorize_native_blob_request(self, method, path, data)
+        ):
+            return
+        effect = _NATIVE_EFFECT_REQUEST.get()
+        retry = _RETAINED_RETRY_WINDOW.get()
+        if (
+            method == "POST"
+            and effect is not None
+            and (
+                path == _RETRY_PREPARATION_PATH
+                or (retry is not None and retry.client is self and retry.path == path)
+            )
+            and effect.permits(self, path, data, consume=consume)
+        ):
+            return
+        raise EligibilityError("native listener has no protected outbound effect authorization")
 
     def get(self, suffix: str) -> dict[str, Any]:
         value = self.request("GET", f"/repos/{self.repository}" + (f"/{suffix}" if suffix else ""))
@@ -1818,6 +2369,75 @@ class GitHub:
 
     def post(self, suffix: str, data: dict[str, Any]) -> object:
         return self.request("POST", f"/repos/{self.repository}/{suffix}", data)
+
+    def _dispatch_retry_preparation(
+        self,
+        proposal: bytes,
+        *,
+        caller: str,
+        implementation: str,
+        deadline: float,
+        reserve_requests: int,
+    ) -> int:
+        """Start the fixed preparation workflow once for an already qualified visit.
+
+        The caller owns protected appointment, original proof and the full remaining
+        quote. A returned run ID is provenance input, never a permit to retry.
+        """
+        from .recovery import RETRY_PREFIX_SOURCE_REQUESTS, retry_prefix_reader_closure
+
+        data = _retry_preparation_input(proposal)
+        self._native_outbound_guard("POST", _RETRY_PREPARATION_PATH, data, consume=False)
+        work = self._scheduled_work
+        if (
+            self.repository != PRODUCER_REPOSITORY
+            or work is None
+            or self._ordinary_stock is not None
+            or _live_ordinary_final(self) is not None
+            or _RETAINED_RETRY_WINDOW.get() is not None
+            or self._queue_reply_deadline is not None
+            or self._receipt_service_budget is not None
+            or self._retained_quote is not None
+            or type(proposal) is not bytes
+            or not 1 <= len(proposal) <= 4096
+            or type(reserve_requests) is not int
+            or reserve_requests < 1
+            or type(deadline) is not float
+            or not math.isfinite(deadline)
+        ):
+            raise EligibilityError("retry preparation requires a bounded producer visit")
+        with _RETRY_PREPARATION_LOCK:
+            if self._retry_preparation_attempted:
+                raise EligibilityError("retry preparation was already attempted by this visit")
+            self._retry_preparation_attempted = True
+        own_requests = RETRY_PREFIX_SOURCE_REQUESTS + 1
+        ceiling = min(self.request_limit, work.request_limit - RECEIPT_SERVICE_REQUESTS)
+        if work.deferred or self.requests + own_requests + reserve_requests > ceiling:
+            raise ScheduledBudgetDeferred()
+        with self.proof_window(min(deadline, work.deadline - RECEIPT_SERVICE_SECONDS)):
+            retry_prefix_reader_closure(self, implementation, caller)
+            result = self._request(
+                "POST",
+                _RETRY_PREPARATION_PATH,
+                data,
+                preparation_dispatch=True,
+            )
+            if not isinstance(result, dict) or set(result) != {
+                "workflow_run_id",
+                "run_url",
+                "html_url",
+            }:
+                raise EligibilityError("retry preparation dispatch has an ambiguous run response")
+            run = result["workflow_run_id"]
+            if type(run) is not int or not 1 <= run < 10**20:
+                raise EligibilityError("retry preparation dispatch lacks a numeric run identity")
+            suffix = f"/{PRODUCER_REPOSITORY}/actions/runs/{run}"
+            if (
+                result["run_url"] != "https://api.github.com/repos" + suffix
+                or result["html_url"] != "https://github.com" + suffix
+            ):
+                raise EligibilityError("retry preparation dispatch names a different run")
+            return run
 
     def scoped_retry_post(
         self, original_run: int, authorize: Callable[[], None], /
@@ -2349,6 +2969,54 @@ class ObservationHistory:
     metadata_through: datetime | None = None
     metadata_coverage: MetadataCoverage | None = None
 
+    native_observation_root: str | None = None
+    native_observation_verified_root: str | None = None
+    native_observation_interrupted: str | None = None
+    native_retained_locator: dict[str, Any] | None = None
+    native_retained_retired: set[int] = field(default_factory=set)
+    native_retained_conflict: bool = False
+
+    def observe_native_retained(self, state: dict[str, Any]) -> None:
+        """Keep a single inert S locator from a verified exact publisher archive."""
+        if self.native_retained_conflict:
+            return
+        try:
+            carried = decode_native_retained_locator(state)
+        except EligibilityError:
+            self.native_retained_locator = None
+            self.native_retained_conflict = True
+            return
+        if SCOPED_RETAINED_OBSERVATION in state:
+            observation = decode_scoped_observation(state)
+            binding = observation["binding"]
+            if observation["stage"] == "preparation":
+                publisher = observation["publisher"]
+                carried = {
+                    "implementation": publisher["implementation"],
+                    "run": publisher["run"],
+                    "attempt": publisher["attempt"],
+                    "pr": binding["birth"]["pr"],
+                    "original": binding["birth"]["run"],
+                    "target": binding["target"],
+                }
+            elif type(preparation := state.get("native_retained_preparation_run")) is int:
+                self.native_retained_retired.add(preparation)
+                if (
+                    self.native_retained_locator is not None
+                    and self.native_retained_locator["run"] == preparation
+                ):
+                    self.native_retained_locator = None
+                if carried is not None and carried["run"] == preparation:
+                    carried = None
+        if carried is None or carried["run"] in self.native_retained_retired:
+            return
+        previous = self.native_retained_locator
+        if previous is None or carried["run"] > previous["run"]:
+            self.native_retained_locator = dict(carried)
+        elif carried["run"] == previous["run"] and carried != previous:
+            self.native_retained_locator = None
+            self.native_retained_conflict = True
+
     def retain_metadata_interval(self, since: datetime, through: datetime) -> None:
         self.metadata_since = (
             since if self.metadata_since is None else min(since, self.metadata_since)
@@ -2526,6 +3194,17 @@ def previous_run_state(
         )
     ):
         history.completed[run_id] = run
+        marker = state.get(
+            NATIVE_OBSERVATION_ROOT,
+            state.get(NATIVE_OBSERVATION_INTERRUPTED, state.get(NATIVE_OBSERVATION_DEFERRED)),
+        )
+        if marker is not None and history.native_observation_interrupted is None:
+            history.native_observation_interrupted = marker
+        if source == implementation and api.repository == PRODUCER_REPOSITORY:
+            from .retry_selection import ProducerPolicy, source_policy
+
+            if source_policy(api.repository) is ProducerPolicy.NATIVE_PREFIX:
+                history.observe_native_retained(state)
     if require_exact_history and (
         not exact_attempt or frontier.get("service_created_at") != state.get("run_created_at")
     ):
@@ -2815,9 +3494,9 @@ def pr_identity(
 
 def pr_candidate(api: GitHub, number: int, *, expected_target: str | None = None) -> Candidate:
     """Bind the live synthetic merge to current target/source refs before and after."""
-    identity = pr_identity(
-        api.get(f"pulls/{number}"), api.repository, number, expected_target=expected_target
-    )
+    initial = api.get(f"pulls/{number}")
+    identity = pr_identity(initial, api.repository, number, expected_target=expected_target)
+    source_ref = initial["head"].get("ref")
     branch, merge, source, actor_login, actor_type = identity
     base = target_revision(api, branch)
     candidate = Candidate(base, merge, number, source, actor_login, actor_type, "pull_request")
@@ -2836,9 +3515,8 @@ def pr_candidate(api: GitHub, number: int, *, expected_target: str | None = None
         require_ancestor(api, base, merge)
         require_ancestor(api, source, merge)
     try:
-        observed = pr_identity(
-            api.get(f"pulls/{number}"), api.repository, number, expected_target=expected_target
-        )
+        latest = api.get(f"pulls/{number}")
+        observed = pr_identity(latest, api.repository, number, expected_target=expected_target)
     except (CandidateComputationPending, ClosedPullRequest) as pending:
         if pending.identity != (
             branch,
@@ -2858,6 +3536,14 @@ def pr_candidate(api: GitHub, number: int, *, expected_target: str | None = None
         raise EligibilityError("PR target branch moved during verification; next event rechecks")
     if ancestry is not None:
         ancestry.verified = True
+    work = api._scheduled_work
+    if (
+        work is not None
+        and api.repository == PRODUCER_REPOSITORY
+        and isinstance(source_ref, str)
+        and source_ref == latest["head"].get("ref")
+    ):
+        work.ordinary_source_ref = candidate, source_ref
     return candidate
 
 
@@ -2950,15 +3636,13 @@ def queue_graphql_errors(response: object) -> str:
 def _queue_entries(api: GitHub, default_branch: str) -> list[dict[str, Any]]:
     """Read the complete bounded authoritative queue snapshot."""
     owner, name = api.repository.split("/")
-    query = (
-        "query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){"
-        "mergeQueue(branch:$branch){entries(first:100){totalCount nodes{baseCommit{oid} "
-        "headCommit{oid} pullRequest{number headRefOid}}}}}}"
-    )
     data = api.request(
         "POST",
         "/graphql",
-        {"query": query, "variables": {"owner": owner, "name": name, "branch": default_branch}},
+        {
+            "query": _QUEUE_ENTRIES_QUERY,
+            "variables": {"owner": owner, "name": name, "branch": default_branch},
+        },
     )
     if not isinstance(data, dict) or "errors" in data:
         raise EligibilityError(
@@ -3875,25 +4559,55 @@ def snapshot(
     cache: SnapshotCache | None = None,
     *,
     read_tree: Callable[[], dict[str, Any]] | None = None,
+    native_workflows: bool = False,
+    native_startup_workflows: bool = False,
 ) -> None:
     from .dependency_snapshots import AcquisitionError, materialize
     from .operational import SnapshotCache
 
     revision(head)
     tree_path = f"git/trees/{head}?recursive=1"
+    batch_workflows = native_workflows
+    workflow_bodies: dict[str, bytes] = {}
 
     def read_json(path: str) -> dict[str, Any]:
-        if read_tree is not None and path == tree_path:
-            return read_tree()
-        return api.get(path)
+        tree = read_tree() if read_tree is not None and path == tree_path else api.get(path)
+        if batch_workflows and path == tree_path:
+            workflow_bodies.update(_prefetch_retained_workflows(api, head, tree, paths))
+        if native_startup_workflows and path == tree_path:
+            from .dependency_snapshots import snapshot_inventory, snapshot_selection
+            from .operational import WORKFLOW
+
+            blobs, extra = snapshot_inventory(tree, api.repository)
+            _, selected = snapshot_selection(paths, LOCK_PATHS, blobs, extra)
+            workflows = {path for path in selected & blobs.keys() if WORKFLOW.fullmatch(path)}
+            entries = {
+                row["path"]: (row["mode"], blobs[row["path"]])
+                for row in tree["tree"]
+                if row["path"] in workflows
+            }
+            if 1 <= len(entries) <= 64:
+                workflow_bodies.update(
+                    _read_native_immutable_blobs(api, head, entries, deadline=api.deadline)
+                )
+        return tree
+
+    def read_file(path: str, revision: str) -> bytes | None:
+        if revision == head and path in workflow_bodies:
+            api.check_scheduled_work()
+            api.check_deadline()
+            return workflow_bodies[path]
+        return file_bytes(api, path, revision)
 
     try:
         materialize(
             head,
             destination,
             paths,
-            read_json=api.get if read_tree is None else read_json,
-            read_regular_file=lambda path, revision: file_bytes(api, path, revision),
+            read_json=api.get
+            if read_tree is None and not batch_workflows and not native_startup_workflows
+            else read_json,
+            read_regular_file=read_file,
             cache=cache if cache is not None else SnapshotCache(),
             lock_paths=LOCK_PATHS,
             max_bytes=MAX_SNAPSHOT_BYTES,
@@ -3901,6 +4615,33 @@ def snapshot(
         )
     except AcquisitionError as error:
         raise EligibilityError(str(error)) from error
+
+
+def _prefetch_retained_workflows(
+    api: GitHub, head: str, tree: dict[str, Any], paths: list[str]
+) -> dict[str, bytes]:
+    from .dependency_snapshots import snapshot_inventory, snapshot_selection
+    from .operational import WORKFLOW
+
+    cache = api._retained_objects
+    assert cache is not None
+    if (api.repository, head) not in cache.trees:
+        return {}  # The unbatched path still owns full-price evaluation outside the graph cache.
+    blobs, extra = snapshot_inventory(tree, api.repository)
+    _, selected = snapshot_selection(paths, LOCK_PATHS, blobs, extra)
+    modes = {row["path"]: row["mode"] for row in tree["tree"] if row["path"] in blobs}
+    pending = {}
+    for path in sorted(selected & blobs.keys()):
+        if WORKFLOW.fullmatch(path) is None:
+            continue
+        entry = modes[path], blobs[path]
+        if entry != cache.entries.get((api.repository, head, path)):
+            raise EligibilityError("retained workflow batch disagrees with the verified graph")
+        if (api.repository, path, *entry) not in cache.bodies:
+            pending[path] = entry
+    if not 1 <= len(pending) <= 64:
+        return {}
+    return _native_retained_blob_batch(api, "workflows", head, pending)
 
 
 def _snapshot_base(
@@ -3911,6 +4652,7 @@ def _snapshot_base(
     cache: SnapshotCache,
     *,
     historical: bool,
+    native_startup_workflows: bool = False,
 ) -> None:
     objects = api._ordinary_objects
     if (
@@ -3930,7 +4672,13 @@ def _snapshot_base(
                 read_tree=lambda: immutable_tree(api, candidate.base),
             )
             return
-    snapshot(api, candidate.base, destination, paths, cache)
+    native = _NATIVE_RETAINED_READS.get()
+    if historical and native is not None and native.candidate == candidate:
+        snapshot(api, candidate.base, destination, paths, cache, native_workflows=True)
+    elif native_startup_workflows:
+        snapshot(api, candidate.base, destination, paths, cache, native_startup_workflows=True)
+    else:
+        snapshot(api, candidate.base, destination, paths, cache)
 
 
 def _prefetch_ordinary_snapshots(
@@ -4140,10 +4888,13 @@ def evaluate(
     *,
     historical: bool = False,
     snapshots: _HistoricalSnapshots | None = None,
+    native_workflows: bool = False,
 ) -> dict[str, Any]:
     """Materialize inert dependency evidence only, then run the trusted age policy."""
     if snapshots is None:
-        return _evaluate(api, candidate, state, now, historical=historical)
+        return _evaluate(
+            api, candidate, state, now, historical=historical, native_workflows=native_workflows
+        )
     if type(snapshots) is not _HistoricalSnapshots:
         raise EligibilityError("historical snapshot reuse requires a scoped visit")
     with snapshots.use(api, candidate, historical) as cache:
@@ -4161,6 +4912,7 @@ def _evaluate(
     historical: bool,
     cache: SnapshotCache | None = None,
     snapshots: _HistoricalSnapshots | None = None,
+    native_workflows: bool = False,
 ) -> dict[str, Any]:
     from .dependencies import DependencyContext, check_dependencies
 
@@ -4200,7 +4952,15 @@ def _evaluate(
             cache = SnapshotCache()
         try:
             tested = None if historical else _prefetch_ordinary_snapshots(api, candidate, paths)
-            _snapshot_base(api, candidate, base, paths, cache, historical=historical)
+            _snapshot_base(
+                api,
+                candidate,
+                base,
+                paths,
+                cache,
+                historical=historical,
+                native_startup_workflows=native_workflows,
+            )
             if tested is None:
                 snapshot(api, candidate.head, head, paths, cache)
             else:
@@ -5123,6 +5883,148 @@ def service(
             scoped_retry.selection._release_retained_receiver(api)
 
 
+def _native_epoch_source(
+    api: GitHub, current: dict[str, Any], context: ServiceContext, implementation: str
+) -> str | None:
+    """Locate a positive activation on this immutable schedule caller only."""
+    from .retry_routes import scoped_proof_window
+    from .retry_selection import ProducerPolicy, source_policy
+
+    run = current.get("id")
+    attempt = current.get("run_attempt")
+    repository = current.get("repository")
+    head_repository = current.get("head_repository")
+    if (
+        source_policy(api.repository) is not ProducerPolicy.NATIVE_PREFIX
+        or api._scheduled_work is None
+        or type(run) is not int
+        or run < 1
+        or type(attempt) is not int
+        or (run, attempt) != (context.run_id, context.attempt)
+        or attempt != 1
+        or current.get("event") != "schedule"
+        or current.get("head_branch") != "main"
+        or current.get("path") != WORKFLOW_PATH
+        or current.get("status") != "in_progress"
+        or "conclusion" not in current
+        or current["conclusion"] is not None
+        or service_revision(current) != implementation
+        or not isinstance(repository, dict)
+        or not isinstance(head_repository, dict)
+        or repository.get("full_name") != api.repository
+        or head_repository.get("full_name") != api.repository
+        or type(repository.get("id")) is not int
+        or type(head_repository.get("id")) is not int
+        or repository["id"] != head_repository["id"]
+        or repository["id"] < 1
+        or context.can_prepare
+        or context.can_effect
+    ):
+        return None
+    caller = revision(current.get("head_sha"))
+    with scoped_proof_window(api, api.deadline):
+        data = file_bytes(api, "automation/data/retry-prefix-epoch.json", caller)
+        if not data or len(data) > 4096:
+            return None
+        try:
+            from .recovery import unique_object
+
+            epoch = json.loads(data, object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
+            return None
+        if (
+            not isinstance(epoch, dict)
+            or epoch.get("schema") != "boxferry.retry-prefix-epoch.v1"
+            or type(epoch.get("repository_id")) is not int
+            or epoch["repository_id"] != repository["id"]
+            or epoch.get("implementation") != implementation
+        ):
+            return None
+        return caller
+
+
+def _observe_preactivation_bypasses(
+    api: GitHub, current: dict[str, Any], implementation: str
+) -> None:
+    """Use only spare budget after publication and keep the result out of policy state."""
+    from .admission_job import check_receipt_publisher_origin
+    from .recovery import preactivation_bypass_visibility
+
+    requests, seconds = 8, 10  # Four source reads and four protection reads.
+    ceiling = api.request_limit - RECEIPT_SERVICE_REQUESTS
+    if (
+        current.get("event") != "schedule"
+        or type(current.get("run_attempt")) is not int
+        or current["run_attempt"] != 1
+        or current.get("status") != "in_progress"
+        or "conclusion" not in current
+        or current["conclusion"] is not None
+        or current.get("referenced_workflows")
+        != [{"path": f"{SHARED_WORKFLOW_PATH}@{implementation}", "sha": implementation}]
+        or api.requests + requests > ceiling
+        or time.monotonic() + seconds > api.deadline - RECEIPT_SERVICE_SECONDS
+    ):
+        return
+    try:
+        check_receipt_publisher_origin(api, current)
+        with api.scheduled_budget(
+            requests=requests,
+            seconds=seconds,
+            ceiling=ceiling,
+            reserve_seconds=RECEIPT_SERVICE_SECONDS,
+        ):
+            result = preactivation_bypass_visibility(api, current["head_sha"], implementation)
+        if result is not None:
+            result.update(
+                run=current["id"],
+                attempt=1,
+                workflow=current["workflow_id"],
+                caller=current["head_sha"],
+                reader=implementation,
+            )
+            print(
+                "Dependency eligibility preactivation bypass visibility: "
+                + json.dumps(result, sort_keys=True),
+                file=sys.stderr,
+            )
+    except (ValueError, TypeError, OSError):
+        # This optional observation must not change service status or its archive.
+        return
+
+
+def _require_native_unspent(
+    candidate: Candidate,
+    original_run: int,
+    previous: dict[str, Any] | None,
+    ledger: dict[str, int],
+    subjects: dict[str, int],
+    recoveries: dict[str, Any],
+    *,
+    mirrored: bool,
+) -> None:
+    from .recovery import ordinary_subject, spent_ordinary, spent_reservation
+
+    if mirrored:
+        # Only the current C's exact mirror can be omitted from this comparison.
+        # The immutable predecessor and all other live entries remain intact.
+        ledger = dict(ledger)
+        subjects = dict(subjects)
+        if ledger.get(candidate.head) == original_run:
+            ledger.pop(candidate.head)
+        subject = ordinary_subject(candidate.number, candidate.source_head)
+        if subjects.get(subject) == original_run:
+            subjects.pop(subject)
+    current = {"reruns": ledger, "ordinary_subjects": subjects}
+    if (
+        spent_ordinary(previous, original_run, candidate)
+        or spent_ordinary(current, original_run, candidate)
+        or spent_reservation(recoveries, original_run, candidate, label=True)
+    ):
+        from .recovery import RecoveryRefused
+
+        raise RecoveryRefused("native original is already covered by an inherited allowance")
+
+
 def _service_after_identity(
     api: GitHub,
     *,
@@ -5140,28 +6042,49 @@ def _service_after_identity(
     phase: _CallbackPhase,
     protected: _OrdinaryObjects | None = None,
 ) -> dict[str, Any]:
-    from .retry_selection import ProducerPolicy, observer_frontier, source_policy
-
-    run_number = current_run.get("run_number")
-    history = ObservationHistory(prior_expected=type(run_number) is int and run_number > 1)
-    with phase("history_restore"), api.observation_budget(), _initial_ancestry_proofs(api):
-        previous = previous_state(api, implementation, default_branch, now, history=history)
     from .recovery import (
         AccountingAdmissionIncomplete,
         RecoveryProofDeferred,
         RecoveryRefused,
         RecoveryRefusedAfterObservation,
+        assert_observation_carry,
+        native_observation_context,
         probe_retained,
         recover,
         recover_retained,
         retained_pr,
         service_context,
     )
+    from .retry_selection import ProducerPolicy, observer_frontier, source_policy
 
-    with phase("history_reconcile"), _ordinary_blob_consumer(api, protected):
-        effect_context = service_context(
-            api, current_run, previous, implementation, default_branch, now, observations=history
-        )
+    run_number = current_run.get("run_number")
+    history = ObservationHistory(prior_expected=type(run_number) is int and run_number > 1)
+    native_restore_error = None
+    native_deferred_root = None
+    previous = None
+    with phase("history_restore"), api.observation_budget(), _initial_ancestry_proofs(api):
+        try:
+            effect_context = native_observation_context(
+                api, current_run, implementation, default_branch, now, history
+            )
+        except (EligibilityError, RecoveryRefused) as error:
+            native_restore_error = str(error)
+            native_deferred_root = history.native_observation_verified_root
+            history = ObservationHistory(prior_expected=history.prior_expected)
+            effect_context = None
+        if effect_context is None:
+            previous = previous_state(api, implementation, default_branch, now, history=history)
+    if effect_context is None:
+        with phase("history_reconcile"), _ordinary_blob_consumer(api, protected):
+            effect_context = service_context(
+                api,
+                current_run,
+                previous,
+                implementation,
+                default_branch,
+                now,
+                observations=history,
+            )
     if history.unavailable is not None or history.overflow or history.metadata_since is not None:
         # The protected selector can recover exact facts while this execution
         # stays observation-only if its generic history proof remains incomplete.
@@ -5180,7 +6103,9 @@ def _service_after_identity(
                 set(history.gaps or []) | set(frontier.get("observation_gaps", [])), incomplete=True
             )
             history.write_gaps(frontier)
-    scoped_source = source_policy(api.repository) is ProducerPolicy.SINGLE_ORIGINAL
+    policy = source_policy(api.repository)
+    scoped_source = policy is ProducerPolicy.SINGLE_ORIGINAL
+    native_source = policy is ProducerPolicy.NATIVE_PREFIX
     if scoped_retry is not None and (
         not scoped_source
         or effect_context.claim_observer is None
@@ -5195,9 +6120,11 @@ def _service_after_identity(
         if previous is None
         else previous["dependency_state"]
     )
+    if history.native_observation_root is not None:
+        dependency_state = deepcopy(dependency_state)
     ledger = {} if previous is None else previous["reruns"]
     ordinary_subjects = {} if previous is None else previous.get("ordinary_subjects", {})
-    if scoped_source:
+    if scoped_source or native_source:
         # Keep independently settled predecessor facts stable when the current
         # invocation records its own new charge.
         ledger = dict(ledger)
@@ -5208,6 +6135,8 @@ def _service_after_identity(
     fresh_candidates: list[Binding] = []
     retained: list[tuple[int, int | None]] = []
     errors: list[str] = []
+    if native_restore_error is not None:
+        errors.append(f"Native observation restore deferred: {native_restore_error}")
     if (
         event_name == "schedule"
         and scoped_retry is not None
@@ -5602,11 +6531,96 @@ def _service_after_identity(
             and not spent_reservation(recoveries, birth.run, candidate)
         )
 
+    native_epoch: str | None = None
+    native_epoch_loaded = False
+    native_epoch_failed = False
+    native_topic = "renovate/cargo-lock-file-maintenance"
+    native_publication = None
+    native_publication_work: ScheduledWork | None = None
+    retained_next = False
+
+    def native_caller() -> str | None:
+        nonlocal native_epoch, native_epoch_loaded, native_epoch_failed
+        if native_restore_error is not None or history.native_observation_interrupted is not None:
+            return None
+        if not native_epoch_loaded:
+            native_epoch_loaded = True
+            try:
+                native_epoch = _native_epoch_source(
+                    api, current_run, effect_context, implementation
+                )
+            except EligibilityError as error:
+                native_epoch_failed = True
+                # The optional route uses its own reserve. An ordinary report may
+                # continue only if the enclosing visit still has its stock budget.
+                api.check_scheduled_work()
+                api.check_deadline()
+                errors.append(f"Native retry activation lookup unavailable: {error}")
+        return native_epoch
+
+    def record_native_spend(binding: RetryBinding) -> None:
+        from .recovery import ordinary_subject
+
+        graph = binding.original
+        ledger[graph.tested] = binding.original_run
+        ordinary_subjects[ordinary_subject(graph.pr, graph.source)] = binding.original_run
+
+    def evaluate_native_ordinary(
+        candidate: Candidate, receipt: VerifiedCandidateReceipt, caller: str
+    ) -> None:
+        from .recovery import native_listener
+
+        live = api.get(f"pulls/{candidate.number}")
+        head = live.get("head")
+        if (
+            not isinstance(head, dict)
+            or head.get("ref") != native_topic
+            or head.get("sha") != candidate.source_head
+        ):
+            return
+        mirror = None
+
+        def require_unspent(binding: RetryBinding) -> None:
+            _require_native_unspent(
+                candidate,
+                binding.original_run,
+                effect_context.previous,
+                ledger,
+                ordinary_subjects,
+                recoveries,
+                mirrored=mirror == binding,
+            )
+
+        def record(binding: RetryBinding) -> None:
+            nonlocal mirror
+            require_unspent(binding)
+            record_native_spend(binding)
+            mirror = binding
+
+        with _observe_native_retry(api, diagnostics, candidate.number):
+            module, sources = native_listener(api, implementation, caller, retained=False)
+            sources.close()  # Ordinary qualification pays its own policy and route evidence.
+            module.ordinary_visit(
+                api,
+                effect_context,
+                candidate,
+                receipt,
+                caller,
+                implementation,
+                record,
+                require_unspent,
+            )
+
     def evaluate_candidate(candidate: Candidate) -> bool:
         nonlocal dependency_state
         from .admission_job import PINNED_WORKFLOWS, POLICY, enrolled_receipt_base
         from .recovery import MANIFEST_PATH
 
+        work = api._scheduled_work
+        observation = None if work is None else work.ordinary_source_ref
+        native_source_ref = (
+            observation[1] if observation is not None and observation[0] is candidate else None
+        )
         try:
             before = None
             admission_context = None
@@ -5639,7 +6653,20 @@ def _service_after_identity(
                 if candidate.scope == "pull_request" or admission_context is not None:
                     before = observe_receipt_status_page(api, candidate.head)
             with phase("evaluation"):
-                report = evaluate(api, candidate, dependency_state, now)
+                native_workflows = (
+                    native_source
+                    and event_name == "schedule"
+                    and candidate.scope == "pull_request"
+                    and candidate.actor_login == "renovate[bot]"
+                    and candidate.actor_type == "Bot"
+                    and native_source_ref == native_topic
+                    and candidate.base == current_run.get("head_sha")
+                    and native_caller() is not None
+                )
+                if native_workflows:
+                    report = evaluate(api, candidate, dependency_state, now, native_workflows=True)
+                else:
+                    report = evaluate(api, candidate, dependency_state, now)
             dependency_state = report.pop("state")
             api.check_scheduled_work()
             with phase("evaluation"):
@@ -5810,6 +6837,21 @@ def _service_after_identity(
                 reports[candidate.head] = report
             else:
                 reports.pop(candidate.head, None)
+            if native_source:
+                if (
+                    event_name == "schedule"
+                    and candidate.scope == "pull_request"
+                    and candidate.actor_login == "renovate[bot]"
+                    and candidate.actor_type == "Bot"
+                    and native_source_ref == native_topic
+                    and ready_receipt
+                    and current_receipt is not None
+                    and candidate.base == current_run.get("head_sha")
+                    and not api._retry_preparation_attempted
+                    and (caller := native_caller()) is not None
+                ):
+                    evaluate_native_ordinary(candidate, current_receipt, caller)
+                return True
             if scoped_source:
                 if (
                     scoped_retry is not None
@@ -5892,8 +6934,49 @@ def _service_after_identity(
         return True
 
     def evaluate_retained(number: int, original_run_id: int | None) -> bool:
-        nonlocal dependency_state
+        nonlocal dependency_state, native_publication, native_publication_work, retained_next
         try:
+            if native_source:
+                if (
+                    event_name != "schedule"
+                    or api._retry_preparation_attempted
+                    or native_publication is not None
+                    or (caller := native_caller()) is None
+                ):
+                    return True
+                if reports or pending_statuses:
+                    retained_next = True
+                    return False
+                from .recovery import native_listener
+
+                locator = history.native_retained_locator
+                preparation = (
+                    locator["run"]
+                    if (
+                        locator is not None
+                        and locator["pr"] == number
+                        and locator["target"] == caller
+                        and (original_run_id is None or original_run_id == locator["original"])
+                    )
+                    else None
+                )
+                with _observe_native_retry(api, diagnostics, number):
+                    module, sources = native_listener(api, implementation, caller, retained=True)
+                    dependency_state, native_publication = module.retained_visit(
+                        api,
+                        effect_context,
+                        number,
+                        implementation,
+                        now,
+                        dependency_state,
+                        record_native_spend,
+                        caller=caller,
+                        preparation_run=preparation,
+                        source_proof=sources,
+                    )
+                if native_publication is not None:
+                    native_publication_work = api._scheduled_work
+                return True
             if scoped_source:
                 if scoped_retry is not None and number == scoped_retry.birth.pr:
                     dependency_state = scoped_retry.dispatch_retained(
@@ -6073,6 +7156,11 @@ def _service_after_identity(
                 completed = finish_scheduled_attempt(
                     f"PR {number}", partial(evaluate_scheduled_pr, pr)
                 )
+            if native_publication is not None or retained_next:
+                # A retained S/R payload cannot absorb an earlier status or
+                # publish later ordinary reports. Resume from the saved turn.
+                scan.ordinary_next = retained_next or queue_attempted
+                return
             if not completed and not full_turn:
                 scan.ordinary_next = queue_attempted
                 return
@@ -6093,7 +7181,21 @@ def _service_after_identity(
         ordinary_only = scan.ordinary_next
         scan.ordinary_next = False  # A failed ordinary visit cannot monopolize queue visits.
         queue_attempted = not ordinary_only and can_start_candidate() and evaluate_scheduled_queue()
-        scan_ordinary_prs(queue_attempted=queue_attempted)
+        locator = history.native_retained_locator if native_source else None
+        if (
+            locator is not None
+            and not reports
+            and not pending_statuses
+            and locator["target"] == current_run.get("head_sha")
+            and can_start_candidate()
+        ):
+            with api.scheduled_work():
+                finish_scheduled_attempt(
+                    f"PR {locator['pr']}",
+                    partial(evaluate_retained, locator["pr"], locator["original"]),
+                )
+        if native_publication is None:
+            scan_ordinary_prs(queue_attempted=queue_attempted)
     else:
         for binding in fresh_candidates:
             evaluate_fresh(binding)
@@ -6142,6 +7244,28 @@ def _service_after_identity(
         "deferred_candidates": deferred,
         "no_action_candidates": no_action,
     }
+    if native_source and history.native_retained_locator is not None:
+        payload[NATIVE_RETAINED_PREPARATION_LOCATOR] = history.native_retained_locator
+    if native_publication is not None:
+        payload = native_publication.apply(payload)
+    if history.native_observation_root is not None:
+        assert previous is not None
+        try:
+            assert_observation_carry(previous, payload)
+        except RecoveryRefused as error:
+            errors.append(f"Native observation continuation deferred: {error}")
+            payload[NATIVE_OBSERVATION_INTERRUPTED] = history.native_observation_root
+        else:
+            payload[NATIVE_OBSERVATION_ROOT] = history.native_observation_root
+    elif (
+        native_source
+        and native_deferred_root is not None
+        and not effect_context.can_prepare
+        and not effect_context.can_effect
+    ):
+        payload[NATIVE_OBSERVATION_DEFERRED] = native_deferred_root
+    elif native_source and history.native_observation_interrupted is not None:
+        payload[NATIVE_OBSERVATION_INTERRUPTED] = history.native_observation_interrupted
     if enrolled_output:
         from .retry_cutover import fit_enrolled_output
 
@@ -6155,6 +7279,16 @@ def _service_after_identity(
         raise EligibilityError("trusted service output exceeds its persisted-state budget")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(serialized)
+    if native_publication is not None:
+        previous_work = api._scheduled_work
+        if native_publication_work is None:
+            raise EligibilityError("native retained publication lacks its original work meter")
+        api._scheduled_work = native_publication_work
+        try:
+            api.check_scheduled_work()
+            native_publication.publish()
+        finally:
+            api._scheduled_work = previous_work
     if pending_statuses:
         # A current-run status can only name a whole report in the saved file.
         # The provider still requires a successful run and verified upload.
@@ -6181,6 +7315,20 @@ def _service_after_identity(
             output.write_bytes(
                 (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
             )
+    if (
+        native_source
+        and native_epoch is None
+        and not native_epoch_failed
+        and native_restore_error is None
+        and history.native_observation_verified_root is None
+        and history.native_observation_interrupted is None
+        and not effect_context.can_prepare
+        and not effect_context.can_effect
+        and effect_context.frontier.get("observation_only") is True
+        and effect_context.frontier.get("authority") is False
+    ):
+        _observe_preactivation_bypasses(api, current_run, implementation)
+
     return payload
 
 
@@ -6508,6 +7656,7 @@ def verified_candidate_receipt(
     _observe_exact_receipt: Callable[[VerifiedCandidateReceipt, dict[str, Any], bytes], None]
     | None = None,
     _queue_read: _HostedQueueRead | None = None,
+    _revalidate_admission_delivery: bool = False,
 ) -> VerifiedCandidateReceipt | None:
     """Accept an exact SHA/base/implementation report from a completed trusted run."""
     from . import admission_job
@@ -6820,8 +7969,11 @@ def verified_candidate_receipt(
                 qualified_prefix = False
                 if identity is not None and publication_run_id is not None:
                     stale_archive_status = identity.created_at
-                if queue_exact is not None:
-                    return None  # The special proof cannot fall back to another status.
+                if queue_exact is not None or (
+                    admission_context is not None and status_state != "success"
+                ):
+                    # Even without its archive, a scoped hold or failure blocks older passes.
+                    return None
                 continue
             entry = state_artifact_entry(artifacts, require_explicit_live_artifact=True)
             if admission_context is not None:
@@ -7018,6 +8170,21 @@ def verified_candidate_receipt(
             artifact_identity,
             enrolled_metadata,
         )
+        if _revalidate_admission_delivery and admission_context is not None:
+            # Exact hosted receipts need one live scoped page check after download.
+            # The special queue proof already confirms its full page above. The
+            # strict service paths use their own final publication/reproof checks.
+            assert status_page is not None and enrolled_archive is not None
+            live_page = receipt_status_page(api.items(status_route))
+            require_admission_status_spelling(live_page, admission_context)
+            if tuple(row for row in live_page if row.context == admission_context) != tuple(
+                row for row in status_page if row.context == admission_context
+            ):
+                raise EligibilityError("BoxFerry admission status inventory changed during receipt")
+            if datetime.now(UTC) >= enrolled_archive[-1]:
+                if observation is not None:
+                    observation.outcome = "expired"
+                raise EligibilityError("BoxFerry admission receipt expired during verification")
         api.check_deadline()
         if observation is not None:
             observation.outcome = "exact"
@@ -7051,6 +8218,7 @@ def candidate_receipt(
     admission_source: tuple[int, str] | None = None,
     observation: ReceiptObservation | None = None,
     _queue_read: _HostedQueueRead | None = None,
+    _revalidate_admission_delivery: bool = False,
 ) -> dict[str, Any] | None:
     """Preserve the immutable reader's report-only receipt interface."""
     if _queue_read is not None and observe is not None:
@@ -7074,6 +8242,7 @@ def candidate_receipt(
         admission_source=admission_source,
         observation=observation,
         _queue_read=_queue_read,
+        _revalidate_admission_delivery=_revalidate_admission_delivery,
     )
     if receipt is not None and observe is not None:
         api.check_deadline()
@@ -7157,6 +8326,7 @@ def wait_for_candidate(
                         admission_source=admission_source,
                         observation=probe,
                         _queue_read=_queue_read,
+                        _revalidate_admission_delivery=admission_context is not None,
                     )
                 except _QueueWaitPass as accepted:
                     if accepted.read is not _queue_read:
@@ -7507,6 +8677,73 @@ class CIObservation:
 
 
 @dataclass
+class _NativeRetryObservation:
+    preparation_opened: bool = False
+    preparation_run: int | None = None
+    charged: bool = False
+    request_opened: bool = False
+    request_reply: Literal["accepted", "unconfirmed"] | None = None
+    deferral: Literal["history", "subject", "budget"] | None = None
+
+    def summary(self) -> str | None:
+        lines = []
+        run = _display_number(self.preparation_run)
+        if run is not None:
+            lines.append(f"Preparation run `{run}` was identified.")
+        elif self.preparation_opened:
+            lines.append("Preparation dispatch opened without a verified run reply.")
+        if self.charged:
+            lines.append("The native allowance was charged.")
+            if self.request_reply == "accepted":
+                lines.append("GitHub accepted the failed-jobs request. The CI outcome is unknown.")
+            elif self.request_reply == "unconfirmed":
+                lines.append("An HTTP reply did not confirm acceptance of the failed-jobs request.")
+            elif self.request_opened:
+                lines.append("The failed-jobs request opened without confirmed acceptance.")
+            else:
+                lines.append("The failed-jobs request did not open.")
+        if self.deferral == "history":
+            lines.append("Deferred because protected historical coverage was not established.")
+        elif self.deferral == "subject":
+            lines.append("Deferred because the native subject or history proof was refused.")
+        elif self.deferral == "budget":
+            lines.append(
+                "Deferred for insufficient time or requests for preparation and final proof."
+            )
+        return " ".join(lines) if lines else None
+
+
+_NATIVE_RETRY_OBSERVATION: ContextVar[tuple[GitHub, _NativeRetryObservation] | None] = ContextVar(
+    "native_retry_observation", default=None
+)
+
+
+def _native_retry_observation(api: GitHub) -> _NativeRetryObservation | None:
+    active = _NATIVE_RETRY_OBSERVATION.get()
+    return active[1] if active is not None and active[0] is api else None
+
+
+@contextmanager
+def _observe_native_retry(
+    api: GitHub, diagnostics: OperatorObservations | None, number: int
+) -> Generator[None]:
+    if diagnostics is None:
+        yield
+        return
+    observation = _NativeRetryObservation()
+    token = _NATIVE_RETRY_OBSERVATION.set((api, observation))
+    try:
+        yield
+    finally:
+        _NATIVE_RETRY_OBSERVATION.reset(token)
+        previous = diagnostics.native_retries.get(number)
+        if observation.summary() is not None and (
+            previous is None or not (previous.charged or previous.preparation_opened)
+        ):
+            diagnostics.native_retries[number] = observation
+
+
+@dataclass
 class OperatorObservations:
     """Transient presentation facts. No diagnostic field is persisted or reread as proof."""
 
@@ -7515,6 +8752,7 @@ class OperatorObservations:
     receipts: dict[str, str] = field(default_factory=dict)
     refused: dict[int, str] = field(default_factory=dict)
     changed: dict[int, str] = field(default_factory=dict)
+    native_retries: dict[int, _NativeRetryObservation] = field(default_factory=dict)
 
     def record_run(self, expected: int, run: dict[str, Any]) -> None:
         run_id = _display_number(run.get("id"))
@@ -7646,7 +8884,10 @@ def service_operator_summary(payload: dict[str, Any], diagnostics: OperatorObser
         "fenced": "no effect authority for this visit; preserve the retry/recovery fence",
         "unknown": "effect authority is unknown",
     }
-    lines.append(f"Service recovery: {effects[diagnostics.effects]}.")
+    disposition = effects[diagnostics.effects]
+    if diagnostics.effects == "fenced" and diagnostics.native_retries:
+        disposition = "general retry and recovery authority remains fenced"
+    lines.append(f"Service recovery: {disposition}.")
     if diagnostics.effects == "fenced":
         lines.extend(_recovery_summary_reasons(payload.get("recovery_frontier", {})))
     lines.append("")
@@ -7697,7 +8938,9 @@ def service_operator_summary(payload: dict[str, Any], diagnostics: OperatorObser
             "and its selected jobs for the exact run and attempt."
         )
         if x in payload.get("reruns", {}):
-            lines.append("- The retained budget records a retry request on this tested object.")
+            lines.append("- The retained budget records a spent allowance for this tested object.")
+        if (native := diagnostics.native_retries.get(number)) is not None:
+            lines.append(f"- Native retry: {native.summary()}")
         if number in diagnostics.refused:
             lines.append(f"- Recovery refused: {diagnostics.refused[number]}")
         if historical:
@@ -7731,6 +8974,8 @@ def service_operator_summary(payload: dict[str, Any], diagnostics: OperatorObser
         reason = diagnostics.refused.get(number, "The candidate changed before evaluation closed.")
         source = _display_sha(diagnostics.changed.get(number))
         lines.append(f"- PR #{number}, source {source}: candidate evidence unavailable. {reason}")
+    for number in sorted(diagnostics.native_retries.keys() - reported)[:100]:
+        lines.append(f"- PR #{number} native retry: {diagnostics.native_retries[number].summary()}")
     if not reports:
         lines.append("No candidate report this visit. See the listener log for details.")
     return "\n".join(lines) + "\n"

@@ -1,0 +1,32 @@
+Validation plan
+Canonical tool artifact integrity
+Shared automation package
+Compose provider artifact integrity
+Kubernetes tool artifact integrity
+Release metadata and changelog
+Rust quality / Shared Rust task
+Repository files and documentation
+Offline migration readiness
+MSRV / Shared Rust task
+Coverage ratchet / Shared Rust task
+Dependency and license policy / Dependency and license policy
+Build and verify release binaries / CLI armv7-unknown-linux-musleabihf
+SemVer release type
+Dev Container qualification / Resolve held workspace sources once
+Build and verify release binaries / CLI x86_64-apple-darwin
+Build and verify release binaries / CLI aarch64-apple-darwin
+Build and verify release binaries / CLI aarch64-unknown-linux-musl
+BoxFerry dependency admission v2 / Exact dependency receipt v2
+Build and verify release binaries / CLI i686-unknown-linux-musl
+Build and verify release binaries / CLI x86_64-unknown-linux-musl
+Dev Container qualification / Native arm64 candidate image
+Dev Container qualification / Native amd64 candidate image
+SemVer (boxferry-quadlet) / Public API compatibility
+SemVer (boxferry-engine) / Public API compatibility
+SemVer (boxferry-model) / Public API compatibility
+SemVer (boxferry) / Public API compatibility
+SemVer (boxferry-compose) / Public API compatibility
+SemVer (boxferry-podman) / Public API compatibility
+Build and verify release binaries / Verify complete CLI archive set
+Dev Container qualification / Both native Dev Container lanes
+Required CI
