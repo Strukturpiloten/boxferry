@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import io
+import json
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.request import Request
 
 from boxferry_ci import distribution as subject
+from boxferry_ci import eligibility as core
+from boxferry_ci.retry_selection import ProducerPolicy, source_policy
 
 BASE, CANDIDATE, MAIN, IMPLEMENTATION, FOREIGN = (letter * 40 for letter in "abcde")
 REPO = {"full_name": subject.REPOSITORY}
@@ -147,12 +153,15 @@ def event(api: FakeAPI) -> dict[str, Any]:
 
 
 def run(
-    api: FakeAPI, payload: dict[str, Any] | None = None, *, event_name: str = "workflow_run"
+    api: subject.API, payload: dict[str, Any] | None = None, *, event_name: str = "workflow_run"
 ) -> subject.Result:
+    if payload is None:
+        assert isinstance(api, FakeAPI)
+        payload = event(api)
     return subject.distribute(
         api,
         event_name=event_name,
-        event=event(api) if payload is None else payload,
+        event=payload,
         implementation=IMPLEMENTATION,
         run_id=99,
         run_attempt=1,
@@ -444,6 +453,172 @@ class DistributionTests(unittest.TestCase):
             api.bad_readback = changed
             with self.subTest(changed=changed), self.assertRaises(subject.DistributionError):
                 run(api)
+
+
+class DistributionTransportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.assertIs(source_policy(subject.REPOSITORY), ProducerPolicy.NATIVE_PREFIX)
+        self.api = subject.API("inert-distribution-fixture")
+        self.provider = FakeAPI()
+        self.calls: list[tuple[str, str, object]] = []
+        self.opener = self.enterContext(patch.object(core, "build_opener", return_value=self))
+
+    def open(self, request: Request, *, timeout: float) -> io.BytesIO:
+        prefix = f"/repos/{subject.REPOSITORY}"
+        origin = "https://api.github.com"
+        self.assertTrue(request.full_url.startswith(origin + prefix))
+        self.assertEqual(request.get_header("Authorization"), "Bearer inert-distribution-fixture")
+        self.assertEqual(request.get_header("X-github-api-version"), "2022-11-28")
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, core.MAX_API_SOCKET_SECONDS)
+        self.opener.assert_called_with(core.NoRedirect)
+        method, path = request.get_method(), request.full_url.removeprefix(origin)
+        raw = request.data
+        assert raw is None or isinstance(raw, bytes)
+        body = None if raw is None else json.loads(raw)
+        self.calls.append((method, path, body))
+        if method == "GET":
+            self.assertIsNone(body)
+            self.assertTrue(path == prefix or path.startswith(prefix + "/"))
+            response = self.provider.get(path.removeprefix(prefix + "/") if path != prefix else "")
+        else:
+            self.assertEqual((method, path), ("PATCH", f"{prefix}/{subject.REF}"))
+            assert isinstance(body, dict)
+            self.assertEqual(body, {"sha": CANDIDATE, "force": False})
+            self.assertIs(body["force"], False)
+            response = self.provider.request(method, path, body)
+        return io.BytesIO(json.dumps(response).encode())
+
+    def test_exact_completed_main_ci_advances_once_through_stock_native_wire(self) -> None:
+        self.assertEqual(run(self.api, event(self.provider)).status, "advanced")
+        prefix = f"/repos/{subject.REPOSITORY}"
+        ref_read = f"{prefix}/git/ref/heads/{subject.BRANCH}"
+        changes = [(i, call) for i, call in enumerate(self.calls) if call[0] != "GET"]
+        [(index, advance)] = changes
+        self.assertEqual(
+            advance, ("PATCH", f"{prefix}/{subject.REF}", {"sha": CANDIDATE, "force": False})
+        )
+        self.assertEqual(self.calls[index - 1], ("GET", ref_read, None))
+        self.assertEqual(self.calls[index + 1], ("GET", ref_read, None))
+        self.assertEqual(self.provider.source_reads, 2)
+        self.assertIn("actions/runs/12/attempts/2/jobs?per_page=100", self.provider.reads)
+        self.assertEqual(self.provider.branch, CANDIDATE)
+        self.assertEqual(self.api.requests, len(self.calls))
+        self.assertLess(self.api.requests, subject.MAX_REQUESTS)
+        self.assertEqual(run(self.api, event(self.provider)).status, "unchanged")
+        self.assertEqual(len(self.provider.writes), 1)
+        self.assertEqual(self.api.requests, len(self.calls))
+
+    def test_alternate_writes_ref_spellings_and_payloads_refuse_before_wire(self) -> None:
+        prefix = f"/repos/{subject.REPOSITORY}"
+        path = f"{prefix}/{subject.REF}"
+        update = {"sha": CANDIDATE, "force": False}
+        for method, route, body in (
+            ("POST", f"{prefix}/statuses/{CANDIDATE}", {"state": "success"}),
+            ("POST", "/graphql", {"query": core._SCHEDULED_OPEN_PR_QUERY}),
+            ("POST", f"{prefix}/git/refs", update),
+            ("PATCH", f"{prefix}/git/refs/heads/main", update),
+            ("PATCH", path.replace("automation-v1", "%61utomation-v1"), update),
+            ("patch", path, update),
+            ("PATCH", path, None),
+            ("PATCH", path + "?force=false", update),
+            ("PATCH", path.replace("/git/", "//git/"), update),
+            ("PATCH", path, {**update, "force": True}),
+            ("PATCH", path, {**update, "force": 0}),
+            ("PATCH", path, {**update, "sha": CANDIDATE.upper()}),
+            ("PATCH", path, {"sha": CANDIDATE}),
+            ("PATCH", path, {**update, "ref": "refs/heads/automation-v1"}),
+            ("PATCH", path.replace("Strukturpiloten", "other"), update),
+        ):
+            for entry in (self.api.request, self.api._request):
+                with (
+                    self.subTest(entry=entry.__name__, method=method, path=route, body=body),
+                    self.assertRaises(core.EligibilityError),
+                ):
+                    entry(method, route, body)
+        with self.assertRaises(core.EligibilityError):
+            core.GitHub._request(self.api, "POST", f"{prefix}/statuses/{CANDIDATE}", {})
+        self.assertEqual(self.api.requests, 0)
+        self.opener.assert_not_called()
+
+    def test_native_dispatch_and_failed_jobs_frames_cannot_authorize_distribution_client(
+        self,
+    ) -> None:
+        intent = b"inert proposal"
+        with (
+            self.api.scheduled_work(),
+            core._native_effect_request(self.api, self.api.deadline, intent=intent),
+            self.assertRaises(subject.DistributionError),
+        ):
+            self.api._dispatch_retry_preparation(
+                intent,
+                caller=BASE,
+                implementation=IMPLEMENTATION,
+                deadline=self.api.deadline,
+                reserve_requests=1,
+            )
+        with (
+            core._native_effect_request(self.api, self.api.deadline, original_run=12),
+            self.assertRaises(subject.DistributionError),
+        ):
+            authorize = Mock(return_value=None)
+            self.api.scoped_retry_post(12, authorize)(datetime.now(UTC) + timedelta(seconds=30))
+        authorize.assert_not_called()
+        self.assertEqual(self.api.requests, 0)
+        self.opener.assert_not_called()
+
+    def test_native_read_frames_do_not_enable_distributor_graphql_or_dispatch(self) -> None:
+        with self.api.scheduled_work():
+            with (
+                core._native_timeline_scope(self.api, 12, self.api.deadline),
+                self.assertRaises(subject.DistributionError),
+            ):
+                self.api._request(
+                    "POST",
+                    "/graphql",
+                    {"query": core._NATIVE_TIMELINE_QUERY, "variables": {"number": 12}},
+                )
+            with self.assertRaises(subject.DistributionError):
+                core._read_native_immutable_blobs(
+                    self.api,
+                    BASE,
+                    {"automation/src/boxferry_ci/eligibility.py": ("100644", CANDIDATE)},
+                    deadline=self.api.deadline,
+                )
+        with self.assertRaises(subject.DistributionError):
+            self.api._request(
+                "POST",
+                core._RETRY_PREPARATION_PATH,
+                core._retry_preparation_input(b"inert"),
+                preparation_dispatch=True,
+            )
+        self.assertEqual(self.api.requests, 0)
+        self.opener.assert_not_called()
+
+    def test_normal_listener_cannot_use_distributor_ref_or_unframed_effect(self) -> None:
+        api = core.GitHub(subject.REPOSITORY, "inert-listener-fixture")
+        prefix = f"/repos/{subject.REPOSITORY}"
+        for method, route, body in (
+            ("PATCH", f"{prefix}/{subject.REF}", {"sha": CANDIDATE, "force": False}),
+            ("POST", core._RETRY_PREPARATION_PATH, core._retry_preparation_input(b"inert")),
+            ("POST", f"{prefix}/actions/runs/12/rerun-failed-jobs", {}),
+        ):
+            with (
+                self.subTest(path=route),
+                self.assertRaisesRegex(core.EligibilityError, "native listener"),
+            ):
+                api.request(method, route, body)
+        self.assertEqual(api.requests, 0)
+        self.opener.assert_not_called()
+
+    def test_inherited_request_respects_last_paid_request(self) -> None:
+        self.api.requests = subject.MAX_REQUESTS - 1
+        path = f"/repos/{subject.REPOSITORY}"
+        self.assertEqual(self.api._request("GET", path, None), {"default_branch": "main"})
+        with self.assertRaisesRegex(subject.DistributionError, "budget"):
+            self.api._request("GET", path, None)
+        self.assertEqual(self.api.requests, subject.MAX_REQUESTS)
+        self.assertEqual(len(self.calls), 1)
 
 
 class APIBoundaryTests(unittest.TestCase):

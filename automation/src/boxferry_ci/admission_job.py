@@ -59,6 +59,16 @@ PINNED_WORKFLOWS = frozenset(
 )
 CALLER_SHA256 = "b618163277882fba5649044650ff2ac0fc9682c6e123c8e75b6024aac377be7f"
 CATALOG_SHA256 = "b56e6d6911ec60654c4b708144784c3f0476f183474781f3eba02f4e7866ee9a"
+# Exact producer and consumer coexistence across the reader-first marker rollout.
+NATIVE_CALLER_SHA256 = "7af49052e59df5a00e13254cc3fc150f841975dc81cafec190db14a1c01d615c"
+NATIVE_CATALOG_SHA256 = "e6f4a696478c1b8f96d31f839306656c95453ae7ce2b9c0cb20e61df74d353d6"
+PREPARATION_WORKFLOW = ".github/workflows/dependency-retry-prepare.yml"
+PREPARATION_CATALOG_SHA256 = "d7c065666d66d4ff3847e26218ab5833f9f234c86596c01bb9aa4d4fc79048a2"
+REVIEWED_CATALOGS = {
+    (CALLER_SHA256, False): CATALOG_SHA256,
+    (NATIVE_CALLER_SHA256, False): NATIVE_CATALOG_SHA256,
+    (NATIVE_CALLER_SHA256, True): PREPARATION_CATALOG_SHA256,
+}
 POLICY = "scripts/shared-validation-policy.json"
 POLICY_BLOB = "d8ebb92d4e71ce9b73cf063decf995eac293ee73"
 NORMALIZED_REVISION = b"<reviewed-automation-sha>"
@@ -69,7 +79,8 @@ def reviewed_caller(raw: bytes, implementation: str) -> bool:
     pin = core.revision(implementation).encode()
     return (
         NORMALIZED_REVISION not in raw
-        and hashlib.sha256(raw.replace(pin, NORMALIZED_REVISION)).hexdigest() == CALLER_SHA256
+        and (hashlib.sha256(raw.replace(pin, NORMALIZED_REVISION)).hexdigest(), False)
+        in REVIEWED_CATALOGS
     )
 
 
@@ -80,6 +91,7 @@ def workflow_catalog(
     implementation: str,
     *,
     retained_excluded_jobs: frozenset[str] | None = None,
+    require_native_caller: bool = False,
 ) -> None:
     base_modes: dict[str, str] = {}
     before = recovery.inventory(api, base, modes=base_modes)
@@ -123,9 +135,20 @@ def workflow_catalog(
         if NORMALIZED_REVISION in raw or pin not in raw:
             raise core.EligibilityError("BoxFerry admission workflow pin is ambiguous")
         normalized[path] = hashlib.sha256(raw.replace(pin, NORMALIZED_REVISION)).hexdigest()
+    preparation = PREPARATION_WORKFLOW in protected
+    if preparation:
+        raw = recovery.required_file(api, PREPARATION_WORKFLOW, base, before)
+        slot = b'      PREFIX_IMPLEMENTATION: "' + pin + b'"\n'
+        if pin == b"0" * 40 or NORMALIZED_REVISION in raw or raw.count(slot) != 1:
+            raise core.EligibilityError("BoxFerry preparation workflow must pin the exact reader")
+        normalized[PREPARATION_WORKFLOW] = hashlib.sha256(
+            raw.replace(slot, slot.replace(pin, NORMALIZED_REVISION), 1)
+        ).hexdigest()
     digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode())
-    if normalized[CALLER] != CALLER_SHA256 or digest.hexdigest() != CATALOG_SHA256:
+    if digest.hexdigest() != REVIEWED_CATALOGS.get((normalized[CALLER], preparation)):
         raise core.EligibilityError("BoxFerry admission catalog has no exact reviewed identity")
+    if require_native_caller and normalized[CALLER] != NATIVE_CALLER_SHA256:
+        raise core.EligibilityError("BoxFerry native opening requires the protected marker caller")
     if (
         retained_excluded_jobs is not None
         and retained_excluded_jobs
@@ -446,6 +469,92 @@ def attempt_graph_current(
     )
 
 
+def _suite_checks(
+    api: core.GitHub, run: dict[str, Any], jobs: list[dict[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """Acquire one complete suite, without the provider's default latest-per-name filter."""
+    suite = run.get("check_suite_id")
+    if type(suite) is not int or suite < 1:
+        raise core.EligibilityError("BoxFerry admission Check suite identity is missing")
+    expected = {job["id"] for job in jobs}
+    if not 3 <= len(expected) == len(jobs) < 100:
+        raise core.EligibilityError("BoxFerry admission Check suite cannot bind the job inventory")
+    checks: dict[int, dict[str, Any]] = {}
+    page_size = 50
+    for page in range(1, (len(expected) - 1) // page_size + 2):
+        data = api.get(
+            f"check-suites/{suite}/check-runs?filter=all&per_page={page_size}&page={page}"
+        )
+        rows = data.get("check_runs")
+        if (
+            type(data.get("total_count")) is not int
+            or data["total_count"] != len(expected)
+            or not isinstance(rows, list)
+            or len(rows) != min(page_size, len(expected) - len(checks))
+        ):
+            raise core.EligibilityError("BoxFerry admission Check suite page is incomplete")
+        for check in rows:
+            identifier = check.get("id") if isinstance(check, dict) else None
+            if type(identifier) is not int or identifier not in expected or identifier in checks:
+                raise core.EligibilityError(
+                    "BoxFerry admission Check suite has a wrong or duplicate job"
+                )
+            checks[identifier] = check
+    return checks
+
+
+def _check_exact_job_suite(
+    api: core.GitHub,
+    run: dict[str, Any],
+    jobs: list[dict[str, Any]],
+    individually_verified: frozenset[str],
+) -> None:
+    if len({job["name"] for job in jobs}) != len(jobs):
+        raise core.EligibilityError("BoxFerry attempt job names are ambiguous")
+    checks = _suite_checks(api, run, jobs)
+    suite_id = run["check_suite_id"]
+    for job in jobs:
+        identifier = job["id"]
+        check = checks[identifier]
+        app = check.get("app")
+        suite = check.get("check_suite")
+        if (
+            type(job.get("run_id")) is not int
+            or job["run_id"] != run["id"]
+            or type(job.get("run_attempt")) is not int
+            or job["run_attempt"] != run["run_attempt"]
+            or job.get("head_sha") != run["head_sha"]
+            or job.get("workflow_name") != run["name"]
+            or not isinstance(job.get("steps"), list)
+            or job.get("check_suite_id", suite_id) != suite_id
+            or job.get("check_run_url")
+            != f"https://api.github.com/repos/{api.repository}/check-runs/{identifier}"
+            or any(
+                check.get(key) != job.get(key)
+                for key in ("name", "head_sha", "status", "conclusion")
+            )
+            or not isinstance(suite, dict)
+            or type(suite.get("id")) is not int
+            or suite["id"] != suite_id
+            or not isinstance(app, dict)
+            or type(app.get("id")) is not int
+            or app["id"] != recovery.ACTIONS_APP
+            or app.get("slug") != "github-actions"
+            or check.get("details_url")
+            != f"https://github.com/{api.repository}/actions/runs/{run['id']}/job/{identifier}"
+        ):
+            raise core.EligibilityError(
+                "BoxFerry suite Check lacks exact GitHub Actions provider provenance"
+            )
+        if job["name"] in individually_verified:
+            if any(
+                fresh_binding.provider_second(check.get(key))
+                != fresh_binding.provider_second(job.get(key))
+                for key in ("started_at", "completed_at")
+            ):
+                raise core.EligibilityError("BoxFerry critical suite Check chronology changed")
+
+
 def prove_failed_attempt(
     api: core.GitHub,
     candidate: core.Candidate,
@@ -453,6 +562,8 @@ def prove_failed_attempt(
     implementation: str,
     *,
     retained: recovery.RetainedBinding | None = None,
+    require_native_caller: bool = False,
+    require_all_checks: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Qualify the new provider-visible identity, without classifying age or allowing a retry."""
     if (
@@ -484,6 +595,7 @@ def prove_failed_attempt(
         candidate.head,
         implementation,
         retained_excluded_jobs=retained.excluded_jobs if retained is not None else None,
+        require_native_caller=require_native_caller,
     )
     recovery.reader_closure(api, implementation)
 
@@ -545,6 +657,8 @@ def prove_failed_attempt(
         if not last <= started < finished:
             raise core.EligibilityError("BoxFerry admission job chronology disagrees")
         last = finished
+    if require_all_checks:
+        _check_exact_job_suite(api, run, jobs, frozenset({NATIVE_PLAN_JOB, WAITER, "Required CI"}))
     if (
         last > fresh_binding.provider_second(run.get("updated_at"))
         or not attempt_graph_current(api, candidate, retained)

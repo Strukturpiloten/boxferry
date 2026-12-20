@@ -441,7 +441,10 @@ class ProtectedSelectionTests(unittest.TestCase):
         self.assertEqual([scope.run for scope in controller.reads], [2002, 2003])
         self.assertEqual(controller.backend.call_count, 0)
 
-    def test_default_boxferry_preserves_the_legacy_route_with_an_accounting_sidecar(self) -> None:
+    def test_boxferry_legacy_source_preserves_the_route_with_an_accounting_sidecar(self) -> None:
+        self.enterContext(
+            patch.object(retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.LEGACY)
+        )
         lane = self.boxferry_lane(selected=False)
         self.assertIs(
             retry_selection.source_policy(lane.api.repository),
@@ -604,8 +607,11 @@ class ProtectedSelectionTests(unittest.TestCase):
     def test_scoped_policy_stays_observation_only_with_clean_enrollment(self) -> None:
         lane = self.boxferry_lane(selected=False)
         controller = ControllerFixture()
-        lane.enable()
-        seeded = lane.visit(2)
+        with patch.object(
+            retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.LEGACY
+        ):
+            lane.enable()
+            seeded = lane.visit(2)
         self.assertTrue(seeded["recovery_frontier"]["authority"])
         original = retry_selection.select
         restored: list[recovery.ServiceContext] = []

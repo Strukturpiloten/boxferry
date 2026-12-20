@@ -33,6 +33,7 @@ HINT_PREFIX = "dependency-fresh-binding-"
 HINT_FILE = "dependency-fresh-binding.json"
 PLAN_JOB = "Validation plan / Source plan"
 PLAN_EMITTER = "Admit protected source before loading selected code"
+LISTENER_JOB = "Trusted dependency metadata / Trusted dependency metadata"
 OWNER_ID = 239347111
 # Reviewed GET observations on 2026-12-07. Other consumers retain event mode.
 IDENTITIES = {
@@ -215,6 +216,20 @@ def provider_second(value: object) -> datetime:
     ):
         fail("exact execution requires whole-second provider timestamps")
     return core.utc(value)
+
+
+def exact_attempt_jobs(api: core.GitHub, run_id: int, attempt: int) -> list[dict[str, Any]]:
+    listing = api.get(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    jobs = listing.get("jobs")
+    if (
+        not isinstance(jobs, list)
+        or len(jobs) >= 100
+        or type(listing.get("total_count")) is not int
+        or listing["total_count"] != len(jobs)
+        or any(not isinstance(job, dict) for job in jobs)
+    ):
+        fail("fresh retry attempt inventory is incomplete")
+    return jobs
 
 
 def job_provider(

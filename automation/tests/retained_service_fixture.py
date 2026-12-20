@@ -745,15 +745,15 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
         live_read = self.subject.read_live
         live_reads = 0
 
-        def observe_reader(
-            name: str, closure: Callable[[core.GitHub, str], None]
-        ) -> Callable[[core.GitHub, str], None]:
-            def verify_source(client: core.GitHub, implementation: str) -> None:
+        def observe_reader[Result](
+            name: str, closure: Callable[[core.GitHub, str], Result]
+        ) -> Callable[[core.GitHub, str], Result]:
+            def verify_source(client: core.GitHub, implementation: str) -> Result:
                 before = client.requests
                 at = len(self.provider.requests_seen)
-                closure(client, implementation)
+                result = closure(client, implementation)
                 if client is not self.client:
-                    return
+                    return result
                 prefix = f"/repos/{client.repository}/contents/"
                 suffix = f"?ref={implementation}"
                 reads = self.provider.requests_seen[at:]
@@ -778,6 +778,7 @@ class RetainedOwnerFixture(joined.OrdinaryJoinedTests):
                         for method, path, status in reads
                     ),
                 )
+                return result
 
             return verify_source
 

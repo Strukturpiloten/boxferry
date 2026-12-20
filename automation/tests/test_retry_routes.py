@@ -123,6 +123,7 @@ class RetryRouteTests(unittest.TestCase):
             retry_selection.ProducerPolicy.LEGACY,
             retry_selection.ProducerPolicy.CLEAN_ENROLLMENT,
             retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
+            retry_selection.ProducerPolicy.NATIVE_PREFIX,
             "legacy",
         ):
             with self.subTest(policy=policy):
@@ -138,6 +139,7 @@ class RetryRouteTests(unittest.TestCase):
             retry_selection.ProducerPolicy.LEGACY,
             retry_selection.ProducerPolicy.CLEAN_ENROLLMENT,
             retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
+            retry_selection.ProducerPolicy.NATIVE_PREFIX,
             "legacy",
         ):
             with (
@@ -173,7 +175,12 @@ class RetryRouteTests(unittest.TestCase):
         # Capture the actual bound inputs under the fixture's legacy setup,
         # without calling admission, and then invoke the generic adapter itself.
         route = retry_routes.ordinary if name == "ordinary" else retry_routes.retained
-        with patch.object(retry_routes, name) as captured:
+        with (
+            patch.object(
+                retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.LEGACY
+            ),
+            patch.object(retry_routes, name) as captured,
+        ):
             prepare()
         captured.assert_called_once()
         call = captured.call_args
@@ -185,8 +192,12 @@ class RetryRouteTests(unittest.TestCase):
         self.assertTrue(
             context.can_effect and context.can_prepare and context.frontier["authority"]
         )
-        with patch.object(retry_selection, "_PRODUCER_POLICY", policy):
+        if policy is retry_selection.ProducerPolicy.NATIVE_PREFIX:
+            self.assertIs(retry_selection.source_policy(core.PRODUCER_REPOSITORY), policy)
             route(*call.args, **call.kwargs)
+        else:
+            with patch.object(retry_selection, "_PRODUCER_POLICY", policy):
+                route(*call.args, **call.kwargs)
 
     def assert_before_admission_refusal(
         self, visit: Callable[[], object], backend: AdmissionModel
@@ -309,7 +320,10 @@ class RetryRouteTests(unittest.TestCase):
         *,
         direct_policy: retry_selection.ProducerPolicy | str | None = None,
     ) -> None:
-        previous = lane.prepared()
+        with patch.object(
+            retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.LEGACY
+        ):
+            previous = lane.prepared()
         for identifier, scope, head in (
             (102, "pull_request", "7" * 40),
             (103, "merge_group", "8" * 40),
@@ -433,6 +447,7 @@ class RetryRouteTests(unittest.TestCase):
 
         if lane.api.repository == core.PRODUCER_REPOSITORY and direct_policy in (
             retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
+            retry_selection.ProducerPolicy.NATIVE_PREFIX,
             "legacy",
         ):
             prepared = deepcopy(lane.reservations)
@@ -653,11 +668,20 @@ class RetryRouteTests(unittest.TestCase):
 
         def visit() -> None:
             if direct_policy is None:
-                prepare()
+                with patch.object(
+                    retry_selection,
+                    "_PRODUCER_POLICY",
+                    retry_selection.ProducerPolicy.CLEAN_ENROLLMENT,
+                ):
+                    prepare()
             else:
                 self.call_direct("ordinary", prepare, direct_policy)
 
-        if direct_policy in (retry_selection.ProducerPolicy.SINGLE_ORIGINAL, "legacy"):
+        if direct_policy in (
+            retry_selection.ProducerPolicy.SINGLE_ORIGINAL,
+            retry_selection.ProducerPolicy.NATIVE_PREFIX,
+            "legacy",
+        ):
             self.assert_before_admission_refusal(visit, backend)
             self.assertEqual(api.posted, [])
             self.assertEqual(reruns, {})

@@ -1,0 +1,125 @@
+{
+  "clocks": {
+    "created_at": {
+      "attempt": "2026-12-16T16:36:28Z",
+      "run": "2026-12-16T16:36:27Z"
+    },
+    "run_started_at": {
+      "attempt": "2026-12-16T16:36:27Z",
+      "run": "2026-12-16T16:36:27Z"
+    },
+    "updated_at": {
+      "attempt": "2026-12-16T16:38:27Z",
+      "run": "2026-12-16T16:38:26Z"
+    }
+  },
+  "effects": ["direct", "labels"],
+  "history_evidence": "d50d093c0ec72061d98ad1fb1b66134ccc14cea5d816f08a51c7802d55fffe5b",
+  "provenance": {
+    "independent_review": "4efba349870ad181c9c79ce7cdc81a3453ec852fb1f010d6599bdf0734414aac",
+    "provider_attempt": "96be2f59ecae0fd713b82433f811f196ca6c068f206796a97158c175fa9abd38",
+    "provider_run": "18eba1216bbf4b687b7ae9705a41dea15d14f87bcd2b6112f35221c126ba8dfb",
+    "raw_assessment": "4385f89fb534ca2f73bd87319fd4f6c51e333b5ff94fc222649a36072710be46",
+    "successor_manifest": "16e3b95f8275b1f410af40c3107e47ce58984f86d2c187a1db01d109cbb624dc",
+    "supplement_manifest": "a6a33bb4ea11a9a947c0191b1225d0c31f7c7b7192eff9d68a788a4c4291fd13"
+  },
+  "schema": "boxferry.native-retry-source-effect.v1",
+  "slot": "gap:49848205612",
+  "source_proof": {
+    "actor_id": 1497405,
+    "admission": false,
+    "caller_blob": {
+      "kind": "blob",
+      "mode": "100644",
+      "oid": "5334ff62ff009346efd223487791d49d9843bace",
+      "sha256": "1da8fa73f766c4f14dde701ac6ad1a099b3d8550ee32e93a09f5f4cc55e02518"
+    },
+    "check_suite_id": 134741314690,
+    "coordinate": {
+      "event": "workflow_run",
+      "head_branch": "main",
+      "head_sha": "27be1fa6d3a4a37acc1557cec100f0d6dd8980a5",
+      "id": 49848205612,
+      "path": ".github/workflows/dependency-eligibility.yml",
+      "run_attempt": 1,
+      "run_number": 1528,
+      "workflow_id": 406525455
+    },
+    "depends_on_provider_timestamps": false,
+    "guard_lines": {
+      "normal_cli_invocation_lines": [5268],
+      "observation_permission_false_lines": [1785],
+      "observe_without_record_guard_line": 1249,
+      "service_context_invocation_lines": [3213]
+    },
+    "normalized_caller_sha256": "996f7adf83e37b23fe7d1a5a7050f29e86376bf4dff87ef3bbbc7294f86cba1f",
+    "release_blobs": {
+      "automation/src/boxferry_ci/eligibility.py": {
+        "kind": "blob",
+        "mode": "100644",
+        "oid": "a87ac0a70a861fc752856b5c7f0534cedcae5e32",
+        "sha256": "3cc9a5ac9c8eb6de92dcc347964fca5e5de3cd23e72c12d6bef599fa1f3080dc"
+      },
+      "automation/src/boxferry_ci/recovery.py": {
+        "kind": "blob",
+        "mode": "100644",
+        "oid": "c16d5086de43bd276aa5bba7e74eb96fd9ecdeca",
+        "sha256": "e0ab5a484d78d5d59d6273eca100d33a19199450ab459762505f77ca578698c4"
+      },
+      "automation/src/boxferry_ci/retry_cutover.py": {
+        "kind": "blob",
+        "mode": "100644",
+        "oid": "8c8858a304ef21e0a460b032e3a63669cc4fa992",
+        "sha256": "0e7e7b940a2df5ca1a00899827b17cf0fd91a2a1806e3acf474cb277ee16da50"
+      }
+    },
+    "release_path": "automation/src/boxferry_ci/eligibility.py",
+    "reusable_blob": {
+      "kind": "blob",
+      "mode": "100644",
+      "oid": "38f04a257d48b30c3c722bc81af14c80913880c2",
+      "sha256": "9bd12f7c988a7515cd4f17b0b08f083e2d3dd34b767a99cfc5e4f1b76460d38e"
+    },
+    "scope": ["retry preparation", "retry send", "rebase label"],
+    "settlement": false,
+    "signed_sources": {
+      "caller": {
+        "absent_paths": [
+          ".github/dependency-eligibility-cutover.json",
+          ".github/dependency-retry-accounting.json",
+          "automation/data/retry-native-policy.json"
+        ],
+        "first_parent_distance_from_signed_803": 28,
+        "object_sha256": "480da7d15f824b33be5a80b6bc77f71465966032c2c6a25edd18e7ab3268a5d1",
+        "ordered_parents": ["a2b0a4b79ef890076a7868a3eca30ed2cf5d7dff"],
+        "provider": {
+          "pointer": [],
+          "sha256": "430354390761abc4a32e4669c2ca82f48ff99236c1e5f907d75a7fec7214778c"
+        },
+        "revision": "27be1fa6d3a4a37acc1557cec100f0d6dd8980a5",
+        "tree": "94097680cf3dc215572e6491129aca94e533da8a"
+      },
+      "implementation": {
+        "absent_paths": [
+          ".github/dependency-eligibility-cutover.json",
+          ".github/dependency-retry-accounting.json",
+          "automation/data/retry-native-policy.json"
+        ],
+        "first_parent_distance_from_signed_803": 29,
+        "object_sha256": "6c899a1abd08367842154bb26c9a5bcabaa4d8bdb873ea56cc1b65729bc6db48",
+        "ordered_parents": ["ed155423f0b9cc7980569112f451f2e24cb83ba4"],
+        "provider": {
+          "pointer": [],
+          "sha256": "d35098fa33b3e491d078fb2cdd35f4d28a94559db619076e5941785a3c586840"
+        },
+        "revision": "a2b0a4b79ef890076a7868a3eca30ed2cf5d7dff",
+        "tree": "98d5df2fa151f5344dd66638a58360f328e66b32"
+      }
+    },
+    "sole_reference": {
+      "path": "Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@a2b0a4b79ef890076a7868a3eca30ed2cf5d7dff",
+      "sha": "a2b0a4b79ef890076a7868a3eca30ed2cf5d7dff"
+    },
+    "trigger_and_delivery": "unknown"
+  }
+}

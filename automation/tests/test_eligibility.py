@@ -12,6 +12,7 @@ import unittest
 import zipfile
 import zlib
 from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from email.message import Message
@@ -27,11 +28,16 @@ from test_source_slot_parity import FIXTURES as SOURCE_SLOT_FIXTURES
 from test_source_slot_parity import legacy_transform, replace_slots
 
 from boxferry_ci import eligibility as subject
-from boxferry_ci import recovery, retry_evidence
+from boxferry_ci import recovery, retry_evidence, retry_selection
 
 NOW = datetime(2026, 11, 3, 12, tzinfo=UTC)
 BASE, HEAD, SOURCE, IMPLEMENTATION, TREE = (letter * 40 for letter in "abcef")
 REPOSITORY = "Strukturpiloten/boxferry"
+
+
+legacy_producer = patch.object(
+    retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.LEGACY
+)
 
 
 def scheduled_page_fixture(
@@ -86,8 +92,8 @@ def scheduled_page_fixture(
 
 
 class API(subject.GitHub):
-    def __init__(self) -> None:
-        super().__init__(REPOSITORY, "not-a-real-token")
+    def __init__(self, repository: str = REPOSITORY) -> None:
+        super().__init__(repository, "not-a-real-token")
         self.responses: dict[str, Any] = {}
         self.posted: list[tuple[str, dict[str, Any]]] = []
         self.archives: dict[int, bytes] = {}
@@ -170,13 +176,15 @@ def zip_state(value: dict[str, Any], name: str = subject.STATE_FILE) -> bytes:
     return data.getvalue()
 
 
-def run_metadata(run_id: int = 10, implementation: str = IMPLEMENTATION) -> dict[str, Any]:
+def run_metadata(
+    run_id: int = 10, implementation: str = IMPLEMENTATION, *, repository: str = REPOSITORY
+) -> dict[str, Any]:
     return {
         "id": run_id,
         "run_attempt": 1,
         "event": "schedule",
         "path": subject.WORKFLOW_PATH,
-        "repository": {"full_name": REPOSITORY},
+        "repository": {"full_name": repository},
         "head_sha": BASE,
         "head_branch": "main",
         "status": "completed",
@@ -208,14 +216,16 @@ def state_payload(run_id: int = 10) -> dict[str, Any]:
     }
 
 
-def pr_metadata(number: int = 17, source_head: str = SOURCE, merge: str = HEAD) -> dict[str, Any]:
+def pr_metadata(
+    number: int = 17, source_head: str = SOURCE, merge: str = HEAD, *, repository: str = REPOSITORY
+) -> dict[str, Any]:
     return {
         "number": number,
         "state": "open",
         "mergeable": True,
         "merge_commit_sha": merge,
-        "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPOSITORY}},
-        "head": {"sha": source_head, "repo": {"full_name": REPOSITORY}},
+        "base": {"sha": BASE, "ref": "main", "repo": {"full_name": repository}},
+        "head": {"sha": source_head, "repo": {"full_name": repository}},
         "title": "ci: maintain dependencies",
         "user": {"login": "renovate[bot]", "type": "Bot"},
     }
@@ -263,7 +273,7 @@ jobs:
 """.encode()
 
 
-def ci_run(run_id: int = 50) -> dict[str, Any]:
+def ci_run(run_id: int = 50, *, repository: str = REPOSITORY) -> dict[str, Any]:
     return {
         "id": run_id,
         "run_attempt": 1,
@@ -272,8 +282,8 @@ def ci_run(run_id: int = 50) -> dict[str, Any]:
         "workflow_id": 34,
         "check_suite_id": run_id + 500,
         "path": ".github/workflows/ci.yml",
-        "repository": {"full_name": REPOSITORY},
-        "head_repository": {"full_name": REPOSITORY},
+        "repository": {"full_name": repository},
+        "head_repository": {"full_name": repository},
         "head_sha": SOURCE,
         "status": "completed",
         "conclusion": "failure",
@@ -490,6 +500,9 @@ def install_ordinary_provider(
 
 class EligibilityTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.install_eligibility_fixture(REPOSITORY)
+
+    def install_eligibility_fixture(self, repository: str) -> None:
         verifier = patch("boxferry_ci.queue_tree.verify_queue_tree")
         self.tree_proof = verifier.start()
         self.addCleanup(verifier.stop)
@@ -522,10 +535,10 @@ class EligibilityTests(unittest.TestCase):
         effect_patch.start()
         self.addCleanup(context_patch.stop)
         self.addCleanup(effect_patch.stop)
-        self.api = API()
+        self.api = API(repository)
         self.api.responses[""] = {"default_branch": "main"}
         self.api.responses[f"compare/{BASE}...main"] = {"status": "ahead"}
-        self.api.responses["pulls/17"] = pr_metadata()
+        self.api.responses["pulls/17"] = pr_metadata(repository=repository)
         self.api.responses["git/ref/heads/main"] = {
             "ref": "refs/heads/main",
             "object": {"type": "commit", "sha": BASE},
@@ -534,7 +547,7 @@ class EligibilityTests(unittest.TestCase):
         self.candidate = subject.Candidate(
             BASE, HEAD, 17, SOURCE, "renovate[bot]", "Bot", "pull_request"
         )
-        self.api.responses["actions/runs/50"] = ci_run()
+        self.api.responses["actions/runs/50"] = ci_run(repository=repository)
         self.api.responses["actions/runs/50/attempts/1/jobs?per_page=100"] = {
             "total_count": 3,
             "jobs": [
@@ -1608,6 +1621,7 @@ class EligibilityTests(unittest.TestCase):
             self.assertTrue((root / "crates/owned/Cargo.toml").is_file())
             self.assertFalse((root / "scripts").exists())
 
+    @legacy_producer
     def test_rerun_is_once_bound_to_source_head_and_unchanged_workflow(self) -> None:
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
         self.api.responses[query] = {"workflow_runs": [ci_run()]}
@@ -1664,6 +1678,7 @@ class EligibilityTests(unittest.TestCase):
         }
         self.api.responses["rulesets/83?includes_parents=true"] = {"id": 83}
 
+    @legacy_producer
     def test_ordinary_retry_refuses_wrong_check_provider_or_unprotected_queue(self) -> None:
         self.install_rerun_hint()
         self.install_protected_retry()
@@ -1689,6 +1704,7 @@ class EligibilityTests(unittest.TestCase):
             self.assertEqual(ledger, {})
             self.assertEqual(self.api.posted, [])
 
+    @legacy_producer
     def test_ordinary_retry_rejects_conflicting_sha_even_for_same_parents_and_tree(self) -> None:
         other_merge = "7" * 40
         for sha in (HEAD, other_merge):
@@ -1707,6 +1723,7 @@ class EligibilityTests(unittest.TestCase):
                 self.assertEqual(ledger, {})
                 self.assertEqual(self.api.posted, [])
 
+    @legacy_producer
     def test_matching_hint_still_requires_a_current_candidate_and_keeps_retry_budget(self) -> None:
         self.install_rerun_hint()
         ledger: dict[str, int] = {}
@@ -1725,6 +1742,7 @@ class EligibilityTests(unittest.TestCase):
         self.assertEqual(ledger, {HEAD: 50})
         self.assertEqual(self.api.posted, [("actions/runs/50/rerun-failed-jobs", {})])
 
+    @legacy_producer
     def test_ordinary_retry_preserves_original_attempt_budget(self) -> None:
         self.install_rerun_hint()
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
@@ -1747,6 +1765,7 @@ class EligibilityTests(unittest.TestCase):
                 self.assertEqual(ledger, before)
                 self.assertEqual(self.api.posted, [])
 
+    @legacy_producer
     def test_ordinary_retry_does_not_spend_budget_on_unusable_hint_evidence(self) -> None:
         path = "actions/runs/50/artifacts?per_page=100"
         for problem in (
@@ -1796,6 +1815,7 @@ class EligibilityTests(unittest.TestCase):
                 self.assertEqual(ledger, {})
                 self.assertEqual(self.api.posted, [])
 
+    @legacy_producer
     def test_merge_group_retry_does_not_consult_pr_hint_evidence(self) -> None:
         self.install_rerun_hint()
         self.api.responses[f"actions/workflows/ci.yml/runs?head_sha={HEAD}&per_page=20"] = {
@@ -1814,6 +1834,7 @@ class EligibilityTests(unittest.TestCase):
         self.assertEqual(ledger, {HEAD: 50})
         self.assertEqual(self.api.posted, [("actions/runs/50/rerun-failed-jobs", {})])
 
+    @legacy_producer
     def test_one_unreadable_signed_hint_does_not_block_other_pr_retries(self) -> None:
         self.install_rerun_hint()
         self.api.responses["actions/runs/11"] = {
@@ -2168,6 +2189,7 @@ class EligibilityTests(unittest.TestCase):
                     self.assertEqual(api.requests, opener.open.call_count)
                     self.assertLessEqual(api.requests, 12)
 
+    @legacy_producer
     def test_stale_status_chain_publishes_receipt_without_same_visit_retry(self) -> None:
         statuses = f"commits/{HEAD}/statuses?per_page=100"
         self.api.responses[statuses] = []
@@ -2265,6 +2287,7 @@ class EligibilityTests(unittest.TestCase):
             checkpoint["reports"][HEAD],
         )
 
+    @legacy_producer
     def test_exact_shared_reader_label_can_be_retried_after_completed_receipt(self) -> None:
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
         self.api.responses[query] = {"workflow_runs": [ci_run()]}
@@ -2275,6 +2298,7 @@ class EligibilityTests(unittest.TestCase):
         subject.rerun_ready(self.api, self.candidate, {}, "main", implementation=IMPLEMENTATION)
         self.assertEqual(self.api.posted, [("actions/runs/50/rerun-failed-jobs", {})])
 
+    @legacy_producer
     def test_status_race_cannot_archive_a_pass_under_the_new_status(self) -> None:
         for fault in (
             "pending before write",
@@ -2400,6 +2424,7 @@ class EligibilityTests(unittest.TestCase):
                         )
                     )
 
+    @legacy_producer
     def test_nested_reader_suffix_cannot_authorize_rust_failure_or_arbitrary_prefix(self) -> None:
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
         self.api.responses[query] = {"workflow_runs": [ci_run()]}
@@ -2456,7 +2481,7 @@ class EligibilityTests(unittest.TestCase):
             "merge_base_commit": {"sha": after},
         }
         self.api.responses[f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"] = {
-            "workflow_runs": [ci_run()],
+            "workflow_runs": [ci_run(repository=self.api.repository)],
         }
         return before_ci, after_ci
 
@@ -2520,6 +2545,7 @@ jobs:
         }
         return before, after
 
+    @legacy_producer
     def test_runner_retry_uses_existing_owned_direct_include_and_marked_matrix_grammar(
         self,
     ) -> None:
@@ -2630,6 +2656,7 @@ jobs:
             )
         )
 
+    @legacy_producer
     def test_runner_retry_requires_same_service_manifest_policy_and_current_bot_actor(self) -> None:
         before, after = self.runner_upgrade()
         for actor, actor_type in (
@@ -2669,6 +2696,7 @@ jobs:
             )
         )
 
+    @legacy_producer
     def test_runner_retry_keeps_failed_age_only_exact_candidate_and_once_guards(self) -> None:
         self.runner_upgrade()
         jobs = self.api.responses["actions/runs/50/attempts/1/jobs?per_page=100"]["jobs"]
@@ -2682,6 +2710,7 @@ jobs:
         subject.rerun_ready(self.api, self.candidate, {}, "main", implementation=IMPLEMENTATION)
         self.assertEqual(self.api.posted, [])
 
+    @legacy_producer
     def test_runner_retry_still_waits_for_a_completed_exact_prior_pass_receipt(self) -> None:
         self.runner_upgrade()
         self.api.responses["actions/runs/11"] = run_metadata(11)
@@ -2732,6 +2761,7 @@ jobs:
             )
             self.assertEqual(result["reruns"], {HEAD: 50} if prior is previous else {})
 
+    @legacy_producer
     def test_same_base_retry_rechecks_latest_policy_after_original_age_proof(self) -> None:
         self.runner_upgrade()
         self.api.responses["actions/runs/11"] = run_metadata(11)
@@ -2823,9 +2853,11 @@ jobs:
         self.assertEqual(after.count(("7" * 40).encode()), 6)
         self.assertEqual(after.count(IMPLEMENTATION.encode()), 2)
 
+    @legacy_producer
     def test_late_receipt_shared_pin_upgrade_retries_once_after_completed_receipt(self) -> None:
         self.late_receipt_upgrade("shared-source")
 
+    @legacy_producer
     def test_new_local_action_upgrade_retries_once_only_after_completed_exact_receipt(self) -> None:
         for action in ("shared-node", "shared-crate-publish"):
             with self.subTest(action=action):
@@ -2846,10 +2878,17 @@ jobs:
                     replace_slots(data, item["slots"], consumer["before"], pin)
                     for pin in (IMPLEMENTATION, "7" * 40)
                 )
-                with self.subTest(repository=consumer["repository"]):
-                    self.setUp()
-                    self.late_receipt_upgrade("shared-node", (pair[0], pair[1]))
-                covered.append(consumer["repository"])
+                repository = consumer["repository"]
+                with self.subTest(repository=repository):
+                    self.assertEqual(
+                        subject.expected_ci_upgrade(pair[0], IMPLEMENTATION, "7" * 40), pair[1]
+                    )
+                    self.install_eligibility_fixture(repository)
+                    # Only the captured BoxFerry caller predates native selection.
+                    mode = legacy_producer if repository == REPOSITORY else nullcontext()
+                    with mode:
+                        self.late_receipt_upgrade("shared-node", (pair[0], pair[1]))
+                covered.append(repository)
         self.assertEqual(len(covered), 4)
 
     def late_receipt_upgrade(self, action: str, callers: tuple[bytes, bytes] | None = None) -> None:
@@ -2858,7 +2897,7 @@ jobs:
             for revision in (BASE, "main"):
                 self.contents(".github/workflows/ci.yml", revision, callers[0])
             self.contents(".github/workflows/ci.yml", HEAD, callers[1])
-        self.api.responses["actions/runs/11"] = run_metadata(11)
+        self.api.responses["actions/runs/11"] = run_metadata(11, repository=self.api.repository)
         self.api.responses["pulls?state=open&per_page=100&sort=updated&direction=desc"] = [
             {"number": 17}
         ]
@@ -2907,7 +2946,7 @@ jobs:
             ] = {
                 "workflow_runs": [{"id": 11}],
             }
-            self.api.responses["actions/runs/12"] = run_metadata(12)
+            self.api.responses["actions/runs/12"] = run_metadata(12, repository=self.api.repository)
             with patch.object(subject, "evaluate", return_value=deepcopy(report)):
                 second = subject.service(
                     self.api,
@@ -2930,6 +2969,7 @@ jobs:
         )
         self.assertEqual(sum(path.endswith("rerun-failed-jobs") for path, _ in self.api.posted), 1)
 
+    @legacy_producer
     def test_upgrade_without_running_service_pin_cannot_bypass_byte_equality(self) -> None:
         self.upgrade()
         subject.rerun_ready(self.api, self.candidate, {}, "main")
@@ -2960,6 +3000,7 @@ jobs:
                     )
             self.assertEqual(self.api.posted, [])
 
+    @legacy_producer
     def test_legacy_source_slot_retry_refusal_still_allows_normal_exact_authority_receipt(
         self,
     ) -> None:
@@ -3037,6 +3078,7 @@ jobs:
             )
         )
 
+    @legacy_producer
     def test_upgrade_requires_exact_bot_and_fresh_authoritative_actor(self) -> None:
         before, after = self.upgrade()
         for actor, actor_type in (
@@ -3246,6 +3288,7 @@ jobs_extra:
                 subject.retry_ci_upgrade(self.api, self.candidate, before, after, IMPLEMENTATION)
             )
 
+    @legacy_producer
     def test_upgrade_freshness_readback_and_existing_failure_guards_still_apply(self) -> None:
         self.upgrade()
         self.api.responses["actions/runs/50/attempts/1/jobs?per_page=100"]["jobs"][-1][
@@ -3261,6 +3304,7 @@ jobs_extra:
             subject.rerun_ready(self.api, self.candidate, {}, "main", implementation=IMPLEMENTATION)
         self.assertEqual(self.api.posted, [])
 
+    @legacy_producer
     def test_stale_or_foreign_ci_cannot_be_rerun_by_service(self) -> None:
         self.api.responses[f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"] = {
             "workflow_runs": [{**ci_run(), "head_sha": "9" * 40}],
@@ -3925,6 +3969,7 @@ jobs_extra:
         self.assertEqual(result["status"], "waiting")
         self.assertTrue(result["retry_eligible"])
 
+    @legacy_producer
     def test_shadowed_or_out_of_page_pass_requires_a_new_completed_publication(self) -> None:
         inventory = "actions/workflows/dependency-eligibility.yml/runs?per_page=30&status=success"
         statuses = f"commits/{HEAD}/statuses?per_page=100"
@@ -4102,6 +4147,7 @@ jobs_extra:
                         f"statuses/{HEAD}" if predecessor else "actions/runs/50/rerun-failed-jobs",
                     )
 
+    @legacy_producer
     def test_rerun_never_repairs_rust_failure_or_user_cancellation(self) -> None:
         query = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
         self.install_rerun_hint()
@@ -4115,7 +4161,18 @@ jobs_extra:
         self.assertEqual(self.api.posted, [])
         self.assertNotIn("actions/runs/50/artifacts?per_page=100", self.api.read_paths)
 
+    @legacy_producer
     def test_first_pass_defers_rerun_until_completed_prior_receipt(self) -> None:
+        self.check_first_pass_and_completed_receipt(legacy=True)
+
+    def test_native_receipt_reuse_does_not_authorize_legacy_retry(self) -> None:
+        self.assertIs(
+            retry_selection.source_policy(self.api.repository),
+            retry_selection.ProducerPolicy.NATIVE_PREFIX,
+        )
+        self.check_first_pass_and_completed_receipt(legacy=False)
+
+    def check_first_pass_and_completed_receipt(self, *, legacy: bool) -> None:
         self.api.responses["actions/runs/11"] = {
             **run_metadata(11),
             "status": "in_progress",
@@ -4175,7 +4232,10 @@ jobs_extra:
                 output=Path(temporary) / subject.STATE_FILE,
                 now=NOW,
             )
-            rerun.assert_called_once()
+            if legacy:
+                rerun.assert_called_once()
+            else:
+                rerun.assert_not_called()
         self.assertEqual(self.api.posted, [])
         self.assertTrue(
             self.api.responses[f"commits/{HEAD}/statuses?per_page=100"][0]["target_url"].endswith(
@@ -4183,6 +4243,7 @@ jobs_extra:
             )
         )
 
+    @legacy_producer
     def test_completed_receipt_reuse_requires_the_current_fedora_proof(self) -> None:
         from boxferry_ci import recovery
 
@@ -4336,6 +4397,7 @@ jobs_extra:
                     new_row.get("age_policy") == "podman-fedora-45-digest-only",
                 )
 
+    @legacy_producer
     def test_ordinary_cargo_retry_survives_other_pr_and_queue_only_scans(self) -> None:
         from test_dependencies import OLD, YOUNG, cargo_metadata, cargo_record
 
@@ -4525,6 +4587,7 @@ jobs_extra:
                     self.assertEqual(previous["infrastructure_errors"], [])
                     self.assertEqual(json.loads(output.read_text(encoding="utf-8")), previous)
 
+    @legacy_producer
     def test_prior_failure_or_stale_binding_never_authorizes_rerun(self) -> None:
         self.api.responses["actions/runs/11"] = {
             **run_metadata(11),

@@ -2225,14 +2225,136 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn(fresh_retry, closure)
         wait_test = ast.parse('options.command == "wait"', mode="eval").body
         hold_import = ast.parse("from .fresh_retry import hold_marker").body[0]
+        native = {
+            prefix + "retry_native_retained.py",
+            prefix + "retry_prefix.py",
+            prefix + "retry_prepare.py",
+        }
+        self.assertEqual(
+            set(subject._RETRY_PREFIX_READER_CLOSURE),
+            native - {prefix + "retry_native_retained.py"},
+        )
+        self.assertTrue(native.isdisjoint(closure | scoped))
+        retained_adapter = prefix + "retry_native_retained.py"
+        retained_policy = prefix + "retry_native_retained_policy.py"
+        shared_policy = prefix + "retry_native_policy.py"
+        lineage_reader = prefix + "retry_native_lineage.py"
+        policy = {retained_policy, shared_policy, lineage_reader}
+        policy_subject = prefix + "retry_subject.py"
+        self.assertIn(policy_subject, scoped)
+        self.assertTrue(policy.isdisjoint(closure | scoped | native))
+        ordinary_adapter = prefix + "retry_native_ordinary.py"
+        native_service = prefix + "retry_native_service.py"
+        self.assertTrue(
+            {ordinary_adapter, native_service}.isdisjoint(closure | scoped | native | policy)
+        )
         # Walk imports inside function bodies too: dependency and Cargo-tool
         # parsing is lazy, but its imported reader bytes still require custody.
-        for path in sorted(closure | scoped):
+        for path in sorted(closure | scoped | native | policy | {ordinary_adapter, native_service}):
             if not path.endswith(".py"):
                 continue
             tree = ast.parse((root / path).read_text())
             separate_import = None
             scoped_imports: list[ast.stmt] = []
+            native_imports: set[ast.stmt] = set()
+            retained_policy_imports: set[ast.stmt] = set()
+            listener_import = None
+            if path == shared_policy:
+                # The registered native loader already authenticates the P closure.
+                # Shared history reaches its parser only while proving the approved epoch.
+                epoch_gate = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "require_epoch"
+                )
+                epoch_import = ast.parse("from . import fresh_binding, retry_prepare").body[0]
+                self.assertEqual(ast.dump(epoch_gate.body[1]), ast.dump(epoch_import))
+                native_imports.add(epoch_gate.body[1])
+                guarded = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.If)
+                    and isinstance(node.test, ast.Name)
+                    and node.test.id == "TYPE_CHECKING"
+                )
+                epoch_type = ast.dump(ast.parse("from .retry_prefix import Epoch").body[0])
+                epochs = [node for node in guarded.body if ast.dump(node) == epoch_type]
+                self.assertEqual(len(epochs), 1)
+                native_imports.add(epochs[0])
+            if path == retained_adapter:
+                loader = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_load_retained_policy"
+                )
+                roles = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.Assign)
+                    and any(
+                        isinstance(target, ast.Name) and target.id == "_POLICY_MODULES"
+                        for target in node.targets
+                    )
+                )
+                self.assertEqual(ast.literal_eval(roles.value), (retained_policy, shared_policy))
+                lineage_path = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.Assign)
+                    and any(
+                        isinstance(target, ast.Name) and target.id == "_LINEAGE_MODULE"
+                        for target in node.targets
+                    )
+                )
+                self.assertEqual(ast.literal_eval(lineage_path.value), lineage_reader)
+                path_gate = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_policy_paths"
+                )
+                gate = ast.parse("""
+source = Path(__file__).resolve().parents[3] / _LINEAGE_MODULE
+registered = tree is not None and _LINEAGE_MODULE in tree
+if registered or source.exists() or source.is_symlink():
+    return (*_POLICY_MODULES, _LINEAGE_MODULE)
+return _POLICY_MODULES
+""").body
+                self.assertEqual(list(map(ast.dump, path_gate.body)), list(map(ast.dump, gate)))
+                expected = ast.parse("""
+if type(source_proof) is not recovery.NativeSourceProof or caller is None:
+    raise recovery.RecoveryRefused("native retained startup policy source was not proved")
+tree, _ = source_proof.inventory(api, implementation, caller)
+paths = (*_policy_paths(tree), *recovery._RETRY_PREFIX_READER_CLOSURE)
+if not source_proof.covers(api, implementation, caller, paths):
+    raise recovery.RecoveryRefused("native retained startup policy source was not proved")
+api.check_deadline()
+from .retry_native_retained_policy import acquire
+return acquire
+""").body
+                self.assertEqual(list(map(ast.dump, loader.body)), list(map(ast.dump, expected)))
+                retained_policy_imports.add(loader.body[-2])
+                prepared_visit = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "prepared_retained_visit"
+                )
+                reprove = next(
+                    node
+                    for node in prepared_visit.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "reprove"
+                )
+                guarded_final = reprove.body[-1]
+                self.assertIsInstance(guarded_final, ast.With)
+                assert isinstance(guarded_final, ast.With)
+                final_checks = ast.parse("""
+evidence._inputs.require_current(api, context, deadline)
+reader_tree = final_source.prove(api, implementation, caller)
+from .retry_native_retained_policy import acquire as fresh_acquire
+""").body
+                self.assertEqual(
+                    list(map(ast.dump, guarded_final.body[:3])), list(map(ast.dump, final_checks))
+                )
+                retained_policy_imports.add(guarded_final.body[2])
             if path == prefix + "eligibility.py":
                 service = next(
                     node
@@ -2279,6 +2401,150 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual({ast.dump(stmt) for stmt in scoped_imports}, type_only_nodes)
                 self.assertEqual(len(scoped_imports), 2)
                 scoped_imports.append(gates[0].body[4])
+            if path == prefix + "recovery.py":
+                initial = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "native_retained_initial"
+                )
+                gate = next(node for node in initial.body if isinstance(node, ast.With))
+                expected = ast.parse("""
+if source_proof is None:
+    startup_tree = scoped_reader_closure(api, implementation)
+    retry_prefix_reader_closure(api, implementation, caller, retained=True)
+else:
+    paths = (
+        *SCOPED_READER_CLOSURE,
+        *_RETRY_PREFIX_READER_CLOSURE,
+        "automation/src/boxferry_ci/retry_native_retained.py",
+    )
+    if type(source_proof) is not NativeSourceProof or not source_proof.covers(
+        api, implementation, caller, paths
+    ):
+        raise RecoveryRefused("native retained startup source was not proved")
+    startup_tree = source_proof.reader_tree(api, implementation, caller)
+    _require_native_source_main(api, caller)
+
+from . import retry_native_retained, retry_prefix, retry_prepare
+""").body
+                self.assertEqual(
+                    list(map(ast.dump, gate.body[:2])),
+                    list(map(ast.dump, expected)),
+                )
+                native_imports.add(gate.body[1])
+                loader = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "native_listener"
+                )
+                listener_import = loader.body[-2]
+                self.assertEqual(
+                    ast.dump(listener_import),
+                    ast.dump(ast.parse("from . import retry_native_service").body[0]),
+                )
+                loader_proof = ast.parse("""
+with (
+    core._ordinary_immutable_scope(api, False),
+    core._retained_immutable_scope(api, False),
+    scoped_proof_window(api, api.deadline),
+):
+    observed_tree = core.immutable_tree(api, implementation)
+    tree = _inventory_from_tree(observed_tree, modes)
+    entries = {}
+    for path in paths:
+        local = root / path
+        if modes.get(path) != "100644" or local.is_symlink() or not local.is_file():
+            raise RecoveryRefused("native startup reader lacks a regular tracked source file")
+        entries[path] = modes[path], tree[path]
+    bodies = core._read_native_immutable_blobs(
+        api, implementation, entries, deadline=api.deadline
+    )
+    for path, body in bodies.items():
+        local = root / path
+        if local.stat().st_size != len(body) or local.read_bytes() != body:
+            raise RecoveryRefused("native startup reader differs from the trusted reader")
+    _require_native_source_main(api, caller)
+""").body[0]
+                self.assertEqual(ast.dump(loader.body[-3]), ast.dump(loader_proof))
+                expected_paths = ast.parse(
+                    "paths = (*SCOPED_READER_CLOSURE, *_RETRY_PREFIX_READER_CLOSURE, "
+                    "*shared, *route)"
+                ).body[0]
+                self.assertIn(ast.dump(expected_paths), map(ast.dump, loader.body[:-3]))
+                verifier = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_verify_native_sources"
+                )
+                verified = ast.unparse(verifier)
+                self.assertIn("required_file(api, path, implementation, tree)", verified)
+                self.assertIn("local.read_bytes() != remote", verified)
+                self.assertIn("_require_native_source_main(api, caller)", verified)
+                registrations = {
+                    literal.value
+                    for node in loader.body[:-3]
+                    for literal in ast.walk(node)
+                    if isinstance(literal, ast.Constant)
+                    and isinstance(literal.value, str)
+                    and literal.value.startswith(prefix)
+                }
+                lineage_path = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.Assign)
+                    and any(
+                        isinstance(target, ast.Name) and target.id == "_NATIVE_LINEAGE_SOURCE"
+                        for target in node.targets
+                    )
+                )
+                self.assertEqual(ast.literal_eval(lineage_path.value), lineage_reader)
+                self.assertEqual(
+                    registrations,
+                    (policy - {lineage_reader})
+                    | {native_service, retained_adapter, ordinary_adapter},
+                )
+                self.assertIn("_NATIVE_LINEAGE_SOURCE", ast.unparse(loader))
+                final = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == "native_final_reader_closure"
+                )
+                expected_final = ast.parse(
+                    "_verify_native_sources(api, implementation, caller, "
+                    "(*_RETRY_PREFIX_READER_CLOSURE, _NATIVE_LINEAGE_SOURCE))"
+                ).body[0]
+                self.assertEqual(ast.dump(final.body[-1]), ast.dump(expected_final))
+                source_gate = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == "retry_prefix_reader_closure"
+                )
+                extra_paths = ast.parse(
+                    "if retained:\n"
+                    '    paths += ("automation/src/boxferry_ci/retry_native_retained.py",)'
+                ).body[0]
+                self.assertEqual(
+                    sum(ast.dump(node) == ast.dump(extra_paths) for node in source_gate.body), 1
+                )
+                guarded = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.If)
+                    and isinstance(node.test, ast.Name)
+                    and node.test.id == "TYPE_CHECKING"
+                )
+                annotations = {
+                    ast.dump(node)
+                    for node in ast.parse(
+                        "from .retry_native_retained import Acquire, Evidence\n"
+                        "from .retry_prefix import Epoch"
+                    ).body
+                }
+                type_imports = {node for node in guarded.body if ast.dump(node) in annotations}
+                self.assertEqual({ast.dump(node) for node in type_imports}, annotations)
+                native_imports.update(type_imports)
             if path == fresh_binding:
                 # The fresh wait entry point alone uses this separately authenticated helper.
                 mains = [
@@ -2319,6 +2585,40 @@ class RecoveryTests(unittest.TestCase):
                         allowed = closure | scoped if path in scoped else closure
                         if node in scoped_imports:
                             allowed = scoped
+                        if node in native_imports:
+                            allowed = native
+                        if path in native:
+                            allowed = closure | scoped | native
+                        if node is listener_import:
+                            allowed = {native_service}
+                        elif node in retained_policy_imports:
+                            allowed = {retained_policy}
+                        elif path == native_service:
+                            allowed = (
+                                closure
+                                | scoped
+                                | {ordinary_adapter, retained_adapter, shared_policy, *native}
+                            )
+                        elif path == retained_policy:
+                            allowed = closure | {retained_adapter, shared_policy, policy_subject}
+                        elif path == shared_policy:
+                            allowed = closure | {policy_subject, lineage_reader}
+                            if node in native_imports:
+                                allowed |= set(subject._RETRY_PREFIX_READER_CLOSURE)
+                        elif path == lineage_reader:
+                            allowed = closure | {policy_subject}
+                        elif path == ordinary_adapter:
+                            allowed = closure | {
+                                prefix + name + ".py"
+                                for name in (
+                                    "scoped_retry",
+                                    "retry_accounting",
+                                    "retry_native_policy",
+                                    "retry_routes",
+                                    "retry_subject",
+                                    "retry_prefix",
+                                )
+                            }
                         self.assertIn(prefix + name.replace(".", "/") + ".py", allowed)
 
     def test_source_aware_inventory_lazy_import_has_authenticated_module_custody(self) -> None:

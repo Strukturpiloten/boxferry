@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import unittest
 from copy import deepcopy
@@ -9,11 +10,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from urllib.request import Request
 
 import test_recovery as fixture
 
 from boxferry_ci import eligibility as core
 from boxferry_ci import recovery as subject
+from boxferry_ci import retry_selection
 
 M, B, H, N, C = fixture.P, fixture.B, fixture.H, fixture.N, fixture.C
 REPOSITORY = "Strukturpiloten/boxferry"
@@ -170,6 +173,9 @@ class NativeHandoffTests(unittest.TestCase):
             previous is not None if can_effect is None else can_effect,
         )
         with (
+            patch.object(
+                retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.LEGACY
+            ),
             patch.object(core, "pr_candidate", return_value=self.candidate),
             patch.object(subject, "reader_closure"),
             patch.object(subject, "require_effect") as guard,
@@ -218,6 +224,80 @@ class NativeHandoffTests(unittest.TestCase):
         self.assertEqual(entry["phase"], "attempted")
         self.invoke(previous)
         self.assertEqual(len(self.api.posts), 1)
+
+    def test_compiled_native_keeps_the_report_and_cannot_use_legacy_handoff(self) -> None:
+        previous = self.prepared()
+        key = next(iter(previous["recoveries"]))
+        self.assertIs(
+            retry_selection.source_policy(REPOSITORY), retry_selection.ProducerPolicy.NATIVE_PREFIX
+        )
+        self.assertEqual(self.reservations[key]["phase"], "prepared")
+        api = core.GitHub(REPOSITORY, "disconnected-handoff-fixture")
+        sent: list[tuple[str, str, dict[str, Any]]] = []
+
+        def open_request(request: Request, *, timeout: float) -> io.BytesIO:
+            self.assertGreater(timeout, 0)
+            assert isinstance(request.data, bytes)
+            sent.append((request.get_method(), request.full_url, json.loads(request.data)))
+            return io.BytesIO(b"{}")
+
+        with patch.object(core, "build_opener") as opener:
+            opener.return_value.open.side_effect = open_request
+            for prior, reservations in ((None, {}), (previous, self.reservations)):
+                with self.subTest(prepared=prior is not None):
+                    context = subject.ServiceContext(
+                        prior, {"fence": None}, fixture.NOW, 101, 1, True, True
+                    )
+                    state = {"schema_version": 1, "first_seen": {}}
+                    ledger: dict[str, int] = {}
+                    saved = deepcopy(reservations)
+                    reports = deepcopy(self.reports)
+                    subject.native_handoff(
+                        api,
+                        self.original,
+                        self.candidate,
+                        self.report,
+                        prior,
+                        reservations,
+                        key,
+                        implementation=C,
+                        service_run=context.run_id,
+                        branch="main",
+                        now=fixture.NOW,
+                        context=context,
+                    )
+                    result = subject.recover_run(
+                        api,
+                        50,
+                        self.candidate,
+                        self.report,
+                        state,
+                        prior,
+                        reservations,
+                        self.reports,
+                        implementation=C,
+                        service_run=context.run_id,
+                        branch="main",
+                        now=fixture.NOW,
+                        context=context,
+                    )
+                    self.assertIs(result, state)
+                    core.rerun_ready(api, self.candidate, ledger, "main", effect_context=context)
+                    self.assertEqual(ledger, {})
+                    self.assertEqual(reservations, saved)
+                    self.assertEqual(self.reports, reports)
+            opener.assert_not_called()
+            self.assertEqual(api.requests, 0)
+            core.report_status(api, self.reports[N], 101)
+        self.assertEqual(api.requests, 1)
+        self.assertEqual(len(sent), 1)
+        method, url, payload = sent[0]
+        self.assertEqual(
+            (method, url), ("POST", f"https://api.github.com/repos/{REPOSITORY}/statuses/{N}")
+        )
+        self.assertEqual(payload["state"], "success")
+        self.assertEqual(payload["context"], core.STATUS_CONTEXT)
+        self.assertEqual(payload["target_url"], f"https://github.com/{REPOSITORY}/actions/runs/101")
 
     def test_missing_protected_target_ref_refuses_handoff(self) -> None:
         for has_preparation in (False, True):

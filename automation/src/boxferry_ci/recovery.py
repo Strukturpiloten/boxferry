@@ -11,26 +11,36 @@ import hashlib
 import io
 import json
 import lzma
+import os
 import re
 import sys
 import tempfile
+import time
 import tomllib
 import zipfile
 import zlib
+from collections.abc import Iterable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
+from hmac import compare_digest
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from threading import get_ident
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Never, cast
 from urllib.parse import quote
+from weakref import ref
 
 from . import eligibility as core
 from .admission import MANIFEST_PATH, parse_manifest
 from .eligibility_state import HISTORICAL_REPORT as HISTORICAL_REPORT
-from .eligibility_state import bound_accounting_pending, validate_state
+from .eligibility_state import MAX_PENDING, bound_accounting_pending, validate_state
 
 if TYPE_CHECKING:
+    from .retry_accounting import Writer
+    from .retry_native_retained import Acquire, Evidence
+    from .retry_prefix import Epoch
     from .retry_routes import RequiredAccounting
     from .retry_selection import _ClaimObserver
 
@@ -331,6 +341,10 @@ def inventory(
         if api._ordinary_objects is None and api._retained_objects is None
         else core.immutable_tree(api, head)
     )
+    return _inventory_from_tree(tree, modes)
+
+
+def _inventory_from_tree(tree: dict[str, Any], modes: dict[str, str] | None) -> dict[str, str]:
     entries = tree.get("tree")
     if tree.get("truncated") is not False or not isinstance(entries, list) or len(entries) > 20000:
         raise RecoveryRefused("recovery Git tree inventory is incomplete or exceeds its bound")
@@ -510,7 +524,12 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
             visit.require_reader()
         else:
             visit.require_current()
-    if final is not None or visit is not None:
+    native = core._NATIVE_RETAINED_READS.get()
+    if native is not None:
+        native.require_current(api)
+        if implementation != native.implementation:
+            raise RecoveryRefused("native immutable lookup has a different reader")
+    if final is not None or visit is not None or native is not None:
         if final is not None:
             final.check(api)
         # The qualifying client is already canonical. A second counter would
@@ -531,11 +550,24 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
     modes: dict[str, str] = {}
     verified: dict[tuple[str, str, str, str, str], bytes] = {}
     try:
+        native_tree = None if native is None else native.reader_tree
         tree = (
-            inventory(canonical, implementation)
-            if reused is None
-            else inventory(canonical, implementation, modes=modes)
+            inventory(canonical, implementation, modes=modes if reused is not None else None)
+            if native_tree is None
+            else _inventory_from_tree(native_tree, modes)
         )
+        batch = None
+        if native is not None and "reader" not in native.acquired:
+            if any(path not in modes for path in READER_CLOSURE):
+                raise RecoveryRefused("recovery requires the complete regular reader closure")
+            # Repeated reader checks in the same initial proof use this exact
+            # paid inventory. The frame still permits only one reader batch.
+            batch = core._native_retained_blob_batch(
+                api,
+                "reader",
+                implementation,
+                {path: (modes[path], tree[path]) for path in READER_CLOSURE},
+            )
         for path in READER_CLOSURE:
             if final is not None:
                 final.check(api)
@@ -551,9 +583,13 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
             digest = reused.get(key) if reused and key is not None else None
             if (final is not None or sealed or reused) and digest is None:
                 raise RecoveryRefused("retained reader closure pinned inventory changed")
-            remote = (
-                required_file(canonical, path, implementation, tree) if digest is None else None
-            )
+            remote = None
+            if digest is None:
+                remote = (
+                    required_file(canonical, path, implementation, tree)
+                    if batch is None
+                    else batch[path]
+                )
             if local.is_symlink() or not local.is_file():
                 raise RecoveryRefused("immutable reader closure differs from trusted service C")
             content = local.read_bytes()
@@ -582,7 +618,129 @@ def reader_closure(api: core.GitHub, implementation: str) -> None:
             api.requests = canonical.requests
 
 
-def scoped_reader_closure(api: core.GitHub, implementation: str) -> None:
+def native_retained_initial(
+    api: core.GitHub,
+    context: ServiceContext,
+    number: int,
+    original_run: int,
+    implementation: str,
+    now: datetime,
+    dependency_state: dict[str, Any],
+    acquire: Acquire,
+    *,
+    caller: str,
+    publisher_job: str,
+    deadline: float,
+    source_proof: NativeSourceProof | None = None,
+) -> tuple[Epoch, Writer, Evidence]:
+    """Use the paid read scope only for an enrolled native initial retained proof."""
+    from . import retry_routes
+    from .fresh_binding import IDENTITIES
+    from .retry_selection import ProducerPolicy, source_policy
+
+    work = api._scheduled_work
+    if (
+        type(api) is not core.GitHub
+        or type(context) is not ServiceContext
+        or api.repository != core.PRODUCER_REPOSITORY
+        or source_policy(api.repository) is not ProducerPolicy.NATIVE_PREFIX
+        or work is None
+        or api._native_retained_reads_used
+        or api._ordinary_objects is not None
+        or api._ordinary_stock is not None
+        or api._ordinary_final is not None
+        or core._ORDINARY_BLOB_VISIT.get() is not None
+        or core._RETAINED_RETRY_WINDOW.get() is not None
+        or api._retained_objects is not None
+        or api._retained_quote is not None
+        or core._NATIVE_RETAINED_READS.get() is not None
+        or core._NATIVE_EFFECT_REQUEST.get() is not None
+        or context.attempt != 1
+        or context.can_prepare
+        or context.can_effect
+        or context.retry_accounting is not None
+        or context.frontier.get("observation_only") is not True
+        or context.frontier.get("authority") is not False
+    ):
+        raise RecoveryRefused("native immutable lookup requires a single observation-only C visit")
+    api._native_retained_reads_used = True
+    credential = hashlib.sha256(api.token.encode()).digest()
+    with retry_routes.scoped_proof_window(api, deadline):
+        if source_proof is None:
+            startup_tree = scoped_reader_closure(api, implementation)
+            retry_prefix_reader_closure(api, implementation, caller, retained=True)
+        else:
+            paths = (
+                *SCOPED_READER_CLOSURE,
+                *_RETRY_PREFIX_READER_CLOSURE,
+                "automation/src/boxferry_ci/retry_native_retained.py",
+            )
+            if type(source_proof) is not NativeSourceProof or not source_proof.covers(
+                api, implementation, caller, paths
+            ):
+                raise RecoveryRefused("native retained startup source was not proved")
+            startup_tree = source_proof.reader_tree(api, implementation, caller)
+            _require_native_source_main(api, caller)
+
+        from . import retry_native_retained, retry_prefix, retry_prepare
+        from .retry_accounting import RunScope
+
+        epoch = retry_prepare.load_epoch(api, caller, implementation)
+        if (
+            epoch.repository_id != IDENTITIES[api.repository][0]
+            or publisher_job != epoch.consumer.job
+        ):
+            raise RecoveryRefused("native immutable lookup differs from the enrolled consumer")
+        scope = RunScope(
+            api.repository,
+            epoch.repository_id,
+            core.WORKFLOW_PATH,
+            epoch.consumer.workflow_id,
+            caller,
+            implementation,
+            context.run_id,
+            context.attempt,
+        )
+        writer = retry_prefix.bind_consumer(api, epoch, scope, deadline=deadline)
+        if not compare_digest(credential, hashlib.sha256(api.token.encode()).digest()):
+            raise RecoveryRefused("native immutable lookup credential changed during enrollment")
+
+        with core._retained_immutable_scope(api, True):
+            cache = api._retained_objects
+            assert cache is not None
+            frame = core._NativeRetainedReads(
+                api, work, cache, credential, implementation, number, deadline, epoch.expires_at
+            )
+            frame.reader_tree = startup_tree
+            frame.context_token = core._NATIVE_RETAINED_READS.set(frame)
+            try:
+                evidence = retry_native_retained.authenticate(
+                    api,
+                    context,
+                    number,
+                    original_run,
+                    implementation,
+                    now,
+                    dependency_state,
+                    acquire,
+                    publisher_job=publisher_job,
+                    deadline=deadline,
+                    expected_epoch=epoch,
+                )
+                frame.require_current(api)
+                if evidence.proof.scope != writer.scope:
+                    raise RecoveryRefused(
+                        "native immutable lookup evidence differs from the live C job"
+                    )
+                return epoch, writer, evidence
+            finally:
+                token = frame.context_token
+                frame.context_token = None
+                assert token is not None
+                core._NATIVE_RETAINED_READS.reset(token)
+
+
+def scoped_reader_closure(api: core.GitHub, implementation: str) -> dict[str, Any]:
     """Authenticate the extra sender bytes on the canonical producer client."""
     from .retry_routes import scoped_proof_window
 
@@ -600,7 +758,8 @@ def scoped_reader_closure(api: core.GitHub, implementation: str) -> None:
         if api.requests + requests > api.request_limit:
             raise AccountingPreclaimDeferred("scoped reader closure cannot leave receipt headroom")
         modes: dict[str, str] = {}
-        tree = inventory(api, implementation, modes=modes)
+        observed_tree = core.immutable_tree(api, implementation)
+        tree = _inventory_from_tree(observed_tree, modes)
         root = Path(__file__).resolve().parents[3]
         if blob_batches is not None:
             core._prefetch_ordinary_blobs(
@@ -614,6 +773,205 @@ def scoped_reader_closure(api: core.GitHub, implementation: str) -> None:
             if local.stat().st_size != len(remote) or local.read_bytes() != remote:
                 raise RecoveryRefused("scoped reader closure differs from trusted service C")
         api.check_deadline()
+        return observed_tree
+
+
+_RETRY_PREFIX_READER_CLOSURE = (
+    "automation/src/boxferry_ci/retry_prefix.py",
+    "automation/src/boxferry_ci/retry_prepare.py",
+)
+RETRY_PREFIX_SOURCE_REQUESTS = 2 + len(_RETRY_PREFIX_READER_CLOSURE)
+_NATIVE_LINEAGE_SOURCE = "automation/src/boxferry_ci/retry_native_lineage.py"
+NATIVE_FINAL_SOURCE_REQUESTS = RETRY_PREFIX_SOURCE_REQUESTS + 1
+
+
+def native_final_reader_closure(api: core.GitHub, implementation: str, caller: str) -> None:
+    """Revalidate the prefix and lineage source before the final native proof."""
+    _verify_native_sources(
+        api, implementation, caller, (*_RETRY_PREFIX_READER_CLOSURE, _NATIVE_LINEAGE_SOURCE)
+    )
+
+
+def retry_prefix_reader_closure(
+    api: core.GitHub, implementation: str, caller: str, *, retained: bool = False
+) -> None:
+    """Independently authenticate extra source prior to dispatch or final proof."""
+    paths = _RETRY_PREFIX_READER_CLOSURE
+    if retained:
+        paths += ("automation/src/boxferry_ci/retry_native_retained.py",)
+    _verify_native_sources(api, implementation, caller, paths)
+
+
+def _verify_native_sources(
+    api: core.GitHub,
+    implementation: str,
+    caller: str,
+    paths: tuple[str, ...],
+    *,
+    observed_tree: dict[str, Any] | None = None,
+) -> None:
+    """Compare only exact approved module bytes using a complete paid tree."""
+    if api.repository != core.PRODUCER_REPOSITORY or api._scheduled_work is None:
+        raise RecoveryRefused("retry preparation source requires a scheduled producer visit")
+    caller = core.revision(caller)
+    requests = len(paths) + (2 if observed_tree is None else 1)
+    api.check_scheduled_work(
+        reserve_requests=core.RECEIPT_SERVICE_REQUESTS + requests - 1,
+        reserve_seconds=core.RECEIPT_SERVICE_SECONDS,
+    )
+    if api.requests + requests > api.request_limit:
+        raise AccountingPreclaimDeferred("retry preparation source lacks request headroom")
+    root = Path(__file__).resolve().parents[3]
+    modes: dict[str, str] = {}
+    with core._ordinary_immutable_scope(api, False), core._retained_immutable_scope(api, False):
+        tree = (
+            inventory(api, implementation, modes=modes)
+            if observed_tree is None
+            else _inventory_from_tree(observed_tree, modes)
+        )
+        for path in paths:
+            local = root / path
+            if modes.get(path) != "100644" or local.is_symlink() or not local.is_file():
+                raise RecoveryRefused("retry preparation source lacks a regular tracked file")
+            remote = required_file(api, path, implementation, tree)
+            if local.stat().st_size != len(remote) or local.read_bytes() != remote:
+                raise RecoveryRefused("retry preparation source differs from the trusted reader")
+
+    _require_native_source_main(api, caller)
+
+
+def _require_native_source_main(api: core.GitHub, caller: str) -> None:
+    current = api.get("branches/main")
+    commit = current.get("commit")
+    if (
+        current.get("name") != "main"
+        or current.get("protected") is not True
+        or not isinstance(commit, dict)
+        or commit.get("sha") != caller
+    ):
+        raise RecoveryRefused("retry preparation protected main changed")
+    api.check_deadline()
+
+
+class NativeSourceProof:
+    """One same-visit receipt for immutable initial source checks only."""
+
+    def __init__(
+        self,
+        api: core.GitHub,
+        implementation: str,
+        caller: str,
+        paths: frozenset[str],
+        observed_tree: dict[str, Any],
+    ) -> None:
+        self._api = ref(api)
+        self._credential = hashlib.sha256(api.token.encode()).digest()
+        self._implementation = implementation
+        self._caller = caller
+        self._paths = paths
+        self._tree = deepcopy(observed_tree)
+        self._work = api._scheduled_work
+        self._deadline = api.deadline
+        self._owner = os.getpid(), get_ident()
+        self._active = True
+
+    def __copy__(self) -> Never:
+        raise RecoveryRefused("native source proofs cannot be copied")
+
+    def __deepcopy__(self, _memo: dict[int, object]) -> Never:
+        raise RecoveryRefused("native source proofs cannot be copied")
+
+    def __reduce__(self) -> Never:
+        raise RecoveryRefused("native source proofs cannot be persisted")
+
+    def covers(
+        self, api: core.GitHub, implementation: str, caller: str, paths: Iterable[str]
+    ) -> bool:
+        return (
+            self._active
+            and self._api() is api
+            and api.repository == core.PRODUCER_REPOSITORY
+            and self._credential == hashlib.sha256(api.token.encode()).digest()
+            and self._work is not None
+            and self._work is api._scheduled_work
+            and self._owner == (os.getpid(), get_ident())
+            and time.monotonic()
+            < min(self._deadline, api.deadline, self._work.deadline - core.RECEIPT_SERVICE_SECONDS)
+            and not self._work.deferred
+            and (implementation, caller) == (self._implementation, self._caller)
+            and self._paths.issuperset(paths)
+        )
+
+    def reader_tree(self, api: core.GitHub, implementation: str, caller: str) -> dict[str, Any]:
+        if not self.covers(api, implementation, caller, ()):
+            raise RecoveryRefused("native startup reader tree escaped its verified scope")
+        return deepcopy(self._tree)
+
+    def inventory(
+        self, api: core.GitHub, implementation: str, caller: str
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        modes: dict[str, str] = {}
+        files = _inventory_from_tree(self.reader_tree(api, implementation, caller), modes)
+        return files, modes
+
+    def close(self) -> None:
+        self._active = False
+        self._tree = {}
+
+
+def native_listener(
+    api: core.GitHub, implementation: str, caller: str, *, retained: bool
+) -> tuple[ModuleType, NativeSourceProof]:
+    """Verify native-only module bytes before the registered service can import them."""
+    from .retry_routes import scoped_proof_window
+
+    shared = (
+        "automation/src/boxferry_ci/retry_native_service.py",
+        "automation/src/boxferry_ci/retry_native_policy.py",
+        _NATIVE_LINEAGE_SOURCE,
+    )
+    route = (
+        (
+            "automation/src/boxferry_ci/retry_native_retained.py",
+            "automation/src/boxferry_ci/retry_native_retained_policy.py",
+        )
+        if retained
+        else ("automation/src/boxferry_ci/retry_native_ordinary.py",)
+    )
+    paths = (*SCOPED_READER_CLOSURE, *_RETRY_PREFIX_READER_CLOSURE, *shared, *route)
+    caller = core.revision(caller)
+    api.check_scheduled_work(
+        reserve_requests=core.RECEIPT_SERVICE_REQUESTS + 2,
+        reserve_seconds=core.RECEIPT_SERVICE_SECONDS,
+    )
+    root = Path(__file__).resolve().parents[3]
+    modes: dict[str, str] = {}
+    with (
+        core._ordinary_immutable_scope(api, False),
+        core._retained_immutable_scope(api, False),
+        scoped_proof_window(api, api.deadline),
+    ):
+        observed_tree = core.immutable_tree(api, implementation)
+        tree = _inventory_from_tree(observed_tree, modes)
+        entries = {}
+        for path in paths:
+            local = root / path
+            if modes.get(path) != "100644" or local.is_symlink() or not local.is_file():
+                raise RecoveryRefused("native startup reader lacks a regular tracked source file")
+            entries[path] = modes[path], tree[path]
+        bodies = core._read_native_immutable_blobs(
+            api, implementation, entries, deadline=api.deadline
+        )
+        for path, body in bodies.items():
+            local = root / path
+            if local.stat().st_size != len(body) or local.read_bytes() != body:
+                raise RecoveryRefused("native startup reader differs from the trusted reader")
+        _require_native_source_main(api, caller)
+    from . import retry_native_service
+
+    return retry_native_service, NativeSourceProof(
+        api, implementation, caller, frozenset(paths), observed_tree
+    )
 
 
 def ruleset_bypasses(
@@ -648,6 +1006,12 @@ def ruleset_bypasses(
         elif str(error).startswith("GitHub metadata transport failed:"):
             reason = "transport failed; bypass proof unavailable"
         raise RecoveryRefused(f"{label}: {reason}") from None
+    return _validate_ruleset_bypasses(detail, identifier, label)
+
+
+def _validate_ruleset_bypasses(
+    detail: dict[str, Any], identifier: int, label: str
+) -> list[dict[str, Any]]:
     if not isinstance(detail, dict):
         raise RecoveryRefused(f"{label}: malformed detail response")
     if type(detail.get("id")) is not int or detail["id"] != identifier:
@@ -727,7 +1091,129 @@ def active_queue_protection(api: core.GitHub, branch: str) -> tuple[list[dict[st
     return rules, binding
 
 
+def preactivation_bypass_visibility(
+    api: core.GitHub, caller: str, implementation: str
+) -> dict[str, Any] | None:
+    """Observe the two fixed rule details on an exact inactive, protected caller."""
+    from .admission_job import PREPARATION_WORKFLOW
+    from .retry_cutover import PATH as CUTOVER_PATH
+
+    _, tree = _signed_service_tree(api, caller)
+    leaf = core.SHARED_WORKFLOW_PATH.removeprefix(f"{core.PRODUCER_REPOSITORY}/")
+    modes: dict[str, str] = {}
+    files = _inventory_from_tree(tree, modes)
+    absent = {
+        _NATIVE_EPOCH_PATH,
+        _NATIVE_APPROVAL_PATH,
+        _NATIVE_OBSERVATION_PATH,
+        "automation/data/retry-native-policy.json",
+        CUTOVER_PATH,
+    }
+    if any(entry["path"] in absent for entry in tree["tree"]) or any(
+        modes.get(path) != "100644" for path in (core.WORKFLOW_PATH, leaf, PREPARATION_WORKFLOW)
+    ):
+        return None
+
+    root = Path(__file__).resolve().parents[3]
+    outer = (root / core.WORKFLOW_PATH).read_bytes()
+    pins = re.findall(rb"^      automation-sha: ([a-f0-9]{40})$", outer, re.MULTILINE)
+    if len(pins) != 1 or outer.count(pins[0]) != 2 or implementation == "0" * 40:
+        return None
+    pin = implementation.encode()
+    if any(
+        core._git_blob_id(raw) != files[path]
+        for path, raw in (
+            (core.WORKFLOW_PATH, outer.replace(pins[0], pin)),
+            (leaf, (root / leaf).read_bytes()),
+        )
+    ):
+        return None
+    _require_native_source_main(api, caller)
+    preparation = required_file(api, PREPARATION_WORKFLOW, caller, files)
+    slot = b'      PREFIX_IMPLEMENTATION: "' + pin + b'"\n'
+    # Match the reviewed preparation source with only the producer pin substituted.
+    template = b"__SIGNED_DISTRIBUTED_PRODUCER_SHA__"
+    if (
+        template in preparation
+        or preparation.count(slot) != 1
+        or hashlib.sha256(preparation.replace(slot, slot.replace(pin, template), 1)).hexdigest()
+        != "155adbef58f5eae22954e055f0c01412585fec8bb18ca1f18611c3da826a43e6"
+    ):
+        return None
+    return _bypass_visibility(api)
+
+
+def _bypass_visibility(api: core.GitHub) -> dict[str, Any]:
+    expected = {
+        17023551: ("Organization", "Strukturpiloten"),
+        26438060: ("Repository", core.PRODUCER_REPOSITORY),
+    }
+    details: list[dict[str, Any]] = [
+        {"id": identifier, "source_type": kind, "source": source, "status": "not-read"}
+        for identifier, (kind, source) in expected.items()
+    ]
+    outcome = {"rules": "unverified", "qualified": False, "rulesets": details}
+    try:
+        initial = active_queue_protection(api, "main")
+        ids: set[int] = set()
+        for row in initial[0]:
+            identifier = row.get("ruleset_id")
+            if type(identifier) is not int or expected.get(identifier) != (
+                row.get("ruleset_source_type"),
+                row.get("ruleset_source"),
+            ):
+                return outcome
+            ids.add(identifier)
+        if ids != expected.keys():
+            return outcome
+    except (core.EligibilityError, RecoveryRefused):
+        return outcome
+
+    for result in details:
+        identifier = result["id"]
+        try:
+            row = api.get(f"rulesets/{identifier}?includes_parents=true")
+            if (
+                type(row.get("id")) is not int
+                or row["id"] != identifier
+                or (row.get("target"), row.get("enforcement")) != ("branch", "active")
+                or (row.get("source_type"), row.get("source")) != expected[identifier]
+            ):
+                raise RecoveryRefused("diagnostic ruleset identity differs")
+            if "bypass_actors" not in row:
+                result["status"] = "omitted"
+                continue
+            actors = _validate_ruleset_bypasses(row, identifier, "diagnostic ruleset")
+        except (core.EligibilityError, RecoveryRefused):
+            result["status"] = "unavailable"
+            continue
+        actor_rows = sorted(
+            json.dumps([a["actor_type"], a["actor_id"], a["bypass_mode"]], separators=(",", ":"))
+            for a in actors
+        )
+        result.update(
+            status="visible",
+            actor_count=len(actors),
+            actors_sha256=hashlib.sha256(("[" + ",".join(actor_rows) + "]").encode()).hexdigest(),
+        )
+    try:
+        same = active_queue_protection(api, "main") == initial
+    except (core.EligibilityError, RecoveryRefused):
+        return outcome
+    outcome["rules"] = "stable" if same else "changed"
+    outcome["qualified"] = same and all(result["status"] == "visible" for result in details)
+    return outcome
+
+
 def protection(api: core.GitHub, branch: str) -> dict[str, Any]:
+    facts, _ = protection_with_rules(api, branch)
+    return facts
+
+
+def protection_with_rules(
+    api: core.GitHub, branch: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return both authenticated protection views from the existing paid reads."""
     rules, binding = active_queue_protection(api, branch)
     rulesets = {rule.get("ruleset_id") for rule in rules}
     if not rulesets or any(
@@ -739,10 +1225,7 @@ def protection(api: core.GitHub, branch: str) -> dict[str, Any]:
         bypasses.extend(ruleset_bypasses(api, identifier, rules))
     if active_queue_protection(api, branch)[0] != rules:
         raise RecoveryRefused("effective branch rules changed during bypass verification")
-    return {
-        "required_ci_binding": binding,
-        "bypass_actors": bypasses,
-    }
+    return {"required_ci_binding": binding, "bypass_actors": bypasses}, rules
 
 
 def required_ci_provider(api: core.GitHub, run: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
@@ -911,6 +1394,32 @@ def report_matches(
     )
 
 
+@dataclass(frozen=True)
+class NativeObservationCheckpoint:
+    run: int
+    ordinal: int
+    caller: str
+    reader: str
+    attempt_digest: str
+    observed_at: datetime
+    acquired_at: datetime
+    reviewed_at: datetime
+    commitment: str
+
+
+@dataclass(frozen=True)
+class NativeObservationProof:
+    """A restored observation bound to the exact authenticated listener visit."""
+
+    api: core.GitHub
+    caller: str
+    implementation: str
+    run: int
+    attempt: int
+    blob: str
+    checkpoint: NativeObservationCheckpoint | None = None
+
+
 @dataclass
 class ServiceContext:
     """One immutable protocol checkpoint and the current execution's effect fence."""
@@ -925,6 +1434,24 @@ class ServiceContext:
     checkpoint_run: dict[str, Any] | None = None
     retry_accounting: RequiredAccounting | None = None
     claim_observer: _ClaimObserver | None = None
+    native_observation: NativeObservationProof | None = None
+
+
+def native_observation_proof(
+    api: core.GitHub, context: ServiceContext, caller: str, implementation: str
+) -> NativeObservationProof | None:
+    proof = context.native_observation
+    if proof is None:
+        return None
+    if type(proof) is not NativeObservationProof or (
+        proof.api is not api
+        or (proof.caller, proof.implementation, proof.run, proof.attempt)
+        != (caller, implementation, context.run_id, context.attempt)
+        or context.can_prepare
+        or context.can_effect
+    ):
+        raise RecoveryRefused("native observation proof belongs to a different listener")
+    return proof
 
 
 def effect_floor(api: core.GitHub, implementation: str) -> datetime:
@@ -1742,6 +2269,838 @@ def observation_sequence_covers(
         return True
     except (core.EligibilityError, RecoveryRefused):
         return False
+
+
+_NATIVE_OBSERVATION_PATH = "automation/data/retry-native-observations.json"
+_NATIVE_APPROVAL_PATH = "automation/data/retry-native-approval.json"
+_NATIVE_EPOCH_PATH = "automation/data/retry-prefix-epoch.json"
+_NATIVE_OBSERVATION_ANCHOR = "7b6f78d46f4867ac19ba71e6b53f38b80759fff5d6360291d982f3e536312be6"
+_NATIVE_OBSERVATION_RUNS = "actions/workflows/dependency-eligibility.yml/runs"
+_NATIVE_REPOSITORY_ID = 1318220645
+_NATIVE_WORKFLOW_ID = 406525455
+_MAX_OBSERVATION_BOOTSTRAP_SUCCESSES = 4
+_MAX_OBSERVATION_SOURCE_DEPTH = 10
+_MAX_OBSERVATION_DEFERRED = 2
+
+
+def _observation_run(run: dict[str, Any], branch: str) -> None:
+    for key in ("repository", "head_repository"):
+        repo = run.get(key)
+        if (
+            not isinstance(repo, dict)
+            or type(repo.get("id")) is not int
+            or repo["id"] != _NATIVE_REPOSITORY_ID
+            or repo.get("full_name") != core.PRODUCER_REPOSITORY
+        ):
+            raise RecoveryRefused("native observation run has a different repository owner")
+    source = core.service_revision(run)
+    if (
+        any(type(run.get(k)) is not int or run[k] < 1 for k in ("id", "run_number"))
+        or type(run.get("run_attempt")) is not int
+        or run["run_attempt"] != 1
+        or type(run.get("workflow_id")) is not int
+        or run["workflow_id"] != _NATIVE_WORKFLOW_ID
+        or run.get("head_branch") != branch
+        or run.get("path") != core.WORKFLOW_PATH
+        or run.get("event") not in ("schedule", "workflow_run")
+        or source is None
+        or run.get("referenced_workflows")
+        != [{"path": f"{core.SHARED_WORKFLOW_PATH}@{source}", "sha": source}]
+        or not isinstance(run.get("status"), str)
+        or "conclusion" not in run
+        or (run["conclusion"] is not None and not isinstance(run["conclusion"], str))
+    ):
+        raise RecoveryRefused("native observation run has no exact registered attempt")
+    core.revision(run.get("head_sha"))
+    core.utc(run.get("created_at"))
+
+
+def _signed_service_tree(api: core.GitHub, caller: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    commit = api.get(f"git/commits/{caller}")
+    verification, pointer = commit.get("verification"), commit.get("tree")
+    committer = commit.get("committer")
+    if (
+        commit.get("sha") != caller
+        or not isinstance(verification, dict)
+        or verification.get("verified") is not True
+        or verification.get("reason") != "valid"
+        or not isinstance(pointer, dict)
+        or not isinstance(committer, dict)
+    ):
+        raise RecoveryRefused("native observation root is outside exact signed caller source")
+    tree_id = core.revision(pointer.get("sha"))
+    tree = api.get(f"git/trees/{tree_id}?recursive=1")
+    if tree.get("sha") != tree_id:
+        raise RecoveryRefused("native observation root tree identity changed")
+    return commit, tree
+
+
+def _observation_tree(
+    api: core.GitHub, caller: str, expected: dict[str, str], *, before_root: bool = False
+) -> tuple[datetime, str | None]:
+    from .retry_cutover import PATH as CUTOVER_PATH
+
+    commit, tree = _signed_service_tree(api, caller)
+    modes: dict[str, str] = {}
+    entries = _inventory_from_tree(tree, modes)
+    forbidden = {CUTOVER_PATH}
+    if before_root:
+        forbidden.update((_NATIVE_OBSERVATION_PATH, _NATIVE_APPROVAL_PATH, _NATIVE_EPOCH_PATH))
+    if any(entry["path"] in forbidden for entry in tree["tree"]) or any(
+        modes.get(path) != "100644" or entries.get(path) != blob for path, blob in expected.items()
+    ):
+        raise RecoveryRefused("native observation source or an activation root changed")
+    parents = commit.get("parents")
+    first = None
+    if parents is not None:
+        if (
+            not isinstance(parents, list)
+            or not 1 <= len(parents) <= 2
+            or not all(isinstance(parent, dict) for parent in parents)
+        ):
+            raise RecoveryRefused("native observation signed first-parent identity is malformed")
+        identities = [core.revision(parent.get("sha")) for parent in parents]
+        if len(set(identities)) != len(identities) or caller in identities:
+            raise RecoveryRefused("native observation signed first-parent identity repeats")
+        first = identities[0]
+    return core.utc(commit["committer"].get("date")), first
+
+
+def _observation_merge_time(api: core.GitHub, introduction: str) -> datetime:
+    """Authenticate when the exact signed first rooted source landed on main."""
+    associated = api.items(f"commits/{introduction}/pulls?per_page=100")
+    if len(associated) != 1:
+        raise RecoveryRefused("native observation introduction has no unique merged pull request")
+    summary = associated[0]
+    number = summary.get("number")
+    if type(number) is not int or number < 1:
+        raise RecoveryRefused("native observation introduction pull request identity is invalid")
+    exact = api.get(f"pulls/{number}")
+    if exact.get("merged") is not True:
+        raise RecoveryRefused("native observation introduction pull request is not merged")
+    for row in (summary, exact):
+        base = row.get("base")
+        repo = base.get("repo") if isinstance(base, dict) else None
+        if (
+            type(row.get("number")) is not int
+            or row["number"] != number
+            or row.get("state") != "closed"
+            or row.get("merge_commit_sha") != introduction
+            or not isinstance(base, dict)
+            or base.get("ref") != "main"
+            or not isinstance(repo, dict)
+            or type(repo.get("id")) is not int
+            or repo["id"] != _NATIVE_REPOSITORY_ID
+            or repo.get("full_name") != core.PRODUCER_REPOSITORY
+        ):
+            raise RecoveryRefused("native observation introduction pull request changed identity")
+    landed = core.utc(exact.get("merged_at"))
+    if core.utc(summary.get("merged_at")) != landed:
+        raise RecoveryRefused("native observation introduction landing time changed")
+    return landed
+
+
+def _observation_introduction(
+    api: core.GitHub,
+    caller: str,
+    rehearsal: str,
+    signed: tuple[datetime, str | None],
+    objects: dict[str, str],
+) -> tuple[datetime, set[str]]:
+    """Prove the first protected introduction at the direct child of inactive F."""
+    if caller == rehearsal:
+        raise RecoveryRefused("native observation root cannot name its own publisher")
+    visited = {caller}
+    introduced = caller
+    signed_at, parent = signed
+    for _ in range(_MAX_OBSERVATION_SOURCE_DEPTH):
+        if parent == rehearsal:
+            floor, _ = _observation_tree(
+                api, rehearsal, {core.WORKFLOW_PATH: objects[core.WORKFLOW_PATH]}, before_root=True
+            )
+            adopted = _observation_merge_time(api, introduced)
+            if not floor <= signed_at <= adopted:
+                raise RecoveryRefused("native observation signed activation chronology changed")
+            return adopted, visited
+        if parent is None or parent in visited:
+            break
+        introduced = parent
+        visited.add(introduced)
+        older, parent = _observation_tree(api, introduced, objects)
+        if older > signed_at:
+            raise RecoveryRefused("native observation signed activation chronology changed")
+        signed_at = older
+    raise RecoveryRefused(
+        "native observation root is outside the bounded signed rehearsal ancestry"
+    )
+
+
+def _complete_observation_frontier(state: dict[str, Any]) -> dict[str, Any]:
+    frontier = state.get("recovery_frontier")
+    if (
+        not isinstance(frontier, dict)
+        or frontier.get("authority") is not False
+        or frontier.get("observation_only") is not True
+        or any(
+            key in frontier
+            for key in (
+                "pending_overflow",
+                "observation_gap_overflow",
+                "observation_metadata_since",
+                "cutover",
+                "accounting_observer",
+            )
+        )
+        or frontier.get("cutover_refused") is True
+        or frontier.get("observation_gaps") == []
+    ):
+        raise RecoveryRefused("native observation checkpoint has unidentified history")
+    return frontier
+
+
+def assert_observation_carry(earlier: dict[str, Any], later: dict[str, Any]) -> None:
+    """Check that the newer observation has preserved known age and exact denials."""
+    old, new = _complete_observation_frontier(earlier), _complete_observation_frontier(later)
+    if (
+        core.utc(new["service_created_at"]) < core.utc(old["service_created_at"])
+        or core.utc(later["observed_at"]) < core.utc(earlier["observed_at"])
+        or not set(old.get("observation_gaps", [])) <= set(new.get("observation_gaps", []))
+        or any(item not in new.get("pending", []) for item in old.get("pending", []))
+    ):
+        raise RecoveryRefused("native observation checkpoint lost earlier writer custody")
+    for field in ("fence", "legacy_fence"):
+        old_fence = old.get(field)
+        if old_fence is not None and old_fence not in (new.get("fence"), new.get("legacy_fence")):
+            raise RecoveryRefused("native observation checkpoint dropped an inherited fence")
+    for field in ("reruns", "ordinary_subjects", "recoveries"):
+        if any(later.get(field, {}).get(k) != item for k, item in earlier.get(field, {}).items()):
+            raise RecoveryRefused(
+                "native observation checkpoint lost an earlier effect restriction"
+            )
+    ages = later["dependency_state"]["first_seen"]
+    for key, instant in earlier["dependency_state"]["first_seen"].items():
+        if key not in ages or core.utc(ages[key]) != core.utc(instant):
+            raise RecoveryRefused("native observation checkpoint changed an earlier first-seen age")
+
+
+def _native_observation_root(
+    data: bytes, now: datetime, implementation: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    import base64
+
+    if len(data) > 32_768:
+        raise RecoveryRefused("native observation root exceeds its bounded record size")
+    try:
+        root = json.loads(data, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as error:
+        raise RecoveryRefused("native observation root is malformed") from error
+    if (
+        not isinstance(root, dict)
+        or root.keys()
+        != {"schema", "reader", "approval", "epoch", "workflow", "custody", "anchor", "checkpoint"}
+        or root["schema"] != "boxferry.native-observations.v1"
+        or root["reader"] != implementation
+        or not isinstance(root["custody"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", root["custody"])
+        or not isinstance(root["anchor"], str)
+    ):
+        raise RecoveryRefused("native observation root has no exact protected custody")
+    try:
+        raw = base64.b64decode(root["anchor"], validate=True)
+    except ValueError as error:
+        raise RecoveryRefused("native observation anchor has malformed bytes") from error
+    if hashlib.sha256(raw).hexdigest() != _NATIVE_OBSERVATION_ANCHOR:
+        raise RecoveryRefused("native observation anchor changed the inherited 1769 state")
+    held = validate_state(
+        json.loads(raw),
+        repository=core.PRODUCER_REPOSITORY,
+        run_id=50590256585,
+        implementation="ef1554bedf673b56e395b88a4876c0437cf9d0d6",
+        now=now,
+    )
+    checkpoint = root["checkpoint"]
+    if (
+        not isinstance(checkpoint, dict)
+        or checkpoint.keys()
+        not in (
+            {"run", "ordinal", "caller", "reader", "archive"},
+            {
+                "run",
+                "ordinal",
+                "caller",
+                "reader",
+                "archive",
+                "attempt_digest",
+                "observed_at",
+                "acquired_at",
+                "reviewed_at",
+            },
+        )
+        or type(checkpoint["run"]) is not int
+        or checkpoint["run"] <= held["run_id"]
+        or type(checkpoint["ordinal"]) is not int
+        or checkpoint["ordinal"] <= 1769
+        or not isinstance(checkpoint["archive"], str)
+        or not re.fullmatch(r"[a-f0-9]{64}", checkpoint["archive"])
+    ):
+        raise RecoveryRefused("native observation root lacks a distinct later reviewed checkpoint")
+    for field in ("caller", "reader"):
+        core.revision(checkpoint[field])
+    if "attempt_digest" in checkpoint:
+        attempt = checkpoint["attempt_digest"]
+        if not isinstance(attempt, str) or not re.fullmatch(r"[a-f0-9]{64}", attempt):
+            raise RecoveryRefused("native observation checkpoint has no exact attempt digest")
+        for field in ("observed_at", "acquired_at", "reviewed_at"):
+            stamp = checkpoint[field]
+            if not isinstance(stamp, str) or stamp != core.utc(stamp).isoformat().replace(
+                "+00:00", "Z"
+            ):
+                raise RecoveryRefused("native observation checkpoint has noncanonical custody time")
+    return root, held
+
+
+def _observation_window(
+    api: core.GitHub,
+    prior: dict[str, Any],
+    current: dict[str, Any],
+    branch: str,
+) -> list[dict[str, Any]]:
+    lower, through = core.utc(prior["created_at"]), core.utc(current["created_at"])
+    first, last = prior["run_number"], current["run_number"]
+    if not 0 < last - first < 100 or lower > through or prior["id"] >= current["id"]:
+        raise RecoveryRefused("native observation checkpoint chronology is unsupported")
+    listing = history_inventory(api, lower)
+    if not observation_sequence_covers(
+        listing, current, lower, {prior["id"]: prior}, initial=False
+    ):
+        raise RecoveryRefused("native observation continuation has an incomplete writer interval")
+    recent: list[dict[str, Any]] = []
+    previous_time = lower
+    for row in sorted(complete_history_rows(listing), key=lambda item: item["run_number"]):
+        _observation_run(row, branch)
+        created = core.utc(row["created_at"])
+        if created < previous_time or (row["run_number"] < first and created != lower):
+            raise RecoveryRefused("native observation continuation writer chronology changed")
+        previous_time = created
+        if row["run_number"] > last:
+            if row["status"] not in ("queued", "pending", "requested", "waiting"):
+                raise RecoveryRefused("a newer native observation writer may already have executed")
+        elif first < row["run_number"] < last:
+            recent.append(row)
+    return recent
+
+
+def _observation_completed_before(completed: datetime, cutoff: datetime) -> bool:
+    # Provider timestamps at whole-second precision cannot establish order
+    # inside that second, even when the persisted observation has fractions.
+    if completed.microsecond == 0:
+        cutoff = cutoff.replace(microsecond=0)
+    return completed < cutoff
+
+
+def _open_observation_checkpoint(
+    api: core.GitHub,
+    run: dict[str, Any],
+    implementation: str,
+    branch: str,
+    now: datetime,
+    through: datetime,
+    digest: str | None = None,
+    *,
+    verified_head: bool = False,
+) -> dict[str, Any]:
+    from .admission_job import PUBLISHER_FIELDS
+
+    _observation_run(run, branch)
+    identifier = run["id"]
+    source = core.service_revision(run)
+    assert source is not None
+    exact = api.get(f"actions/runs/{identifier}/attempts/1")
+    _observation_run(exact, branch)
+    completed = core.utc(run.get("updated_at"))
+    if (
+        tuple(exact.get(key) for key in PUBLISHER_FIELDS)
+        != tuple(run.get(key) for key in PUBLISHER_FIELDS)
+        or observation_row_agreement(exact, run) is not True
+        or not core.trusted_run(
+            api,
+            run,
+            implementation,
+            branch,
+            allow_ancestor_observations=True,
+            verified_heads={run["head_sha"]} if verified_head else None,
+        )
+    ):
+        raise RecoveryRefused("native observation predecessor is not the exact successful attempt")
+    inventory = api.get(f"actions/runs/{identifier}/artifacts?per_page=100")
+    core.complete_artifact_inventory(inventory)
+    if not core.observation_archive_owner(
+        run, core.state_artifact_entry(inventory, require_explicit_live_artifact=True)
+    ):
+        raise RecoveryRefused("native observation archive has a different provider owner")
+    state = validate_state(
+        core.run_artifact(
+            api,
+            identifier,
+            inventory=inventory,
+            require_explicit_live_artifact=True,
+            require_digest=True,
+            expected_digest=digest,
+        ),
+        repository=api.repository,
+        run_id=identifier,
+        implementation=source,
+        now=now,
+    )
+    frontier = _complete_observation_frontier(state)
+    stamp = core.utc(run["created_at"])
+    if (
+        state.get("run_attempt") != 1
+        or core.utc(frontier["service_created_at"]) != stamp
+        or not stamp <= core.utc(state["observed_at"]) <= completed
+        or not _observation_completed_before(completed, through)
+        or identifier in frontier.get("observation_gaps", [])
+    ):
+        raise RecoveryRefused("native observation archive has an unsupported attempt or chronology")
+    return state
+
+
+def _listed_observation(api: core.GitHub, summary: dict[str, Any], branch: str) -> dict[str, Any]:
+    exact = api.get(f"actions/runs/{summary['id']}")
+    _observation_run(exact, branch)
+    if (exact["id"], exact["run_number"], exact["status"], exact["conclusion"]) != (
+        summary["id"],
+        summary["run_number"],
+        "completed",
+        "success",
+    ):
+        raise RecoveryRefused("native observation success listing changed the exact predecessor")
+    return exact
+
+
+def _observation_successes(
+    listed: list[dict[str, Any]],
+    recent: list[dict[str, Any]],
+    prior: dict[str, Any],
+    opened: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Reconcile both inventories with every exact successful publisher in the suffix."""
+    first = (prior["run_number"], prior["id"])
+    found = {
+        (row["run_number"], row["id"])
+        for row in recent
+        if (row["status"], row["conclusion"]) == ("completed", "success")
+    }
+    compared = {(row["run_number"], row["id"]) for row in opened}
+    expected = {(row["run_number"], row["id"]) for row in listed if row["run_number"] >= first[0]}
+    if found != compared or expected != compared | {first}:
+        raise RecoveryRefused("native observation continuation missed a newer success")
+    opened_ids = {row["id"] for row in opened}
+    expected_rows = {row["id"]: row for row in recent if row["id"] in opened_ids}
+    if any(
+        observation_row_agreement(expected_rows[row["id"]], row) is not True
+        or core.service_revision(expected_rows[row["id"]]) != core.service_revision(row)
+        or core.utc(expected_rows[row["id"]].get("updated_at")) != core.utc(row.get("updated_at"))
+        for row in opened
+    ):
+        raise RecoveryRefused("native observation successful writer changed within the interval")
+    return [row for row in recent if row["id"] not in expected_rows]
+
+
+def _observation_chain(
+    earlier_run: dict[str, Any],
+    earlier_state: dict[str, Any],
+    later_state: dict[str, Any],
+) -> None:
+    if not _observation_completed_before(
+        core.utc(earlier_run["updated_at"]), core.utc(later_state["observed_at"])
+    ):
+        raise RecoveryRefused("native observation successful publishers were not serialized")
+    assert_observation_carry(earlier_state, later_state)
+
+
+def _restore_deferred_observations(
+    api: core.GitHub,
+    run: dict[str, Any],
+    state: dict[str, Any],
+    deferred: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fold exact no-send publications without losing authenticated earlier metadata."""
+    custody = core.ObservationHistory()
+    custody.observe_native_retained(state)
+    custody.read_metadata_frontier(state["recovery_frontier"])
+    for later_run, later_state in reversed(deferred):
+        _observation_chain(run, state, later_state)
+        custody.observe_native_retained(later_state)
+        # Allocated stock fallback can forget prior optional coverage. The
+        # exact rooted archive is now opened again; preserve that proof.
+        frontier = later_state["recovery_frontier"]
+        coverage = core.MetadataCoverage.from_frontier(frontier)
+        prior = custody.metadata_coverage
+        if prior is None or (
+            coverage is not None
+            and coverage.since <= prior.through
+            and prior.since <= coverage.through
+        ):
+            custody.read_metadata_frontier(frontier)
+        run, state = later_run, later_state
+    if custody.native_retained_conflict:
+        raise RecoveryRefused(
+            "native observation deferred suffix has a conflicting retained locator"
+        )
+    if custody.native_retained_locator is not None:
+        state[core.NATIVE_RETAINED_PREPARATION_LOCATOR] = custody.native_retained_locator
+    else:
+        state.pop(core.NATIVE_RETAINED_PREPARATION_LOCATOR, None)
+    custody.write_metadata_coverage(state["recovery_frontier"])
+    api.check_deadline()
+    return run, state
+
+
+def _bootstrap_observation(
+    api: core.GitHub,
+    current: dict[str, Any],
+    implementation: str,
+    branch: str,
+    now: datetime,
+    signed: tuple[datetime, str | None],
+    objects: dict[str, str],
+    original: dict[str, Any],
+    held: dict[str, Any],
+    newest: dict[str, Any],
+    listed: list[dict[str, Any]],
+    *,
+    deferred: list[tuple[dict[str, Any], dict[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    rehearsal = original["caller"]
+    adopted, active = _observation_introduction(
+        api, current["head_sha"], rehearsal, signed, objects
+    )
+    if adopted > core.utc(current["created_at"]):
+        raise RecoveryRefused("native observation introduction postdates the active writer")
+    prior = (
+        newest
+        if newest["id"] == original["run"]
+        else _listed_observation(
+            api, original | {"id": original["run"], "run_number": original["ordinal"]}, branch
+        )
+    )
+    if (prior["id"], prior["run_number"], prior["head_sha"], core.service_revision(prior)) != (
+        original["run"],
+        original["ordinal"],
+        rehearsal,
+        original["reader"],
+    ):
+        raise RecoveryRefused("native observation reviewed predecessor changed identity")
+    recent = _observation_window(api, prior, current, branch)
+    deferred_writers = {run["id"]: (run, state) for run, state in deferred or []}
+    successes = [
+        row
+        for row in recent
+        if row["id"] not in deferred_writers
+        and (row["status"], row["conclusion"]) == ("completed", "success")
+    ]
+    if len(successes) > _MAX_OBSERVATION_BOOTSTRAP_SUCCESSES:
+        raise RecoveryRefused("native observation bootstrap success coverage exceeds its bound")
+    for row in recent:
+        caller, source = row["head_sha"], core.service_revision(row)
+        created = core.utc(row["created_at"])
+        if caller == rehearsal and source == original["reader"] and created <= adopted:
+            continue
+        if caller not in active or source != implementation or created < adopted:
+            raise RecoveryRefused("native observation bootstrap writer source is not protected")
+
+    state = _open_observation_checkpoint(
+        api,
+        prior,
+        implementation,
+        branch,
+        now,
+        adopted,
+        original["archive"],
+        verified_head=True,
+    )
+    if "attempt_digest" in original and not (
+        core.utc(original["observed_at"]) == core.utc(state["observed_at"])
+        and core.utc(prior["updated_at"])
+        < core.utc(original["acquired_at"])
+        <= core.utc(original["reviewed_at"])
+        < adopted
+    ):
+        raise RecoveryRefused(
+            "native observation checkpoint disagrees with archive custody chronology"
+        )
+    assert_observation_carry(held, state)
+    opened = []
+    original_prior = prior
+    for row in successes:
+        exact = newest if row["id"] == newest["id"] else _listed_observation(api, row, branch)
+        if (
+            exact["head_sha"] != rehearsal
+            or core.service_revision(exact) != original["reader"]
+            or (exact["event"] == "schedule" and original["reader"] != implementation)
+        ):
+            raise RecoveryRefused("native observation bootstrap successful writer source changed")
+        later = _open_observation_checkpoint(
+            api, exact, implementation, branch, now, adopted, verified_head=True
+        )
+        _observation_chain(prior, state, later)
+        opened.append(exact)
+        prior, state = exact, later
+    if deferred:
+        prior, state = _restore_deferred_observations(api, prior, state, deferred)
+        opened.extend(run for run, _ in deferred)
+    recent = _observation_successes(listed, recent, original_prior, opened)
+    return prior, state, recent
+
+
+def _continued_observation(
+    api: core.GitHub,
+    current: dict[str, Any],
+    implementation: str,
+    branch: str,
+    now: datetime,
+    signed: tuple[datetime, str | None],
+    objects: dict[str, str],
+    marker: str,
+    original: dict[str, Any],
+    held: dict[str, Any],
+    newest: dict[str, Any],
+    listed: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    caller = current["head_sha"]
+    deferred: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for index, row in enumerate(listed[: _MAX_OBSERVATION_DEFERRED + 1]):
+        run = newest if index == 0 else _listed_observation(api, row, branch)
+        source = core.service_revision(run)
+        if deferred and run["head_sha"] == original["caller"]:
+            return _bootstrap_observation(
+                api,
+                current,
+                implementation,
+                branch,
+                now,
+                signed,
+                objects,
+                original,
+                held,
+                run,
+                listed,
+                deferred=deferred,
+            )
+        if run["run_number"] <= original["ordinal"] or source != implementation:
+            raise RecoveryRefused("native observation predecessor is outside the reviewed custody")
+        same_caller = run["head_sha"] == caller
+        if not same_caller:
+            _observation_tree(api, run["head_sha"], objects)
+        state = _open_observation_checkpoint(
+            api,
+            run,
+            implementation,
+            branch,
+            now,
+            now,
+            verified_head=same_caller,
+        )
+        disposition = state.get(core.NATIVE_OBSERVATION_ROOT)
+        if disposition == marker:
+            assert_observation_carry(held, state)
+            recent = _observation_window(api, run, current, branch)
+            recent = _observation_successes(listed, recent, run, [row for row, _ in deferred])
+            if deferred:
+                run, state = _restore_deferred_observations(api, run, state, deferred)
+            return run, state, recent
+        if state.get(core.NATIVE_OBSERVATION_DEFERRED) != marker:
+            raise RecoveryRefused("native observation archive has no exact continuing checkpoint")
+        deferred.append((run, state))
+    raise RecoveryRefused("native observation deferred suffix exceeds its recovery bound")
+
+
+def native_observation_context(
+    api: core.GitHub,
+    current: dict[str, Any],
+    implementation: str,
+    branch: str,
+    now: datetime,
+    observations: core.ObservationHistory,
+) -> ServiceContext | None:
+    """Restore one signed cumulative observation and prove the exact newer writer interval."""
+    from .retry_selection import ProducerPolicy, source_policy
+
+    ordinal = current.get("run_number")
+    if (
+        source_policy(api.repository) is not ProducerPolicy.NATIVE_PREFIX
+        or api.repository != core.PRODUCER_REPOSITORY
+        or branch != "main"
+        or type(ordinal) is not int
+        or ordinal <= 1769
+        or current.get("run_attempt") != 1
+        or current.get("workflow_id") != _NATIVE_WORKFLOW_ID
+        or current.get("status") != "in_progress"
+        or current.get("conclusion") is not None
+        or core.service_revision(current) != implementation
+    ):
+        return None
+    _observation_run(current, branch)
+    caller = core.revision(current["head_sha"])
+    try:
+        data = core.file_bytes(api, _NATIVE_OBSERVATION_PATH, caller)
+    except TypeError as error:
+        raise RecoveryRefused("native observation root response is malformed") from error
+    if data is None:
+        return None
+    root, held = _native_observation_root(data, now, implementation)
+    object_ids = {
+        _NATIVE_OBSERVATION_PATH: core._git_blob_id(data),
+        _NATIVE_APPROVAL_PATH: core.revision(root["approval"]),
+        _NATIVE_EPOCH_PATH: core.revision(root["epoch"]),
+        core.WORKFLOW_PATH: core.revision(root["workflow"]),
+    }
+    signed = _observation_tree(api, caller, object_ids)
+    if not signed[0] <= core.utc(current["created_at"]) <= now:
+        raise RecoveryRefused("native observation caller or active writer chronology changed")
+    marker = hashlib.sha256(data).hexdigest()
+    observations.native_observation_verified_root = marker
+    listing = api.get(f"{_NATIVE_OBSERVATION_RUNS}?per_page=30&status=success")
+    total, rows = listing.get("total_count"), listing.get("workflow_runs")
+    if (
+        type(total) is not int
+        or total < 1
+        or not isinstance(rows, list)
+        or len(rows) != min(total, 30)
+        or any(
+            not isinstance(row, dict)
+            or any(type(row.get(k)) is not int or row[k] < 1 for k in ("id", "run_number"))
+            for row in rows
+        )
+        or any(len({row[k] for row in rows}) != len(rows) for k in ("id", "run_number"))
+    ):
+        raise RecoveryRefused("native observation successful writer list is incomplete")
+    successes = sorted(rows, key=lambda row: row["run_number"], reverse=True)
+    original = root["checkpoint"]
+    if successes[0]["run_number"] < original["ordinal"]:
+        raise RecoveryRefused(
+            "native observation success listing rolls back the reviewed checkpoint"
+        )
+    newest = _listed_observation(api, successes[0], branch)
+    if newest["head_sha"] == original["caller"]:
+        prior, state, recent = _bootstrap_observation(
+            api,
+            current,
+            implementation,
+            branch,
+            now,
+            signed,
+            object_ids,
+            original,
+            held,
+            newest,
+            successes,
+        )
+    else:
+        prior, state, recent = _continued_observation(
+            api,
+            current,
+            implementation,
+            branch,
+            now,
+            signed,
+            object_ids,
+            marker,
+            original,
+            held,
+            newest,
+            successes,
+        )
+    source = state["implementation_revision"]
+    prior_frontier = state["recovery_frontier"]
+    stamp = core.utc(prior["created_at"])
+
+    # A failed or unsettled C can have lost its state mirror. Keep its exact
+    # obligation; the independent native writer census and complete P prefix
+    # must still account for every possible effect before a sender can act.
+    gaps = set(prior_frontier.get("observation_gaps", []))
+    pending = {(item["run_id"], item["run_attempt"]) for item in prior_frontier.get("pending", [])}
+    if sum(row["conclusion"] == "skipped" for row in recent) > 4:
+        raise RecoveryRefused("native observation skip evidence exceeds the visit bound")
+    skip_reads = ObservationSkipReads(api, branch)
+    for row in recent:
+        status, conclusion, identifier = row["status"], row["conclusion"], row["id"]
+        if status == "completed":
+            if conclusion not in ("failure", "cancelled", "skipped"):
+                raise RecoveryRefused("native observation continuation has an unknown completion")
+            if conclusion == "skipped":
+                exact = api.get(f"actions/runs/{identifier}")
+                _observation_run(exact, branch)
+                if (
+                    observation_row_agreement(row, exact) is not True
+                    or core.service_revision(row) != core.service_revision(exact)
+                    or core.utc(row.get("updated_at")) != core.utc(exact.get("updated_at"))
+                ):
+                    raise RecoveryRefused("native observation skipped writer changed identity")
+                if skipped_service(
+                    api, exact, immutable_service_source(exact), branch, reads=skip_reads
+                ):
+                    continue
+            gaps.add(identifier)
+        elif (
+            status in ("queued", "in_progress", "pending", "requested", "waiting")
+            and conclusion is None
+        ):
+            pending.add((identifier, row["run_attempt"]))
+        else:
+            raise RecoveryRefused("native observation continuation has an unknown writer state")
+    if len(gaps) > core.MAX_OBSERVATION_GAPS or len(pending) > MAX_PENDING:
+        raise RecoveryRefused("native observation continuation exceeds the exact obligation bound")
+    created = core.utc(current["created_at"])
+    frontier = {
+        **prior_frontier,
+        "floor": effect_floor(api, implementation).isoformat(),
+        "service_created_at": created.isoformat(),
+        "predecessor_run_id": None,
+        "pending": [{"run_id": run, "run_attempt": attempt} for run, attempt in sorted(pending)],
+        "observation_gaps": sorted(gaps),
+    }
+    api.check_deadline()
+    if source == implementation:
+        observations.observe_native_retained(state)
+        if observations.native_retained_conflict:
+            raise RecoveryRefused("native observation archive has a conflicting retained locator")
+    else:
+        state.update(reports={}, scan_cursor=0, observations_migrated=True)
+        for key in ("scan_after", "scan_ordinary_next", "scan_recovery"):
+            state.pop(key, None)
+    state["run_created_at"] = stamp.isoformat()
+    observations.native_observation_root = marker
+    checkpoint = None
+    if "attempt_digest" in original:
+        checkpoint = NativeObservationCheckpoint(
+            original["run"],
+            original["ordinal"],
+            original["caller"],
+            original["reader"],
+            original["attempt_digest"],
+            core.utc(original["observed_at"]),
+            core.utc(original["acquired_at"]),
+            core.utc(original["reviewed_at"]),
+            hashlib.sha256(
+                json.dumps(
+                    (original, root["custody"]), separators=(",", ":"), sort_keys=True
+                ).encode()
+            ).hexdigest(),
+        )
+    proof = NativeObservationProof(
+        api,
+        caller,
+        implementation,
+        current["id"],
+        1,
+        object_ids[_NATIVE_OBSERVATION_PATH],
+        checkpoint,
+    )
+    return ServiceContext(
+        state, frontier, created, current["id"], 1, False, False, native_observation=proof
+    )
 
 
 def observation_context(
@@ -3752,6 +5111,7 @@ def retained_proof(
     excluded = static_pr_exclusions(api.repository, caller, selected[2])
     if retained_pr(api, number, branch) != binding:
         raise RecoveryRefused("retained binding changed during closed-source proof")
+    core._native_retained_candidate(api, original)
     return RetainedBinding(original, binding.target, binding.identity, excluded)
 
 

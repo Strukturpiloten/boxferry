@@ -108,6 +108,27 @@ def checkout_files() -> dict[str, bytes]:
     return files
 
 
+def pre_native_caller(caller: bytes, pin: str) -> bytes:
+    """Recover the exact fixture input for the still-held reader."""
+    begin = b"      - name: Record the native Cargo opening\n"
+    if begin not in caller:
+        return caller
+    if (
+        hashlib.sha256(caller.replace(pin.encode(), subject.NORMALIZED_REVISION)).hexdigest()
+        != subject.NATIVE_CALLER_SHA256
+    ):
+        raise core.EligibilityError("fixture template is not the exact native caller")
+    start = caller.index(begin)
+    end = caller.index(b"      - name:", start + len(begin))
+    historical = caller[:start] + caller[end:]
+    if (
+        hashlib.sha256(historical.replace(pin.encode(), subject.NORMALIZED_REVISION)).hexdigest()
+        != subject.CALLER_SHA256
+    ):
+        raise core.EligibilityError("fixture template did not recover the pre-native caller")
+    return historical
+
+
 def fixture_files(
     source: dict[str, bytes], authority: str, *, held: bool = False
 ) -> dict[str, bytes]:
@@ -133,11 +154,14 @@ def fixture_files(
         if path in subject.PINNED_WORKFLOWS or path == admission.MANIFEST_PATH
         else raw
         for path, raw in checked.items()
+        # The exact checkout catalog is checked above. These legacy receipt
+        # fixtures keep their original 31-workflow cost and enrollment shape.
+        if path != subject.PREPARATION_WORKFLOW
     }
     if held:
         if authority != A:
             raise core.EligibilityError("held fixture requires the held authority")
-        caller = rebound[subject.CALLER]
+        caller = pre_native_caller(rebound[subject.CALLER], expected.decode())
         for before, after in CALLER_EDITS:
             caller = caller.replace(after, before, 1)
         if hashlib.sha256(caller).hexdigest() != HELD_CALLER_SHA256:
@@ -898,7 +922,10 @@ class AdmissionFixtureTests(unittest.TestCase):
         self.assertEqual(fixture_files(adopted, A, held=True), held)
         expected = fixture_files(held, C)
         self.assertEqual(fixture_files(adopted, C), expected)
-        self.assertEqual(enrolled_files(C), expected)
+        enrolled = enrolled_files(C)
+        self.assertEqual(
+            {**enrolled, subject.CALLER: pre_native_caller(enrolled[subject.CALLER], C)}, expected
+        )
         self.assertTrue(subject.reviewed_caller(expected[subject.CALLER], C))
 
     def test_fixture_refuses_malformed_or_inconsistent_checkout_inputs(self) -> None:

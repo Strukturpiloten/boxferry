@@ -171,6 +171,9 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         wall: list[datetime] | None = None,
         after_read: Callable[[str], float | None] | None = None,
         pair_trace: QueuePollTrace | None = None,
+        delivery: tuple[int, str] | None = None,
+        prefix_reads: int = 0,
+        preparation_catalog: bool = False,
     ) -> None:
         graph = (
             {
@@ -419,6 +422,30 @@ class AdmissionReceiptContextTests(unittest.TestCase):
                 for url, suffix in zip(poll_urls[9:], followup, strict=False):
                     self.assertTrue(url.endswith(suffix), url)
                 return
+            if delivery is not None:
+                reads, reason = delivery
+                first_poll = next(i for i, url in enumerate(urls) if "/statuses?" in url)
+                self.assertEqual(len(urls) - first_poll, reads)
+                self.assertEqual(elapsed, timeout)
+                self.assertIn("No trusted exact-candidate receipt", console.getvalue())
+                self.assertNotIn("Eligibility receipt returned.", text)
+                self.assertIn(reason, text)
+                if reads == 6:
+                    self.assertFalse(any(url.endswith("/zip") for url in urls))
+                    if reason == "did not establish a trusted exact receipt":
+                        self.assertEqual(completed, [])
+                        self.assertEqual(
+                            refused,
+                            ["BoxFerry admission receipt lacks an authenticated digest or size"],
+                        )
+                    else:
+                        self.assertEqual(completed, [None])
+                        self.assertEqual(refused, [])
+                else:
+                    self.assertEqual(completed, [])
+                    self.assertEqual(len(refused), 1)
+                    self.assertEqual(urls[-1], urls[first_poll])
+                return
             if expected == "timeout":
                 self.assertEqual(elapsed, timeout)
                 self.assertIn(
@@ -459,24 +486,31 @@ class AdmissionReceiptContextTests(unittest.TestCase):
             self.assertFalse(any("dependency-eligibility-cutover.json" in url for url in urls))
             first_poll = next(i for i, url in enumerate(urls) if "/statuses?" in url)
             self.assertEqual(
-                first_poll, 13 + older_base + (3 * queue_reads if role == "merge_group" else 0)
+                first_poll,
+                13
+                + older_base
+                + preparation_catalog
+                + (3 * queue_reads if role == "merge_group" else 0),
             )
             if expected == "pass":
                 self.assertEqual(elapsed, (queue_reads - 1) * 10)
             if denial == "PR namespace":
                 self.assertEqual(len(urls) - first_poll, 1)
             else:
-                self.assertEqual(len(urls) - first_poll, 9)
-                self.assertTrue(urls[-2].endswith("/zip"))
-                self.assertIn("boxferry-test.invalid/archive/", urls[-1])
+                poll = urls[first_poll:]
+                self.assertEqual(len(poll), (9 if expected == "timeout" else 10) + prefix_reads)
+                self.assertTrue(poll[7 + prefix_reads].endswith("/zip"))
+                self.assertIn("boxferry-test.invalid/archive/", poll[8 + prefix_reads])
+                if expected != "timeout":
+                    self.assertEqual(poll[-1], poll[0])
             if expected == "pass":
-                print(f"cold {role}: startup={first_poll - 1} default_branch=1 poll=9")
+                print(f"cold {role}: startup={first_poll - 1} default_branch=1 poll=10")
             if denial is not None:
                 print(
                     f"denied {role}: attempt={attempt} cause={denial} poll={len(urls) - first_poll}"
                 )
 
-    def writer_waiter_reuse(self, role: str) -> None:
+    def writer_waiter_reuse(self, role: str, *, preparation_catalog: bool = False) -> None:
         for seq, decision in enumerate(("waiting", "failure", "pass"), start=1):
             state = self.visit(seq, role, decision)
             receipt = self.receipt(role)
@@ -486,7 +520,7 @@ class AdmissionReceiptContextTests(unittest.TestCase):
             self.assertEqual(receipt.report[core.ADMISSION_RECEIPT_CONTEXT], self.context(role))
             (_, pub) = self.api.posts[-1]
             self.assertEqual(pub["context"], self.context(role))
-            self.hosted_read(role, decision)
+            self.hosted_read(role, decision, preparation_catalog=preparation_catalog)
         state = self.visit(4, role)
         self.assertEqual(state["reports"][N]["status"], "pass")
         self.assertEqual(len(self.api.posts), 3)
@@ -508,8 +542,10 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         expire_after_render: bool = False,
         expire_after_refusal: bool = False,
         timeout: int = 11,
+        final_read_delay: float = 0,
     ) -> OrdinaryWaitTrace:
-        routes = self.queue_poll_routes()[:9]
+        prefix = self.queue_poll_routes()[:9]
+        routes = (*prefix, prefix[0])
         latest = self.api.responses["actions/runs/2001"]
         exact = self.api.responses["actions/runs/2001/attempts/1"]
         start = core.utc(latest["updated_at"]) + timedelta(seconds=2)
@@ -522,6 +558,7 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         posts = self.api.posts.copy()
         elapsed = 0.0
         requested = -1
+        after_archive = False
 
         class Wall(datetime):
             @classmethod
@@ -535,10 +572,17 @@ class AdmissionReceiptContextTests(unittest.TestCase):
             elapsed += seconds
 
         def open_response(request: Request, timeout: float) -> io.BytesIO:
-            nonlocal requested
+            nonlocal requested, after_archive, elapsed
             url = request.full_url
             self.assertEqual(request.get_method(), "GET")
             calls.append((url, client.requests, elapsed, timeout))
+            if after_archive:
+                self.assertEqual(url, routes[-1])
+                after_archive = False
+                elapsed += final_read_delay
+                return outgoing(request, timeout)
+            if url == routes[8]:
+                after_archive = True
             if url == routes[0]:
                 requested += 1
                 if polls[requested] == "missing":
@@ -650,7 +694,7 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         self.assertEqual(requested + 1, len(polls))
         if polls:
             self.assertEqual(next(i for i, row in enumerate(calls) if row[0] == routes[0]), 13)
-            lengths = {"missing": 1, "exact": 9}
+            lengths = {"missing": 1, "exact": 10}
             expected = [url for poll in polls for url in routes[: lengths.get(poll, 5)]]
             self.assertEqual([url for url, _, _, _ in calls[13:]], expected)
         else:
@@ -792,6 +836,150 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         self.assertEqual((late.calls, late.sleeps), (silent.calls, silent.sleeps))
         unmarked = self.ordinary_timeout_read(("exact",), expire_after_render=True)
         self.assert_ordinary_timeout_note(unmarked, None, ())
+
+    def test_exact_delivery_stays_inside_poll_and_hosted_deadlines(self) -> None:
+        self.visit(1, "pull_request")
+        late = self.ordinary_timeout_read(
+            ("exact",) * 6, attempt=2, timeout=120, final_read_delay=10
+        )
+        self.assert_ordinary_timeout_note(late, None, (10,) * 6)
+        for poll, final in enumerate(late.calls[22::10]):
+            self.assertEqual(final[2:], (20 * poll, 10))
+        timely = self.ordinary_timeout_read(
+            ("missing",) * 11 + ("exact",), attempt=2, timeout=120, final_read_delay=9
+        )
+        self.assertEqual(timely.code, 0)
+        self.assertEqual(timely.sleeps, (10,) * 11)
+        self.assertIn("Dependency eligibility: pass", timely.stdout)
+
+    def publish_delivery_fixture(self, role: str, *, retained: bool) -> None:
+        state = self.visit(1, role)
+        if retained:
+            state["reports"][N].update(
+                evidence_kind=recovery.HISTORICAL_REPORT, protected_queue_required=True
+            )
+            archive = authored.archive(state, core.STATE_FILE)
+            self.api.archives[12001] = archive
+            (entry,) = self.api.responses["actions/runs/2001/artifacts?per_page=100"]["artifacts"]
+            entry.update(
+                size_in_bytes=len(archive), digest=f"sha256:{hashlib.sha256(archive).hexdigest()}"
+            )
+            complete_enrolled_publisher(self.api, 2001)
+
+    def test_hosted_newer_unavailable_non_success_blocks_old_pass(self) -> None:
+        for role, retained in (
+            ("pull_request", False),
+            ("pull_request", True),
+            ("merge_group", False),
+        ):
+            for decision in ("waiting", "failure"):
+                for unavailable in ("missing", "expired", "bad-digest"):
+                    with self.subTest(
+                        role=role, retained=retained, decision=decision, unavailable=unavailable
+                    ):
+                        self.setUp()
+                        self.publish_delivery_fixture(role, retained=retained)
+                        self.visit(2, role, decision)
+                        listing = self.api.responses["actions/runs/2002/artifacts?per_page=100"]
+                        if unavailable == "missing":
+                            listing.update(total_count=0, artifacts=[])
+                        elif unavailable == "expired":
+                            listing["artifacts"][0]["expired"] = True
+                        else:
+                            listing["artifacts"][0].pop("digest")
+                        description = {
+                            "missing": "no matching receipt",
+                            "expired": "expired",
+                            "bad-digest": "did not establish a trusted exact receipt",
+                        }
+                        self.hosted_read(
+                            role, "timeout", attempt=2, delivery=(6, description[unavailable])
+                        )
+
+    def test_hosted_exact_publisher_rechecks_scoped_page_and_expiry_after_zip(self) -> None:
+        for role, retained in (
+            ("pull_request", False),
+            ("pull_request", True),
+            ("merge_group", False),
+        ):
+            for change in ("pending", "failure", "expiry"):
+                with self.subTest(role=role, retained=retained, change=change):
+                    self.setUp()
+                    self.publish_delivery_fixture(role, retained=retained)
+                    route = f"commits/{N}/statuses?per_page=100"
+                    statuses = self.api.responses[route]
+                    newer = None
+                    if change != "expiry":
+                        self.visit(2, role, "waiting" if change == "pending" else "failure")
+                        statuses = self.api.responses[route]
+                        newer = statuses.pop(0)
+                        self.assertEqual(newer["state"], change)
+                    wall = [self.api.status_clock + timedelta(seconds=2)]
+                    expiry = wall[0] + timedelta(seconds=1)
+                    entry = self.api.responses["actions/runs/2001/artifacts?per_page=100"][
+                        "artifacts"
+                    ][0]
+                    entry["expires_at"] = expiry.isoformat()
+                    self.api.responses["actions/artifacts/12001"]["expires_at"] = expiry.isoformat()
+
+                    def after_read(
+                        url: str,
+                        *,
+                        newer: dict[str, Any] | None = newer,
+                        statuses: list[dict[str, Any]] = statuses,
+                        wall: list[datetime] = wall,
+                        expiry: datetime = expiry,
+                    ) -> None:
+                        if url.endswith("/archive/12001"):
+                            if newer is None:
+                                wall[0] = expiry
+                            else:
+                                statuses.insert(0, newer)
+
+                    self.hosted_read(
+                        role,
+                        "timeout",
+                        attempt=2,
+                        wall=wall,
+                        after_read=after_read,
+                        delivery=(
+                            10,
+                            "expired"
+                            if change == "expiry"
+                            else "did not establish a trusted exact receipt",
+                        ),
+                    )
+
+    def test_hosted_exact_delivery_keeps_unfinished_success_and_other_context_separate(
+        self,
+    ) -> None:
+        self.visit(1, "pull_request")
+        self.terminal_shadows((B, B))
+        self.api.responses["actions/runs/2003"].update(status="in_progress", conclusion=None)
+        statuses = self.api.responses[f"commits/{N}/statuses?per_page=100"]
+
+        def after_read(url: str) -> None:
+            if url.endswith("/archive/12001"):
+                statuses.insert(
+                    0,
+                    {
+                        **statuses[0],
+                        "context": self.context("merge_group"),
+                        "state": "failure",
+                        "id": 99501,
+                    },
+                )
+
+        self.hosted_read(
+            "pull_request", "pass", attempt=2, publisher=2001, prefix_reads=2, after_read=after_read
+        )
+
+    def test_hosted_attempt_two_with_only_missing_retained_archive_stays_fenced(self) -> None:
+        self.publish_delivery_fixture("pull_request", retained=True)
+        self.api.responses["actions/runs/2001/artifacts?per_page=100"].update(
+            total_count=0, artifacts=[]
+        )
+        self.hosted_read("pull_request", "timeout", attempt=2, delivery=(6, "no matching receipt"))
 
     def test_queue_statuses_hosted_wait_and_completed_receipt_reuse(self) -> None:
         self.writer_waiter_reuse("merge_group")
@@ -1178,6 +1366,7 @@ class AdmissionReceiptContextTests(unittest.TestCase):
     def test_two_terminal_statuses_allow_bounded_reader_and_fresh_writer(self) -> None:
         self.visit(1, "pull_request")
         self.terminal_shadows((B, B))
+        self.hosted_read("pull_request", "pass", attempt=2, publisher=2001, prefix_reads=2)
         path = f"commits/{N}/statuses?per_page=100"
         before = core.receipt_status_page(self.api.items(path))
         client = core.GitHub(self.api.repository, "fixture")

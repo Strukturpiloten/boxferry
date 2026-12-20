@@ -6,18 +6,54 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import Request
 
 from boxferry_ci import eligibility as core
+from boxferry_ci import retry_selection
 
 REPO = "Strukturpiloten/boxferry"
 RUN = 43
 ENDPOINT = f"actions/runs/{RUN}/rerun-failed-jobs"
 
 
+class NativeDefaultTransportTests(TestCase):
+    def test_generic_and_scoped_failed_jobs_cannot_construct_transport(self) -> None:
+        self.assertIs(
+            retry_selection.source_policy(REPO), retry_selection.ProducerPolicy.NATIVE_PREFIX
+        )
+        api = core.GitHub(REPO, "inert-native")
+        expires = datetime.now(UTC) + timedelta(seconds=30)
+        authorize = Mock()
+        with (
+            patch.object(core, "Request") as construct,
+            patch.object(core, "build_opener") as opener,
+        ):
+            with self.assertRaisesRegex(
+                core.EligibilityError,
+                r"^native listener has no protected outbound effect authorization$",
+            ):
+                api.post(ENDPOINT, {})
+            post = api.scoped_retry_post(RUN, authorize)
+            with self.assertRaisesRegex(
+                core.EligibilityError,
+                r"^native listener has no protected outbound effect authorization$",
+            ):
+                post(expires)
+            construct.assert_not_called()
+            opener.assert_not_called()
+            authorize.assert_not_called()
+        self.assertEqual(api.requests, 0)
+        self.assertIsNone(core._RETAINED_RETRY_WINDOW.get())
+
+
 class ScopedRetryTransportTests(TestCase):
     def setUp(self) -> None:
+        self.enterContext(
+            patch.object(
+                retry_selection, "_PRODUCER_POLICY", retry_selection.ProducerPolicy.SINGLE_ORIGINAL
+            )
+        )
         self.wall = datetime(2026, 12, 17, tzinfo=UTC)
         self.mono = 100.0
         self.expires = self.wall + timedelta(seconds=2)

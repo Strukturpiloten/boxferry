@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from email.message import Message
 from io import BytesIO
@@ -24,17 +24,19 @@ from test_eligibility import (
     NOW,
     SOURCE,
     ci_run,
+    legacy_producer,
     run_metadata,
     scheduled_page_fixture,
     state_payload,
 )
 
-from boxferry_ci import dependencies, fresh_binding, recovery
+from boxferry_ci import dependencies, fresh_binding, recovery, retry_selection
 from boxferry_ci import eligibility as core
 from boxferry_ci.admission_job import CALLER
 
 OPEN_ROWS = "pulls?state=open&per_page=100&sort=updated&direction=desc"
 QUEUE_RUNS = "actions/workflows/ci.yml/runs?event=merge_group&per_page=20"
+LEGACY_ORDINARY_RUNS = f"actions/workflows/ci.yml/runs?head_sha={SOURCE}&per_page=20"
 
 
 class MeteredAPI(API):
@@ -283,6 +285,12 @@ class ScheduledScanTests(unittest.TestCase):
         self.assertEqual(self.visited, [18, 19])
 
     def test_queue_budget_exhaustion_preserves_an_ordinary_visit(self) -> None:
+        for legacy in (False, True):
+            mode = legacy_producer if legacy else nullcontext()
+            with self.subTest(legacy=legacy), mode:
+                self.check_queue_budget_exhaustion(legacy=legacy)
+
+    def check_queue_budget_exhaustion(self, *, legacy: bool) -> None:
         self.set_pulls(17)
         self.set_queue()
         self.expensive.add(self.queue.number)
@@ -295,7 +303,8 @@ class ScheduledScanTests(unittest.TestCase):
         self.assertEqual(self.visited, [17])
         self.assertEqual(set(result["reports"]), {f"{17:040x}"})
         self.assertFalse(result["scan_ordinary_next"])
-        self.assertEqual(self.api.requests, 181)
+        self.assertEqual(self.api.requests, 181 if legacy else 180)
+        self.assertEqual(self.api.request_log.count(("GET", LEGACY_ORDINARY_RUNS)), int(legacy))
         self.visit(result, spent=175)
         self.assertEqual(self.visited, [1000])
 
@@ -446,6 +455,12 @@ class ScheduledScanTests(unittest.TestCase):
         self.assertEqual(self.visited, [18])
 
     def test_graphql_http_503_uses_the_preceding_edge_or_wraps(self) -> None:
+        for legacy in (False, True):
+            mode = legacy_producer if legacy else nullcontext()
+            with self.subTest(legacy=legacy), mode:
+                self.check_graphql_http_503_overlap(legacy=legacy)
+
+    def check_graphql_http_503_overlap(self, *, legacy: bool) -> None:
         self.set_pulls(*range(17, 37), 57)
         self.set_queue()
         for overlap_unavailable in (False, True):
@@ -495,7 +510,10 @@ class ScheduledScanTests(unittest.TestCase):
                     self.assertEqual(self.api.page_reads, [None])
                     self.assertEqual(self.visited, [1000, *range(17, 37)])
                 else:
-                    self.assertEqual(self.api.requests, 8)
+                    self.assertEqual(self.api.requests, 8 if legacy else 7)
+                    self.assertEqual(
+                        self.api.request_log.count(("GET", LEGACY_ORDINARY_RUNS)), int(legacy)
+                    )
                     self.assertEqual(self.visited, [1000, 57])
                     self.assertEqual(previous["reports"][f"{57:040x}"]["status"], "pass")
 
@@ -563,8 +581,9 @@ class ScheduledScanTests(unittest.TestCase):
                             f"Scheduled open PR discovery deferred: {reason}",
                         )
 
-    def test_unrelated_graphql_and_effect_posts_do_not_classify_http_503_as_transient(self) -> None:
-        for path, body in (
+    @staticmethod
+    def unrelated_posts() -> tuple[tuple[str, dict[str, Any]], ...]:
+        return (
             (
                 "/graphql",
                 {"query": '{repository(owner:"x", name:"y"){mergeQueue{entries{totalCount}}}}'},
@@ -575,8 +594,12 @@ class ScheduledScanTests(unittest.TestCase):
                 "/repos/Strukturpiloten/boxferry/pulls/36/labels",
                 {"query": core._SCHEDULED_OPEN_PR_QUERY},
             ),
-            ("/repos/Strukturpiloten/boxferry/statuses/" + self.queue.head, {"state": "success"}),
-        ):
+        )
+
+    @legacy_producer
+    def test_unrelated_graphql_and_effect_posts_do_not_classify_http_503_as_transient(self) -> None:
+        status = (f"/repos/{self.api.repository}/statuses/{self.queue.head}", {"state": "success"})
+        for path, body in (*self.unrelated_posts(), status):
             with self.subTest(path=path, body=body), patch.object(core, "build_opener") as opener:
                 request = opener.return_value.open
                 request.side_effect = HTTPError(
@@ -588,6 +611,37 @@ class ScheduledScanTests(unittest.TestCase):
                 self.assertIs(type(caught.exception), core.EligibilityError)
                 self.assertEqual(api.requests, 1)
                 request.assert_called_once()
+
+    def test_native_unrelated_posts_are_denied_before_budget_or_transport(self) -> None:
+        self.assertIs(
+            retry_selection.source_policy(self.api.repository),
+            retry_selection.ProducerPolicy.NATIVE_PREFIX,
+        )
+        for path, body in self.unrelated_posts():
+            with self.subTest(path=path, body=body), patch.object(core, "build_opener") as opener:
+                api = core.GitHub(self.api.repository, "inert-token")
+                with self.assertRaisesRegex(
+                    core.EligibilityError,
+                    "^native listener has no protected outbound effect authorization$",
+                ) as caught:
+                    api.request("POST", path, body)
+                self.assertIs(type(caught.exception), core.EligibilityError)
+                self.assertEqual(api.requests, 0)
+                opener.assert_not_called()
+
+    def test_native_status_post_preserves_metered_transport_error(self) -> None:
+        api = core.GitHub(self.api.repository, "inert-token")
+        path = f"/repos/{self.api.repository}/statuses/{self.queue.head}"
+        with patch.object(core, "build_opener") as opener:
+            request = opener.return_value.open
+            request.side_effect = HTTPError(
+                "https://api.github.com" + path, 503, "inert", Message(), None
+            )
+            with self.assertRaisesRegex(core.EligibilityError, "HTTP 503") as caught:
+                api.request("POST", path, {"state": "success"})
+            self.assertIs(type(caught.exception), core.EligibilityError)
+            self.assertEqual(api.requests, 1)
+            request.assert_called_once()
 
     def test_persistent_partial_or_invalid_cursor_resumes_from_preceding_edge(self) -> None:
         self.set_pulls(*range(17, 37), 57)
