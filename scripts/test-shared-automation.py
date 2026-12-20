@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "automation/src"))
 
 PIN = json.loads((ROOT / ".github/automation.json").read_text())["revision"]
+PREPARATION = "dependency-retry-prepare"
+PREPARATION_PATH = f".github/workflows/{PREPARATION}.yml"
+PREPARATION_OWNER = r"/^\.github/workflows/dependency-retry-prepare\.yml$/"
 OPERATIONAL_CALLERS = (
     "ci",
     "dependency-eligibility",
@@ -55,7 +58,17 @@ class ConsumerContracts(unittest.TestCase):
         pin = manifest["revision"]
         assert isinstance(pin, str)
         self.assertRegex(pin, r"^[a-f0-9]{40}$")
-        self.assertEqual(set(callers), set(OPERATIONAL_CALLERS))
+        managers = config.get("customManagers", [])
+        assert isinstance(managers, list)
+        preparation_owners = [
+            manager
+            for manager in managers
+            if manager.get("managerFilePatterns") == [PREPARATION_OWNER]
+        ]
+        registered = bool(preparation_owners)
+        self.assertEqual(len(preparation_owners), int(registered))
+        expected = {*OPERATIONAL_CALLERS, PREPARATION} if registered else set(OPERATIONAL_CALLERS)
+        self.assertEqual(set(callers), expected)
         self.assertEqual(
             config["extends"],
             [
@@ -72,6 +85,13 @@ class ConsumerContracts(unittest.TestCase):
 
         for name, text in callers.items():
             filename = ".github/workflows/" + name + ".yml"
+            if name == PREPARATION:
+                template = (
+                    ROOT / "automation/tests/fixtures/native-immutable/prepare.yml.txt"
+                ).read_text()
+                self.assertEqual(template.count("__SIGNED_DISTRIBUTED_PRODUCER_SHA__"), 1)
+                self.assertEqual(text, template.replace("__SIGNED_DISTRIBUTED_PRODUCER_SHA__", pin))
+                continue
             jobs = re.findall(r"(?ms)^  [\w-]+:\n.*?(?=^  [\w-]+:\n|\Z)", text)
             producer = next((block for block in jobs if block.startswith("  automation:\n")), "")
             shared_calls = 0
@@ -130,7 +150,11 @@ class ConsumerContracts(unittest.TestCase):
     def caller_sources(self) -> dict[str, str]:
         return {
             name: (ROOT / f".github/workflows/{name}.yml").read_text()
-            for name in OPERATIONAL_CALLERS
+            for name in (
+                (*OPERATIONAL_CALLERS, PREPARATION)
+                if (ROOT / PREPARATION_PATH).exists()
+                else OPERATIONAL_CALLERS
+            )
         }
 
     def test_manifest_loader_and_every_operational_caller_pin_align(self) -> None:
@@ -151,7 +175,9 @@ class ConsumerContracts(unittest.TestCase):
         other = "b" * 40 if PIN != "b" * 40 else "c" * 40
         for name, text in callers.items():
             for match in re.finditer(
-                r"(?m)^ +(?:automation[_-]sha|AUTOMATION_SHA|ref): " + PIN + r"\n", text
+                r"(?m)^ +(?:automation[_-]sha|AUTOMATION_SHA|ref|PREFIX_IMPLEMENTATION): "
+                r"[\"']?" + PIN + r"[\"']?\n",
+                text,
             ):
                 for replacement in (match[0].replace(PIN, other), ""):
                     changed = text[: match.start()] + replacement + text[match.end() :]
@@ -188,6 +214,18 @@ class ConsumerContracts(unittest.TestCase):
                 )
         with self.subTest(manifest="wrong source"), self.assertRaises(AssertionError):
             self.assert_shared_pin_coherence({**manifest, "revision": other}, config, callers)
+        if PREPARATION in callers:
+            managers = config["customManagers"]
+            assert isinstance(managers, list)
+            without_owner = [
+                manager
+                for manager in managers
+                if manager.get("managerFilePatterns") != [PREPARATION_OWNER]
+            ]
+            with self.assertRaises(AssertionError):
+                self.assert_shared_pin_coherence(
+                    manifest, {**config, "customManagers": without_owner}, callers
+                )
         for index in range(2):
             changed_config = copy.deepcopy(config)
             changed_config["extends"][index] = changed_config["extends"][index].replace(PIN, other)
@@ -1606,6 +1644,8 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
             "scripts/test-git-source-renovate.cjs",
             "automation/tool-artifacts.json",
         )
+        if (ROOT / PREPARATION_PATH).exists():
+            files = (*files, PREPARATION_PATH)
         pin = json.loads((ROOT / ".github/automation.json").read_text())["revision"]
         selected = ROOT / "target/boxferry-automation" / pin / "renovate-presets"
         # Seed only the actual selected immutable source, never a local producer
@@ -1747,12 +1787,15 @@ try {
     GIT_CONFIG_COUNT:'0', GIT_OPTIONAL_LOCKS:'0',
     GIT_NO_REPLACE_OBJECTS:'1', GIT_NO_LAZY_FETCH:'1'
   });
+  const preparation = '.github/workflows/dependency-retry-prepare.yml';
+  const registered = fs.existsSync(sourceRoot+'/'+preparation);
   for (const file of [
     '.github/automation.json','.github/renovate.json','.github/workflows/ci.yml',
     '.github/workflows/dependency-eligibility.yml',
     '.github/workflows/devcontainer-feature-qualification.yml',
     '.github/workflows/devcontainer-source-report-diagnostics.yml',
-    '.github/workflows/release-plz.yml','.github/workflows/release.yml','renovate-presets/common.json'
+    '.github/workflows/release-plz.yml','.github/workflows/release.yml','renovate-presets/common.json',
+    ...(registered ? [preparation] : [])
   ]) {
     assert.equal(fs.lstatSync(sourceRoot+'/'+file).isSymbolicLink(),false,file);
     fs.mkdirSync(path.dirname(scratch+'/'+file),{recursive:true});
@@ -1784,7 +1827,7 @@ try {
     require(runtime+'/dist/workers/repository/extract/manager-files.js');
   const noReleaseAge = require(runtime+'/dist/config/massage.js')
     .massageConfig({minimumReleaseAge:'0 days'}).minimumReleaseAge;
-  const next = 'a'.repeat(40);
+  const next = (pin === 'a'.repeat(40) ? 'b' : 'a').repeat(40);
   assert.notEqual(pin,next);
   // Independent literal-declaration inventory: [custom.regex, native github-actions].
   const expected = new Map([
@@ -1797,6 +1840,9 @@ try {
     ['.github/workflows/release-plz.yml',[1,1]],
     ['.github/workflows/release.yml',[9,2]],
   ]);
+  if (registered) expected.set(preparation,[1,0]);
+  const postimages = {};
+  const {createHash} = require('node:crypto');
   let count = 0;
   for (const [file,counts] of expected) {
     const content = fs.readFileSync(scratch + '/' + file,'utf8');
@@ -1880,8 +1926,11 @@ try {
     }
     assert.equal(coherent,content.split(pin).join(next),
       file+' coherent complete source replacement');
+    postimages[file] = createHash('sha256').update(coherent).digest('hex');
   }
-  assert.equal(count,42,'every operational source declaration has an exclusive tested owner');
+  assert.equal(count,registered ? 43 : 42,
+    'every operational source declaration has an exclusive tested owner');
+  console.log(JSON.stringify({pin,next,count,postimages}));
 
 } finally {
   process.chdir(parent);

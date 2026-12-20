@@ -1,0 +1,69 @@
+---
+name: Dependency retry preparation
+
+on:
+  workflow_dispatch:
+    inputs:
+      proposal:
+        description: Bounded candidate proposal from the scheduled dependency listener.
+        type: string
+        required: true
+
+cache-mode: none
+permissions:
+  actions: read
+  contents: read
+
+# This job must be independently runnable while the listener waits.
+jobs:
+  prepare:
+    name: Dependency retry preparation
+    if: >-
+      github.repository == 'Strukturpiloten/boxferry' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      # Disabled until replaced by the reviewed, signed producer revision also pinned by C.
+      PREFIX_IMPLEMENTATION: "3ca74908206dc3d9218c058577a167d9dfaf31bc"
+    steps:
+      - name: Require an immutable producer pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${PREFIX_IMPLEMENTATION}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${PREFIX_IMPLEMENTATION}" != 0000000000000000000000000000000000000000 ]]
+          test "${GITHUB_SHA}" = "${GITHUB_WORKFLOW_SHA}"
+          test "${GITHUB_WORKFLOW_REF}" = 'Strukturpiloten/boxferry/.github/workflows/dependency-retry-prepare.yml@refs/heads/main'
+      - name: Check out the pinned producer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          ref: ${{ env.PREFIX_IMPLEMENTATION }}
+          path: _automation
+          persist-credentials: false
+      - name: Verify the executing producer revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C _automation rev-parse HEAD)" = "${PREFIX_IMPLEMENTATION}"
+      - name: Install locked shared Python tooling
+        uses: ./_automation/.github/actions/shared-python
+      - name: Prepare the exact first-attempt reservation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          uv run --locked --no-sync --project _automation/automation python -I -m boxferry_ci.retry_prepare
+      - name: Retain the completed preparation result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: boxferry-retry-prefix-v1
+          path: ${{ runner.temp }}/boxferry-retry-prefix-v1/retry-prefix.json
+          archive: true
+          if-no-files-found: error
+          retention-days: 14

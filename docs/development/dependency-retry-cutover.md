@@ -60,16 +60,22 @@ must verify the ordered history and repeat admission before requesting one faile
 The earlier retained-original preparation observation and the eligibility receipt each keep
 their own role. Preparation registration, a new branch or a new reader pin grants no retry.
 
-1. **Land and distribute the compatible reader first.** Keep the existing workflow catalog for
-   this change. Independently qualify the signed distributed producer and both v2 receipt roles,
-   including the old event-base reader. Adopt the exact signed producer through a coherent pin
-   update while the old CI caller is still selected.
-2. **Admit the native opening marker, then register preparation.** Land the fixed pre-checkout
-   step in the native `Validation plan` after the compatible reader is selected. Review the
-   changed caller and full catalog. Then admit `.github/workflows/dependency-retry-prepare.yml`
-   with the real immutable producer pinned, its read-only metadata permissions and independent
-   runner capacity while the scheduled listener waits. Bind its actual numeric registration.
-   Keep the preparation registration unused before activation. Never use a placeholder pin.
+1. **Land and distribute the compatible producer first.** Keep the existing workflow catalog and
+   pins in the producer PR. Verify the signed landing, successful main validation and exact
+   distribution. Qualify both v2 receipt roles under the held event-base reader.
+2. **Adopt the producer in one inactive consumer PR.** Move the 42 existing pins to the signed,
+   distributed producer. Add the exact pre-checkout opening marker in the native `Validation plan`.
+   Register `.github/workflows/dependency-retry-prepare.yml` with read-only metadata permissions and
+   its matching BoxFerry-local Renovate manager. Pin preparation to the same producer as the other
+   42 slots. Review the exact normalized catalog and qualify separate ordinary and protected-queue
+   receipts under the trusted event-base reader, with proposed setup checked separately. Bind the
+   actual numeric preparation registration and confirm independent runner capacity while the
+   listener waits. Leave preparation unused until activation.
+
+   If the combined change cannot qualify through the existing checks, land the pin update, marker
+   and preparation registration in that order while inactive. Verify both receipt roles against
+   the corresponding catalog at each landing.
+
 3. **Rehearse on the signed preactivation caller F.** Independently deny preparation dispatch,
    failed-jobs dispatch and label writes. Record the replaced pending C attempt on F, along
    with its observed registration and ordinal and the complete intervening writer history.
@@ -117,7 +123,10 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    publisher and record its exact run, ordinal, caller, reader and raw archive digest. Carry the
    held observation anchor and its inherited obligations into that later archive. Account for
    every intervening scheduled or callback writer across adoption and verify the actual
-   publisher chronology. Hold activation if the transition does not fit the bounded proof.
+   publisher chronology. Record a refused mixed-reader completed callback as an uncovered writer
+   and retain any independent requested queue receipt. If the installed pin changes, verify the
+   coherent pins and requalify the new signed F with fresh rehearsal and pre-root observation.
+   Hold activation if the transition does not fit the bounded proof.
 
    An outage before the exact observation root is authenticated may interrupt continuity.
    Bounded recovery can reopen at most two authenticated deferred visits. Exact publisher
@@ -125,7 +134,7 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    still leave a retry over budget or past expiry. Recovery neither refunds a charge nor
    refreshes or extends any approved window.
 
-5. **Admit the protected records together, then allow an opening.** The signed activation B
+5. **Admit the protected records together in a separate activation PR.** The signed activation B
    is F's direct first-parent successor, with unchanged listener and admission pins.
    First fix `automation/data/retry-prefix-epoch.json` and copy its complete contents into
    `epoch` in `automation/data/retry-native-policy.json`. The policy binds F and the observed
