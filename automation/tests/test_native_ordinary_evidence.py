@@ -424,6 +424,12 @@ class ReaderFirstNativeProofTests(unittest.TestCase):
         fixture = admission.AdmissionJobTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
+        historical = admission.enrolled_files(IMPLEMENTATION)
+        historical[admission_job.CALLER] = admission.pre_native_caller(
+            historical[admission_job.CALLER], IMPLEMENTATION
+        )
+        for sha in (fixture.candidate.base, fixture.candidate.head):
+            fixture.api.files(sha, historical)
         with self.assertRaisesRegex(core.EligibilityError, "requires the protected marker caller"):
             admission_job.prove_failed_attempt(
                 fixture.api,

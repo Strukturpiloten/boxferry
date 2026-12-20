@@ -1,8 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "github>Strukturpiloten/boxferry//renovate-presets/common#ef1554bedf673b56e395b88a4876c0437cf9d0d6",
-    "github>Strukturpiloten/boxferry//renovate-presets/rust#ef1554bedf673b56e395b88a4876c0437cf9d0d6"
+    "github>Strukturpiloten/boxferry//renovate-presets/common#3ca74908206dc3d9218c058577a167d9dfaf31bc",
+    "github>Strukturpiloten/boxferry//renovate-presets/rust#3ca74908206dc3d9218c058577a167d9dfaf31bc"
   ],
   "dependencyDashboard": true,
   "ignorePaths": [
@@ -28,6 +28,17 @@
     "enabled": false
   },
   "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Advance the native preparation reader in the shared BoxFerry automation pin group.",
+      "managerFilePatterns": ["/^\\.github/workflows/dependency-retry-prepare\\.yml$/"],
+      "matchStrings": [
+        "(?<prefix>(?:^|\\n)      PREFIX_IMPLEMENTATION: \")(?<currentDigest>[a-f0-9]{40})(?<suffix>\"\\n)"
+      ],
+      "depNameTemplate": "Strukturpiloten/boxferry",
+      "datasourceTemplate": "github-digest",
+      "currentValueTemplate": "automation-v1"
+    },
     {
       "customType": "regex",
       "description": "Update versioned Dev Container tools",
