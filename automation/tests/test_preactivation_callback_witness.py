@@ -424,8 +424,8 @@ class CallbackWitnessTests(unittest.TestCase):
         self.assertEqual(
             (case.lane.dispatches, case.lane.effects), (1, 1), result["infrastructure_errors"]
         )
-        self.assertEqual(paid, 424)
-        self.assertEqual(case.lane.quotes[0]["paid"] + case.lane.quotes[0]["reserve"], 430)
+        self.assertEqual(paid, 416)
+        self.assertEqual(case.lane.quotes[0]["paid"] + case.lane.quotes[0]["reserve"], 422)
 
     def test_registered_ordinary_rejects_another_reviewed_checkpoint(self) -> None:
         case = ordinary.OrdinaryPressureTests()

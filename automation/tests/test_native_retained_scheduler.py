@@ -513,7 +513,7 @@ class RetainedSchedulerTests(unittest.TestCase):
             "path": retry_prepare.PREPARATION_PATH,
             "state": "active",
         }
-        reread = retry_prepare.load_epoch(host, B, C, dispatch_actor_id=P_ACTOR)
+        reread, retained_policy_present = retry_prepare._load_epoch(host, B, C, P_ACTOR, None)
         self.assertEqual(reread, epoch)
         raw = prefix.prepare(
             host,
@@ -522,6 +522,7 @@ class RetainedSchedulerTests(unittest.TestCase):
             value["inputs"]["proposal"].encode(),
             source_sha=B,
             deadline=host.deadline,
+            retained_policy_present=retained_policy_present,
         )
         self.preparation_requests = host.requests
         wire.publish(P_RUN, raw)

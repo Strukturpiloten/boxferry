@@ -59,6 +59,7 @@ def charge_and_retry(
     preparation_wait: accounting.Cost,
     authorize_seconds: float,
     cutoff_seconds: float,
+    source_proof: recovery.NativeSourceProof | None = None,
 ) -> None:
     """Drive P only after the actual protected caller independently qualifies C.
 
@@ -94,6 +95,18 @@ def charge_and_retry(
     work = api._scheduled_work
     _require(work is not None and not work.deferred, "native retry requires live scheduled work")
     assert work is not None
+    if source_proof is not None:
+        _require(
+            initial.binding.route == accounting.Route.RETAINED_ORIGINAL
+            and type(source_proof) is recovery.NativeSourceProof
+            and source_proof.covers(
+                api,
+                scope.implementation,
+                caller,
+                (*recovery._RETRY_PREFIX_READER_CLOSURE, recovery._NATIVE_LINEAGE_SOURCE),
+            ),
+            "native retained source proof is missing or belongs to another visit",
+        )
     clock = time.monotonic()
     stop = min(
         deadline,
@@ -103,15 +116,16 @@ def charge_and_retry(
     )
     # Reserve for the largest eligible ordinal before the response identifies P.
     authorization_reads = _AUTHORIZE_FIXED_READS + _AUTHORIZE_SLOT_READS * epoch.last_ordinal
+    final_source_requests = recovery.NATIVE_FINAL_SOURCE_REQUESTS if source_proof is None else 1
     remaining_requests = (
         preparation_wait.requests
-        + recovery.NATIVE_FINAL_SOURCE_REQUESTS
+        + final_source_requests
         + reproof_cost.requests
         + authorization_reads
         + _CONSUMER_READS
         + _FINAL_EFFECT_REQUESTS
     )
-    dispatch_requests = recovery.RETRY_PREFIX_SOURCE_REQUESTS + 1
+    dispatch_requests = (recovery.RETRY_PREFIX_SOURCE_REQUESTS if source_proof is None else 1) + 1
     preflight_requests = retry_prefix.preflight_requests(epoch)
     ceiling = min(api.request_limit, work.request_limit - core.RECEIPT_SERVICE_REQUESTS)
     after_poll_seconds = reproof_cost.seconds + authorize_seconds + cutoff_seconds
@@ -146,6 +160,7 @@ def charge_and_retry(
             implementation=scope.implementation,
             deadline=dispatch_by,
             reserve_requests=remaining_requests,
+            **({"source_proof": source_proof} if source_proof is not None else {}),
         )
 
     if observation is not None:
@@ -195,8 +210,16 @@ def charge_and_retry(
 
     with retry_routes.scoped_proof_window(api, stop):
         authorize_by = stop - reproof_cost.seconds - cutoff_seconds
-        with _phase(api, recovery.NATIVE_FINAL_SOURCE_REQUESTS + authorization_reads, authorize_by):
-            recovery.native_final_reader_closure(api, scope.implementation, caller)
+        with _phase(api, final_source_requests + authorization_reads, authorize_by):
+            if source_proof is None:
+                recovery.native_final_reader_closure(api, scope.implementation, caller)
+            else:
+                try:
+                    recovery.native_final_reader_closure(
+                        api, scope.implementation, caller, source_proof=source_proof
+                    )
+                finally:
+                    source_proof.close()
             permit = retry_prefix.authorize(
                 api, epoch, selected, writer, initial, nonce=nonce, deadline=stop
             )
@@ -362,7 +385,9 @@ def ordinary_visit(
     deadline = api.deadline
     try:
         with retry_routes.scoped_proof_window(api, deadline):
-            epoch = retry_prepare.load_epoch(api, caller, implementation)
+            epoch = retry_prepare.load_epoch(
+                api, caller, implementation, inventory=context.native_caller_inventory
+            )
             approval = _approval(api, caller)
             try:
                 history = _authenticated_history(context)
@@ -424,6 +449,7 @@ def retained_visit(
     from . import retry_native_retained, retry_subject
 
     deadline = api.deadline
+    reuse_source = False
     try:
         try:
             result = retry_native_retained.prepared_retained_visit(
@@ -438,8 +464,13 @@ def retained_visit(
                 preparation_run=preparation_run,
                 source_proof=source_proof,
             )
+            reuse_source = (
+                isinstance(result, retry_native_retained.RetainedRetry)
+                and result.reuse_source_proof
+            )
         finally:
-            source_proof.close()
+            if not reuse_source:
+                source_proof.close()
         if not isinstance(result, retry_native_retained.RetainedRetry):
             return dependency_state, result
 
@@ -459,6 +490,7 @@ def retained_visit(
             preparation_wait=_PREPARATION_WAIT,
             authorize_seconds=_AUTHORIZATION_SECONDS,
             cutoff_seconds=_CUTOFF_SECONDS,
+            **({"source_proof": source_proof} if reuse_source else {}),
         )
         return result.dependency_state, None
     except (accounting.Refused, retry_subject.Refused) as error:
@@ -466,3 +498,6 @@ def retained_visit(
             if (observation := core._native_retry_observation(api)) is not None:
                 observation.deferral = "subject"
         raise recovery.RecoveryRefused(str(error)) from error
+    finally:
+        if reuse_source:
+            source_proof.close()

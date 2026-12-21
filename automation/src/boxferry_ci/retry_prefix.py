@@ -786,11 +786,17 @@ def prepare(
     *,
     source_sha: str,
     deadline: float,
+    retained_policy_present: bool = False,
 ) -> bytes:
     """Produce one candidate record in the protected, read-only preparation job."""
     _check_epoch(api, epoch, deadline)
     payload = _decode(intent, MAX_INTENT_BYTES)
     writer, proposal, _ = _intent(payload)
+    if proposal.route is not accounting.Route.ORDINARY:
+        _require(retained_policy_present, "protected source lacks an active retained policy")
+        _require(
+            writer.scope.caller_sha == source_sha, "retained consumer and preparation source differ"
+        )
     with api.proof_window(deadline):
         current, job = _registered(
             api, epoch, preparation_run, epoch.preparation, states={("in_progress", None)}

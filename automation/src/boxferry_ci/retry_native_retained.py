@@ -45,6 +45,7 @@ _MAX_PROTECTED_BASES = 4
 _MAX_WRITER_DEPTH = 10
 _EXTRA_WRITER_PAGES = 7
 _TOPIC_LINEAGE_REQUESTS = 9
+_RETAINED_ADOPTION_REQUESTS = 2
 # Includes the 154-request cold W reproof, fresh retained caller/source and both
 # protected policy module reads, bounded receipt drift, and one pending callback.
 _FINAL_COST = ledger.Cost(166, 145)
@@ -71,6 +72,7 @@ class RetainedAuthority:
     reused_graph_trees: tuple[str, ...] = ()
     reused_policy_blobs: tuple[str, ...] = ()
     epoch_digest: str | None = None
+    retained_adoption: tuple[str, datetime] | None = None
 
 
 @dataclass(frozen=True)
@@ -79,12 +81,14 @@ class _ProtectedDepth:
     writer_depth: int
     reused_graph_trees: tuple[str, ...] = ()
     reused_policy_blobs: tuple[str, ...] = ()
+    retained_adoption: tuple[str, datetime] | None = None
 
     @classmethod
     def from_authority(cls, authority: RetainedAuthority) -> _ProtectedDepth | None:
         bases, depth = authority.protected_bases, authority.writer_depth
         reusable = authority.reused_graph_trees
         blobs = authority.reused_policy_blobs
+        adoption = authority.retained_adoption
         if (
             type(bases) is tuple
             and bases == ()
@@ -92,6 +96,7 @@ class _ProtectedDepth:
             and depth == 0
             and not reusable
             and not blobs
+            and adoption is None
         ):
             return None
         prep._require(
@@ -111,10 +116,20 @@ class _ProtectedDepth:
                 path
                 for path in sorted((*_RETAINED_POLICY_RECORDS, recovery.MANIFEST_PATH))
                 if path in blobs
+            )
+            and (
+                adoption is None
+                or (
+                    type(adoption) is tuple
+                    and len(adoption) == 2
+                    and subject._sha(adoption[0])
+                    and subject._utc(adoption[1])
+                    and adoption[1] < authority.lease_expires_at
+                )
             ),
             "retained authority has an invalid protected history price",
         )
-        return cls(bases, depth, reusable, blobs)
+        return cls(bases, depth, reusable, blobs, adoption)
 
     def additional_requests(self) -> int:
         # Keep the mutable writer pages and callback provision at their maxima.
@@ -126,6 +141,7 @@ class _ProtectedDepth:
             + 1
             + _EXTRA_WRITER_PAGES
             + _TOPIC_LINEAGE_REQUESTS
+            + (0 if self.retained_adoption is None else _RETAINED_ADOPTION_REQUESTS)
             - len(self.reused_graph_trees)
             - len(self.reused_policy_blobs)
         )
@@ -163,6 +179,7 @@ class _PricedAcquire(Protocol):
         expected_protected_bases: tuple[str, ...],
         expected_graph_trees: tuple[str, ...] = (),
         expected_policy_blobs: tuple[str, ...] = (),
+        expected_retained_adoption: tuple[str, datetime] | None = None,
     ) -> RetainedAuthority: ...
 
 
@@ -981,6 +998,7 @@ class RetainedRetry:
     authority_expires: datetime
     reproof_cost: ledger.Cost
     initial_cost: ledger.Cost
+    reuse_source_proof: bool = False
 
 
 def _policy_paths(tree: dict[str, str] | None = None) -> tuple[str, ...]:
@@ -1365,6 +1383,11 @@ def prepared_retained_visit(
                         if depth.reused_policy_blobs
                         else {}
                     ),
+                    **(
+                        {"expected_retained_adoption": depth.retained_adoption}
+                        if depth.retained_adoption is not None
+                        else {}
+                    ),
                 )
             )
             return authenticate(
@@ -1391,4 +1414,5 @@ def prepared_retained_visit(
         expiry,
         reproof_cost,
         ledger.Cost(api.requests - paid, time.monotonic() - initial_start),
+        reuse_source_proof=depth is not None and depth.retained_adoption is not None,
     )

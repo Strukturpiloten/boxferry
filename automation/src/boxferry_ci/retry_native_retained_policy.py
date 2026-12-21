@@ -13,9 +13,9 @@ from typing import Any
 from . import admission_job, fresh_binding, recovery, retry_native_policy, retry_routes
 from . import eligibility as core
 from . import retry_subject as subject
-from .retry_native_retained import RetainedAuthority
+from .retry_native_retained import _RETAINED_ADOPTION_REQUESTS, RetainedAuthority
 
-POLICY_PATH = ".github/dependency-native-retained-policy.json"
+POLICY_PATH = retry_native_policy._RETAINED_POLICY_PATH
 # The bound counts advances after P. A longer protected history needs a new price.
 MAX_ADVANCES = 3
 MAX_POLICY_BYTES = 128 * 1024
@@ -67,6 +67,7 @@ _REQUIRED_PROTECTED_PATHS = frozenset(
 )
 _OPTIONAL_PROTECTED_PATHS = frozenset(
     {
+        retry_native_policy._STAGED_RETAINED_POLICY_PATH,
         ".github/CODEOWNERS",
         "CODEOWNERS",
         "docs/CODEOWNERS",
@@ -529,6 +530,7 @@ def acquire(
     expected_protected_bases: tuple[str, ...] | None = None,
     expected_graph_trees: tuple[str, ...] = (),
     expected_policy_blobs: tuple[str, ...] = (),
+    expected_retained_adoption: tuple[str, datetime] | None = None,
 ) -> RetainedAuthority:
     """Acquire one cold retained policy and history inside the stock visit and meter."""
     candidate = graph.historical
@@ -570,6 +572,10 @@ def acquire(
         requests -= retry_native_policy.WRITER_SOURCE_REQUESTS
         requests += 2 * (expected_writer_depth + 1 - graph_depth) + 1
         requests -= len(expected_graph_trees) + len(expected_policy_blobs)
+        if expected_retained_adoption is not None:
+            requests += _RETAINED_ADOPTION_REQUESTS
+    else:
+        _require(expected_retained_adoption is None, "retained adoption price lacks a graph")
     _require(
         api.repository == subject.REPOSITORY
         and context.attempt == 1
@@ -601,6 +607,11 @@ def acquire(
             graph.target,
             expected=expected_protected_bases,
             expected_graph_trees=expected_graph_trees,
+        )
+        staged = retry_native_policy._STAGED_RETAINED_POLICY_PATH in chain[0].protected
+        _require(
+            expected_protected_bases is None or staged == (expected_retained_adoption is not None),
+            "retained adoption does not match the priced proof",
         )
         policy, oid, shared, reused_policy = _policy(api, chain[0], protection)
         observation = recovery.native_observation_proof(
@@ -660,6 +671,7 @@ def acquire(
         bases = tuple(row.sha for row in chain)
         original_attempt = retry_routes.attempt_digest(original)
         writer_depth: list[int] = []
+        adoptions: list[tuple[str, datetime]] = []
         aliases, association = retry_native_policy.read_provider_history(
             api,
             shared,
@@ -675,10 +687,18 @@ def acquire(
             paid_writer_revisions=tuple((row.commit, row.tree) for row in chain),
             expected_writer_depth=expected_writer_depth,
             attest_writer_depth=writer_depth.append,
+            attest_retained_adoption=adoptions.append,
             topic_checkpoint=context.previous,
             retained_pr_base=pr_base,
             observation_blob=observation_blob,
             observation_checkpoint=None if observation is None else observation.checkpoint,
+        )
+        adoption = adoptions[0] if adoptions else None
+        _require(
+            (adoption is not None) == staged
+            and (adoption is None or epoch.opens_at <= adoption[1] < epoch.expires_at)
+            and (expected_protected_bases is None or adoption == expected_retained_adoption),
+            "retained adoption differs from its priced proof or epoch",
         )
         _exclude(context, shared, birth, candidate, aliases)
         _require(
@@ -718,4 +738,5 @@ def acquire(
             writer_depth=writer_depth[0],
             reused_graph_trees=tuple(item.sha for item in chain if item.reused_graph_tree),
             reused_policy_blobs=reused_policy,
+            retained_adoption=adoption,
         )

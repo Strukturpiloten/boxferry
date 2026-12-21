@@ -148,6 +148,26 @@ class RegisteredStartupTests(unittest.TestCase):
         self.assertNotIn("proof", self.scheduler.phases)
         self.assertEqual((self.scheduler.dispatches, self.scheduler.effects), (0, 0))
 
+    def test_conflicting_discovery_ref_leaves_ordinary_proof_to_live_pr(self) -> None:
+        read = core.scheduled_pr_page
+
+        def conflicting(
+            api: core.GitHub, after: str | None, last: int
+        ) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+            entries, more = read(api, after, last)
+            for _, row in entries:
+                row["head"]["ref"] = "renovate/conflicting-ref"
+            return entries, more
+
+        with (
+            patch.object(core, "scheduled_pr_page", side_effect=conflicting),
+            patch.object(recovery, "probe_retained", wraps=recovery.probe_retained) as probe,
+        ):
+            result, paid = self.scheduler.visit()
+
+        probe.assert_not_called()
+        self.scheduler.assert_one_charged_opener(result, paid)
+
     def test_malformed_epoch_keeps_ordinary_report_and_never_uses_batch(self) -> None:
         lookup = core._native_epoch_source
 

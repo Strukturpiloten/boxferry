@@ -99,6 +99,7 @@ class NativeImmutableReadsTests(unittest.TestCase):
         case.responses[f"git/trees/{HEAD}?recursive=1"] = deepcopy(
             case.responses[f"git/trees/{B}?recursive=1"]
         )
+        case.responses[f"git/trees/{HEAD}?recursive=1"]["sha"] = HEAD
         case.responses[f"git/commits/{B}"] = {
             "sha": B,
             "tree": {"sha": HEAD},

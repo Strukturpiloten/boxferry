@@ -392,6 +392,7 @@ class OrdinaryPressureTests(unittest.TestCase):
                         "number": number,
                         "state": "OPEN",
                         "headRefOid": head,
+                        "headRefName": lane.rows[f"pulls/{number}"]["head"]["ref"],
                         "repository": {"nameWithOwner": policy.REPO},
                     },
                 }
@@ -672,10 +673,10 @@ class OrdinaryPressureTests(unittest.TestCase):
         self.prepare_pressure()
         self.install_observation_root()
         lane = self.lane
-        result, paid = lane.visit(run_id=CURRENT, request_limit=429 + core.RECEIPT_SERVICE_REQUESTS)
+        result, paid = lane.visit(run_id=CURRENT, request_limit=421 + core.RECEIPT_SERVICE_REQUESTS)
         self.log_visit(result, paid)
         (quote,) = lane.quotes
-        self.assertEqual((quote["paid"], quote["reserve"], quote["ceiling"]), (228, 202, 429))
+        self.assertEqual((quote["paid"], quote["reserve"], quote["ceiling"]), (220, 202, 421))
         self.assertEqual((lane.dispatches, lane.effects, len(lane.archive_charges)), (0, 0, 1))
         self.assertFalse(self.polls)
 

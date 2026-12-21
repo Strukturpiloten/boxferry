@@ -303,7 +303,10 @@ class NativeRetryRehearsalTests(unittest.TestCase):
                         [
                             (
                                 "YQ==",
-                                {"number": ordinary.number, "head": {"sha": ordinary.source_head}},
+                                {
+                                    "number": ordinary.number,
+                                    "head": {"sha": ordinary.source_head, "ref": "work/unrelated"},
+                                },
                             )
                         ],
                         False,

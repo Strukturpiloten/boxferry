@@ -112,7 +112,7 @@ class NativeRetainedPriceTests(unittest.TestCase):
 
     def publish(self, run: int, intent: bytes, caller: str = B) -> None:
         host = self.fixture.case.client()
-        epoch = retry_prepare.load_epoch(host, B, C, dispatch_actor_id=P_ACTOR)
+        epoch, retained_policy_present = retry_prepare._load_epoch(host, B, C, P_ACTOR, None)
         self.wire.epoch = epoch
         self.wire.registered(run, epoch.preparation, 1 if run == PRIOR_P else 2)
         row = self.wire.runs[run]
@@ -141,7 +141,15 @@ class NativeRetainedPriceTests(unittest.TestCase):
             "path": retry_prepare.PREPARATION_PATH,
             "state": "active",
         }
-        raw = prefix.prepare(host, epoch, run, intent, source_sha=caller, deadline=host.deadline)
+        raw = prefix.prepare(
+            host,
+            epoch,
+            run,
+            intent,
+            source_sha=caller,
+            deadline=host.deadline,
+            retained_policy_present=retained_policy_present,
+        )
         self.p_hosts[run] = host.requests
         self.wire.publish(run, raw)
         artifact, content = self.wire.archives[run]

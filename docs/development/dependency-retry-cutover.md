@@ -62,29 +62,40 @@ their own role. Preparation registration, a new branch or a new reader pin grant
 
 1. **Land and distribute the compatible producer first.** Keep the existing workflow catalog and
    pins in the producer PR. Verify the signed landing, successful main validation and exact
-   distribution. Qualify both v2 receipt roles under the held event-base reader.
-2. **Adopt the producer in one inactive consumer PR.** Move the 42 existing pins to the signed,
-   distributed producer. Add the exact pre-checkout opening marker in the native `Validation plan`.
-   Register `.github/workflows/dependency-retry-prepare.yml` with read-only metadata permissions and
-   its matching BoxFerry-local Renovate manager. Pin preparation to the same producer as the other
-   42 slots. Review the exact normalized catalog and qualify separate ordinary and protected-queue
-   receipts under the trusted event-base reader, with proposed setup checked separately. Bind the
-   actual numeric preparation registration and confirm independent runner capacity while the
-   listener waits. Leave preparation unused until activation.
+   distribution. Qualify both v2 receipt roles under the held event-base reader and verify the
+   signed-source guard for ordinary-only operation. Qualify optional same-epoch retained
+   admission and historical callback support before inactive adoption if the rollout uses
+   either. Keep the existing same-caller callback and cancelled-schedule checks.
+2. **Adopt the producer in one inactive consumer PR.** For #807, repin all 43 existing slots
+   together to the signed, distributed producer while retries are inactive. Verify the existing
+   pre-checkout opening marker in the native `Validation plan`, the read-only metadata permissions
+   in `.github/workflows/dependency-retry-prepare.yml` and its matching BoxFerry-local Renovate
+   manager.
 
-   If the combined change cannot qualify through the existing checks, land the pin update, marker
-   and preparation registration in that order while inactive. Verify both receipt roles against
-   the corresponding catalog at each landing.
+   For an earlier consumer with 42 slots, move those pins to the signed, distributed producer,
+   add the exact pre-checkout opening marker and register the read-only preparation workflow and
+   its manager. Pin the new preparation slot to the same producer as the other 42. If this
+   combined change cannot qualify through the existing checks, land the pin update, marker and
+   preparation registration in that order while inactive. Verify both receipt roles against the
+   corresponding catalog at each landing.
+
+   In either case, verify that the exact normalized catalog matches the stored reviewed catalog.
+   Qualify separate ordinary and protected-queue receipts under the trusted event-base reader and
+   check the proposed setup separately. Bind the actual numeric preparation registration and
+   confirm independent runner capacity while the listener waits. Leave preparation unused until
+   activation.
 
 3. **Rehearse on the signed preactivation caller F.** Independently deny preparation dispatch,
-   failed-jobs dispatch and label writes. Record the replaced pending C attempt on F, along
-   with its observed registration and ordinal and the complete intervening writer history.
-   Verify the sender boundary in a later visit. A terminal result or missing archive alone
+   failed-jobs dispatch and label writes. Verify the sender boundary in a later visit and
+   preserve the complete intervening writer history. A terminal result or missing archive alone
    cannot prove what an unconfined writer did.
 
-   A cancelled callback can serve as the rehearsal only through the protected callback witness.
-   Review the exact F listener attempt and job, actual pending admission and a provider-owned
-   same-group replacement reason as separate evidence. Independently establish that preparation,
+   A cancelled callback can serve as the rehearsal only through a protected callback witness.
+   For a same-caller witness, record the replaced pending C attempt on F, its observed
+   registration and ordinal. For the same-caller callback witness, review the exact F listener
+   attempt and job, actual pending admission and a provider-owned same-group replacement reason
+   as separate evidence.
+   Independently establish that preparation,
    retries, labels and ref writes were physically denied for every payload and credential over
    the covered interval. Bind separate scheduled C/1 executions on F before and after the
    cancellation. Bind each execution to its numeric job and exact successful attempt.
@@ -108,6 +119,31 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    the replacement unqualified. Keep the upstream run, replacing request and other effects
    unresolved unless separately proved.
 
+   The proposed `historical-pending-replacement-v1` witness keeps those timing and custody
+   checks. It adds four fields to the v2 callback witness. `replacement` binds the exact
+   cancelled attempt and its terminal evidence to the protected bridge row. `source_chain`
+   binds the independently reviewed signed first-parent source chain ending at inactive F.
+   For each source, verify the caller, reader, reusable workflow, actions, runtime, credential
+   scope and denial of preparation, retry, label and ref effects. `scope` binds the witness
+   to the exact protected repository, topic, listener, caller, reader and epoch opening.
+   `scheduled_publisher` binds the exact successful F schedule in the live writer census.
+
+   Authenticate the earlier successful schedule and cancelled callback against their exact
+   independently reviewed caller and reader entries in the bridge. Then authenticate a fresh
+   successful scheduled C/1 on signed inactive F as the first live writer.
+   Require earlier execution and completion before pending admission, and replacement
+   before both the terminal read and later execution. Review terminal evidence before
+   checkpoint review and protected adoption. The later schedule can publish the checkpoint.
+   Otherwise verify a separate successful F checkpoint and the order of both publications.
+   Bind the exact job, state time and original archive. On cold restore, verify the
+   captured `publisher_digest` against the authenticated checkpoint attempt and publisher
+   metadata, with agreement between the latest and exact attempt reads. Warm reuse requires
+   the same authenticated observation root in a verified continuing checkpoint. Carry
+   every bridge row and inherited restriction from the held anchor. Keep the 600-row
+   bridge, 16-source and 131,072-byte record ceilings. Use the existing runtime request
+   budget and measure the actual record and cold reads.
+   Leave the rollout inactive if the proof does not fit.
+
    In the numeric job log of a completed F schedule, find
    `Dependency eligibility preactivation bypass visibility:` followed by one JSON object.
    The service emits it after saving state and sending normal status updates.
@@ -116,8 +152,9 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    `status: "visible"` for both organization ruleset 17023551 and repository ruleset 26438060.
    Each visible entry includes `actor_count` and `actors_sha256` for the validated actor
    projection. The statuses `omitted`, `unavailable` and `not-read`, an unstable rules
-   bracket, or a missing log line leave visibility unqualified. This observation supplies
-   no retry authority and does not replace the live protection reads.
+   bracket, or a missing log line leave retained visibility unqualified. Ordinary effects
+   still require actual effective rules and Required CI. The diagnostic supplies no retry
+   authority and does not replace the live protection reads.
 
 4. **Capture and review a successful pre-root observation.** On F, verify a genuinely completed
    publisher and record its exact run, ordinal, caller, reader and raw archive digest. Carry the
@@ -134,7 +171,7 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    still leave a retry over budget or past expiry. Recovery neither refunds a charge nor
    refreshes or extends any approved window.
 
-5. **Admit the protected records together in a separate activation PR.** The signed activation B
+5. **Admit ordinary authority in a separate protected activation PR.** The signed activation B
    is F's direct first-parent successor, with unchanged listener and admission pins.
    First fix `automation/data/retry-prefix-epoch.json` and copy its complete contents into
    `epoch` in `automation/data/retry-native-policy.json`. The policy binds F and the observed
@@ -145,22 +182,31 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    these records together on B. Their contents need neither B's own SHA nor a future ordinal.
    Keep the exact observation root within the protected writer interval.
 
-   The retained policy in `.github/dependency-native-retained-policy.json` binds the same
-   approval and the separate bypass and Required CI proof before the opening. Both routes
-   verify the common effective rules and Required CI. Every retained stage also checks the
-   retained protection.
+   Leave `.github/dependency-native-retained-policy.json` absent. C checks the exact signed
+   caller through authenticated observation proof or signed inventory before it probes
+   retained work or follows a locator. Preparation independently checks its signed source
+   for the regular active policy and requires the authenticated C caller SHA to equal the
+   preparation caller SHA before recording a retained debit. A moved-base original
+   without retained authority remains fenced. For the optional same-epoch admission, approve
+   and commit the exact intended policy bytes as the regular
+   `.github/dependency-native-retained-policy.staged.json` on B. The file is absent on F
+   and remains fixed from B onward.
 
-   The dedicated Cargo supplier must be in place by activation and before the first genuine
-   opening. Preserve open mixed PR #362. The approved interval pins `.github/renovate.json`.
+   Keep the supplier dormant while #362 can overlap and preserve existing npm maintenance.
+   Verify its terminal disposition, whether a protected merge or a separately authorized
+   retirement. Independently rule out overlapping Cargo work and outstanding old-topic
+   operations that could reach the new opening. Closure alone gives no such proof.
+   Any action on #362 requires separate authorization. Enable the dedicated supplier on B
+   only after those checks. The approved interval pins `.github/renovate.json`.
    Authenticate the new PR identity, actual CI opening marker and original reader, exact graph
    and complete PR/source and queue history. A missing or ambiguous opening marker leaves the
    original ineligible. A branch spelling alone cannot establish a fresh opening.
 
-6. **Qualify the complete path in the hosted service.** Confirm the real token's access to
+6. **Qualify ordinary retry in the hosted service.** Confirm the real token's access to
    the plan log, provider attempt and Check metadata, full PR and queue history, exact returned
-   preparation run and immutable archive. Require effective rules and visible applicable bypass
-   information for retained originals. Reserve a cold visit before dispatch, including all
-   archive redirects, polling, prefix preflight, initial and final proof and the one send.
+   preparation run and immutable archive. Verify effective rules and Required CI. Reserve a
+   cold visit before dispatch, including all archive redirects, polling, prefix preflight,
+   initial and final proof and the one send.
    Preflight consumes paid reads on the same live C client and refuses overlapping spend or
    exhausted capacity before dispatch. The native
    listener uses the existing 500-request, 480-second visit envelope with 32 requests and
@@ -171,6 +217,30 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    under the immutable successful-preparation requirement. An uncertain dispatch cannot be
    repeated. A committed debit stays spent after a listener interruption, including after
    successful preparation.
+
+7. **Admit retained recovery only if separately qualified.** On one later protected,
+   signed commit G on B's first-parent line, add a regular active policy at
+   `.github/dependency-native-retained-policy.json`. Its Git object must match the staged
+   file exactly. Keep all other protected controls and the staged file fixed. Unstaged
+   histories keep exact equality. Require the same approval, live epoch, preparation
+   prefix, observation root and writer history. Account for in-flight work and old spend.
+   Reject wrong modes, removal, replacement, rollback, ambiguous ancestry and a second
+   transition.
+
+   Verify G's exact protected PR landing through its commit-to-PR association and exact
+   merged PR record. Charge two extra GETs on each staged retained acquisition and final
+   reproof, in addition to the signed ancestry reads. The existing cold retained authority
+   ceiling stays 67 requests. The final reproof must confirm G and its landing time again.
+   Require the landing within the live epoch and strictly before the original opens.
+   Require separately approved retained controls and actual applicable bypass visibility
+   before the opening. Each retained stage checks that protection. Keep retained dormant if
+   the evidence, remaining time or priced capacity cannot support it.
+
+   The staged send can reuse startup tree and blob identities within that scheduled visit
+   for dispatch and authorization. Both phases still recheck local source and read live
+   protected main. The source proof closes at the authorization source check or on earlier
+   exit. The final retained reproof still reads the source tree, G's landing and all live
+   route evidence.
 
 Bounded startup restores reviewed observations within the existing request and time reserves.
 It preserves ages, gaps, pending writers and known spend. The writer census and complete
@@ -200,9 +270,11 @@ general recovery fence still applies. An accepted request leaves CI and queue re
 verified separately.
 
 Record unattended ordinary receipt reuse after intervening visits and a genuine ordinary retry
-after the age hold. Qualify moved-base recovery separately using a completed earlier retained
-preparation and an exact historical receipt for the original reader. If that visible receipt
-is missing, expired or unverifiable, leave the original fenced without an automatic refresh.
+after the age hold. Qualify moved-base recovery separately after G using a completed earlier
+retained preparation and an exact historical receipt for the original reader. The earlier
+retained preparation, eligibility receipt and debit-recording preparation each have their
+own proof. If that visible receipt is missing, expired or unverifiable, leave the original
+fenced without an automatic refresh.
 Keep the exact original merge and independently confirm current main. A lagging retained PR base
 must agree across the authenticated PR reads and lie on the protected first-parent interval.
 In both cases record the separate protected queue result against current main. Preserve known
