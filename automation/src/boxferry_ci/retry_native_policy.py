@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from . import eligibility as core
+from . import recovery
 from . import retry_native_lineage as lineage
 from . import retry_subject as subject
 from .recovery import _NATIVE_OBSERVATION_PATH, unique_object
@@ -110,16 +111,20 @@ _MAX_PREACTIVATION_BRIDGE_SOURCES = 16
 _PREACTIVATION_DENY = "preparation-rerun-label-ref-outbound-denied"
 _CALLBACK_GROUP = "dependency-eligibility-strukturpiloten/boxferry"
 _CALLBACK_KIND = "same-group-pending-replacement-v2"
+_HISTORICAL_CALLBACK_KIND = "historical-pending-replacement-v1"
 # P is already paid by read_native_policy. Price the remaining signed
 # revisions including the pre-activation parent, plus a live main ref read.
 WRITER_SOURCE_REQUESTS = 2 * MAX_WRITER_BASES + 1
 _APPROVAL_PATH = "automation/data/retry-native-approval.json"
 _EPOCH_PATH = "automation/data/retry-prefix-epoch.json"
+_RETAINED_POLICY_PATH = ".github/dependency-native-retained-policy.json"
+_STAGED_RETAINED_POLICY_PATH = ".github/dependency-native-retained-policy.staged.json"
 _WRITER_ROOTS = frozenset({_APPROVAL_PATH, _EPOCH_PATH})
 _WRITER_CONTROLS = _WRITER_ROOTS | {
     _NATIVE_OBSERVATION_PATH,
     PATH,
-    ".github/dependency-native-retained-policy.json",
+    _RETAINED_POLICY_PATH,
+    _STAGED_RETAINED_POLICY_PATH,
     ".github/renovate.json",
     ".github/dependency-eligibility-cutover.json",
     ".github/dependency-retry-accounting.json",
@@ -236,6 +241,7 @@ class _PendingReplacement:
     terminal_evidence_through: datetime
     after: _ScheduledExecution
     checkpoint: str
+    scheduled_publisher: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -932,11 +938,15 @@ def _preactivation(
     )
     _hash(row["denial_evidence"])
     slots, runs, same_second = _preactivation_bridge(row["bridge"], bridge_count, run, created)
-    callback = (
-        _callback_replacement(row, first, caller, reader, starts, runs)
-        if "callback" in row
-        else None
-    )
+    witness = row.get("callback")
+    if type(witness) is dict and witness.get("kind") == _HISTORICAL_CALLBACK_KIND:
+        callback = _historical_callback(row, consumer, caller, reader, starts)
+    else:
+        callback = (
+            _callback_replacement(row, first, caller, reader, starts, runs)
+            if "callback" in row
+            else None
+        )
     return _Preactivation(
         created, run, _hash(row["attempt_digest"]), slots, runs, same_second, _digest(row), callback
     )
@@ -1012,6 +1022,208 @@ def _callback_replacement(
     )
 
 
+def _historical_sources(
+    value: object,
+    bridge: dict[str, Any],
+    caller: str,
+    reader: str,
+    caller_blob: str,
+    denial_evidence: str,
+) -> None:
+    # Each source decision is independently reviewed under exact record approval.
+    # An object ID alone proves neither signature nor confinement.
+    _require(
+        type(value) is list and 0 < len(value) <= _MAX_PREACTIVATION_BRIDGE_SOURCES,
+        "historical callback lacks a bounded reviewed source chain",
+    )
+    assert isinstance(value, list)
+    chain: dict[str, tuple[int, str, str]] = {}
+    parent = None
+    for position, item in enumerate(value):
+        source = _object(
+            item, "caller parent tree caller_blob reader reader_tree verification denial_evidence"
+        )
+        sha = _hash(source["caller"], 40)
+        previous = _hash(source["parent"], 40)
+        _require(
+            sha != previous and sha not in chain and (parent is None or previous == parent),
+            "historical callback source chain has a missing or repeated first parent",
+        )
+        for field in ("tree", "caller_blob", "reader_tree"):
+            _hash(source[field], 40)
+        _hash(source["verification"])
+        chain[sha] = (position, _hash(source["reader"], 40), _hash(source["denial_evidence"]))
+        parent = sha
+    _require(
+        value[0]["parent"] not in chain
+        and (parent, value[-1]["reader"], value[-1]["caller_blob"], value[-1]["denial_evidence"])
+        == (caller, reader, caller_blob, denial_evidence),
+        "historical callback source chain does not end at the exact inactive caller",
+    )
+    positions = []
+    for source in bridge["sources"]:
+        audited = chain.get(source["caller"])
+        _require(
+            audited is not None and audited[1:] == (source["reader"], source["denial_evidence"]),
+            "historical callback bridge source lacks the exact independent source review",
+        )
+        assert audited is not None
+        positions.append(audited[0])
+    rows = [positions[row[1]] for row in bridge["rows"]]
+    _require(
+        rows[0] == 0 and rows == sorted(rows),
+        "historical callback bridge writer source rolled back or omits its starting source",
+    )
+
+
+def _historical_attempt(
+    value: object, edge: list[Any], ordinal: int, caller: str, reader: str
+) -> tuple[datetime, datetime]:
+    row = _object(
+        value,
+        "ordinal run suite actor triggering_actor pulls created_at updated_at terminal_evidence",
+    )
+    created, updated = (_callback_time(row[name]) for name in ("created_at", "updated_at"))
+    _hash(row["terminal_evidence"])
+    pulls = row["pulls"]
+    _require(
+        type(pulls) is list and len(pulls) <= MAX_LIST,
+        "historical cancelled callback PR associations are not exact and bounded",
+    )
+    assert isinstance(pulls, list)
+    numbers = [_positive(pr) for pr in pulls]
+    _require(
+        numbers == sorted(set(numbers)), "historical cancelled callback PR associations repeated"
+    )
+    identity = {
+        "id": _positive(row["run"]),
+        "run_number": _positive(row["ordinal"]),
+        "run_attempt": 1,
+        "check_suite_id": _positive(row["suite"]),
+        "path": core.WORKFLOW_PATH,
+        "head_sha": caller,
+        "event": "workflow_run",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    digest = recovery.rehearsal_digest(
+        identity, reader, [_positive(row["actor"]), _positive(row["triggering_actor"])], numbers
+    )
+    _require(
+        identity["run_number"] == ordinal
+        and created <= updated
+        and (identity["id"], "workflow_run", row["created_at"], digest)
+        == (edge[0], edge[2], edge[3], edge[4]),
+        "historical cancelled attempt disagrees with the exact protected bridge row",
+    )
+    return created, updated
+
+
+def _historical_callback(
+    anchor: dict[str, Any], consumer: dict[str, Any], caller: str, reader: str, starts: datetime
+) -> _PendingReplacement:
+    row = _object(
+        anchor["callback"],
+        "kind group job pending_at replaced_at terminal_read_at pending_evidence "
+        "replacement_evidence before after checkpoint replacement source_chain "
+        "scope scheduled_publisher",
+    )
+    _require(row["group"] == _CALLBACK_GROUP, "unknown historical callback concurrency group")
+    cancel_job = _positive(row["job"])
+    for field in ("pending_evidence", "replacement_evidence"):
+        _hash(row[field])
+    bridge = _object(anchor["bridge"], "sources manifest_sha256 rows")
+    _require(len(bridge["rows"]) >= 2, "historical callback bridge lacks both witness roles")
+    _historical_sources(
+        row["source_chain"], bridge, caller, reader, consumer["blob"], anchor["denial_evidence"]
+    )
+    _require(
+        _hash(row["scope"])
+        == _digest(
+            (
+                _HISTORICAL_CALLBACK_KIND,
+                REPO_ID,
+                TOPIC,
+                C,
+                core.WORKFLOW_PATH,
+                caller,
+                reader,
+                consumer,
+                _utc_key(starts),
+                {key: value for key, value in anchor.items() if key != "callback"},
+                {key: value for key, value in row.items() if key != "scope"},
+            )
+        ),
+        "historical callback witness is outside its exact protected scope",
+    )
+    require_ord = "historical callback lacks ordered earlier schedule and cancelled bridge rows"
+    lower = _PREACTIVATION_CHECKPOINT_ORDINAL + 1
+    before_ordinal = _positive(
+        _object(
+            row["before"],
+            (
+                "run ordinal job suite actor triggering_actor created_at executed_at completed_at "
+                "terminal_read_at evidence"
+            ),
+        )["ordinal"]
+    )
+    cancelled_ordinal = _positive(
+        _object(
+            row["replacement"],
+            (
+                "ordinal run suite actor triggering_actor pulls created_at updated_at "
+                "terminal_evidence"
+            ),
+        )["ordinal"]
+    )
+    first = _positive(consumer["first_ordinal"])
+    _require(lower <= before_ordinal < cancelled_ordinal < first, require_ord)
+    prior = bridge["rows"][before_ordinal - lower]
+    cancelled = bridge["rows"][cancelled_ordinal - lower]
+    prior_source, cancel_source = (bridge["sources"][edge[1]] for edge in (prior, cancelled))
+    before = _scheduled_execution(row["before"], prior_source["caller"], prior_source["reader"])
+    _require(
+        (prior[0], prior[2], prior[3], prior[4])
+        == (before.run, "schedule", _utc_key(before.created_at), before.attempt_digest),
+        "historical callback prior schedule disagrees with its exact protected bridge row",
+    )
+    created, updated = _historical_attempt(
+        row["replacement"],
+        cancelled,
+        cancelled_ordinal,
+        cancel_source["caller"],
+        cancel_source["reader"],
+    )
+    after = _scheduled_execution(row["after"], caller, reader)
+    _require(
+        (after.run, after.ordinal, _utc_key(after.created_at), after.attempt_digest)
+        == (anchor["run"], first, anchor["created_at"], anchor["attempt_digest"])
+        and len({cancel_job, before.job, after.job}) == 3,
+        "historical callback later schedule is not the distinct exact live anchor",
+    )
+    pending, replaced, terminal = (
+        _callback_time(row[name]) for name in ("pending_at", "replaced_at", "terminal_read_at")
+    )
+    _require(
+        created <= pending < replaced < terminal < starts
+        and pending <= updated <= terminal
+        and before.completed_at < pending
+        and replaced < after.executed_at
+        and max(before.read_at, after.read_at) < starts,
+        "historical callback observations are out of order or outside the terminal bounds",
+    )
+    return _PendingReplacement(
+        pending,
+        terminal,
+        max(terminal, before.read_at, after.read_at),
+        after,
+        _hash(row["checkpoint"]),
+        _hash(row["scheduled_publisher"]),
+    )
+
+
 def _callback_time(value: object) -> datetime:
     instant = _time(value)
     _require(_utc_key(instant) == value, "noncanonical callback witness timestamp")
@@ -1048,7 +1260,7 @@ def _scheduled_execution(value: object, caller: str, reader: str) -> _ScheduledE
         "created_at": row["created_at"],
         "updated_at": row["completed_at"],
     }
-    digest = _rehearsal_digest(
+    digest = recovery.rehearsal_digest(
         identity, reader, [_positive(row["actor"]), _positive(row["triggering_actor"])], []
     )
     return _ScheduledExecution(run, ordinal, job, created, executed, completed, terminal, digest)
@@ -1625,6 +1837,7 @@ def _writer_sources(
     expected_depth: int | None,
     *,
     observation_blob: str | None = None,
+    attest_retained_transition: Callable[[str], None] | None = None,
 ) -> tuple[tuple[str, ...], str]:
     from .admission import MANIFEST_PATH
 
@@ -1672,6 +1885,13 @@ def _writer_sources(
         return _writer_revision(sha, commit, api.get(f"git/trees/{tree_sha}?recursive=1"))
 
     parent = policy.opening.route_baseline
+    expected_controls = dict(source.controls)
+    staged_retained = expected_controls.get(_STAGED_RETAINED_POLICY_PATH)
+    original_retained = (
+        expected_controls.pop(_RETAINED_POLICY_PATH, None) if staged_retained is not None else None
+    )
+    saw_dormant = False
+    promotion = None
     seen = []
     sha = graph_bases[-1]
     # The policy pins the pre-activation parent. The next actual signed
@@ -1686,18 +1906,41 @@ def _writer_sources(
             sha != parent and sha not in seen, "writer source crossed or repeated its activation"
         )
         row = read(sha)
+        controls = dict(row.controls)
+        retained = None
+        if staged_retained is not None:
+            retained = controls.pop(_RETAINED_POLICY_PATH, None)
+            _require(
+                retained is None or (retained == staged_retained and not saw_dormant),
+                "retained writer leaf differs from its stage or was removed",
+            )
+            _require(
+                sha != graph_bases[-1] or retained == original_retained,
+                "original graph crosses the retained writer transition",
+            )
+            # The walk runs newest to oldest. Once dormant, it must stay dormant
+            # until B. A removal followed by a re-addition also fails this check.
+            saw_dormant = saw_dormant or retained is None
+            if retained is not None:
+                promotion = sha
         _require(
-            row.controls == source.controls,
+            controls == expected_controls,
             "protected writer controls changed at an intermediate revision",
         )
         seen.append(sha)
         if row.parent == parent:
             previous = read(parent)
+            previous_controls = dict(previous.controls)
             _require(
-                (_WRITER_ROOTS | {_NATIVE_OBSERVATION_PATH}).isdisjoint(dict(previous.controls)),
+                (
+                    _WRITER_ROOTS | {_NATIVE_OBSERVATION_PATH, _STAGED_RETAINED_POLICY_PATH}
+                ).isdisjoint(previous_controls),
                 "writer baseline already had a protected activation root",
             )
-            previous_controls = dict(previous.controls)
+            _require(
+                retained is None,
+                "staged activation must begin with the retained writer leaf absent",
+            )
             active_controls = dict(source.controls)
             _require(
                 previous_controls.get(core.WORKFLOW_PATH) == active_controls[core.WORKFLOW_PATH]
@@ -1713,67 +1956,25 @@ def _writer_sources(
                 source.sha in ordered and ordered[ordered.index(source.sha) :] == graph_bases,
                 "original graph is outside the exact protected writer lineage",
             )
+            if promotion is not None and attest_retained_transition is not None:
+                attest_retained_transition(promotion)
             return ordered, _digest((parent, previous.controls, sha, row.controls))
         sha = row.parent
     raise Refused("protected writer ancestry exceeds the exact interval bound")
 
 
 def _rehearsal_attempt(row: dict[str, Any], api: core.GitHub, reader: str) -> str:
-    from .admission_job import check_receipt_publisher_origin
-
     try:
-        check_receipt_publisher_origin(api, row)
-    except core.EligibilityError as error:
-        raise Refused("preactivation writer lacks the exact publisher registration") from error
-    refs = row.get("referenced_workflows")
-    _require(
-        row["run_attempt"] == 1
-        and type(refs) is list
-        and len(refs) == 1
-        and core.service_revision(row) == reader
-        and row.get("status") == "completed"
-        and row.get("conclusion") in ("success", "failure", "cancelled", "skipped")
-        and _time(row.get("created_at")) <= _time(row.get("updated_at")),
-        "preactivation writer does not match the closed rehearsal source",
-    )
-    pulls = row.get("pull_requests")
-    _require(
-        type(pulls) is list
-        and all(type(pr) is dict and subject._id(pr.get("number")) for pr in pulls)
-        and len({pr["number"] for pr in pulls}) == len(pulls),
-        "preactivation writer PR associations are missing or ambiguous",
-    )
-    assert isinstance(pulls, list)
-    actors = []
-    for field in ("actor", "triggering_actor"):
-        actor = row.get(field)
-        _require(type(actor) is dict, "preactivation writer actor is unknown")
-        assert isinstance(actor, dict)
-        actors.append(_positive(actor.get("id")))
-    return _rehearsal_digest(row, reader, actors, sorted(pr["number"] for pr in pulls))
+        return recovery.rehearsal_attempt(row, api, reader)
+    except recovery.RecoveryRefused as error:
+        raise Refused(str(error)) from error
 
 
-def _rehearsal_digest(row: dict[str, Any], reader: str, actors: list[int], pulls: list[int]) -> str:
-    return _digest(
-        (
-            REPO_ID,
-            C,
-            row["id"],
-            row["run_number"],
-            row["run_attempt"],
-            row["check_suite_id"],
-            row["path"],
-            row["head_sha"],
-            reader,
-            row["event"],
-            row["status"],
-            row["conclusion"],
-            row["created_at"],
-            row["updated_at"],
-            actors,
-            pulls,
-        )
-    )
+def _checkpoint_publisher(row: dict[str, Any], api: core.GitHub, reader: str) -> tuple[str, str]:
+    try:
+        return recovery.checkpoint_publisher(row, api, reader)
+    except recovery.RecoveryRefused as error:
+        raise Refused(str(error)) from error
 
 
 def _writers(
@@ -1820,7 +2021,9 @@ def _writers(
     )
     anchor = live[0]
     callback = preactivation.callback
-    event = "schedule" if callback is None else "workflow_run"
+    historical = callback is not None and callback.scheduled_publisher is not None
+    event = "workflow_run" if callback is not None and not historical else "schedule"
+    conclusion = "success" if historical else "cancelled"
     _require(
         (
             anchor["id"],
@@ -1829,14 +2032,17 @@ def _writers(
             anchor.get("event"),
             anchor.get("conclusion"),
         )
-        == (preactivation.run, created, policy.opening.route_baseline, event, "cancelled")
-        and (callback is not None or anchor.get("pull_requests") == [])
+        == (preactivation.run, created, policy.opening.route_baseline, event, conclusion)
+        and (event == "workflow_run" or anchor.get("pull_requests") == [])
         and _rehearsal_attempt(anchor, api, policy.opening.reader) == preactivation.attempt_digest,
-        "writer interval lacks the exact cancelled rehearsal attempt",
+        "writer interval lacks the exact historical scheduled anchor"
+        if historical
+        else "writer interval lacks the exact cancelled rehearsal attempt",
     )
     if callback is not None:
         _require(
-            callback.pending_at <= _time(anchor.get("updated_at")) <= callback.terminal_read_at,
+            historical
+            or callback.pending_at <= _time(anchor.get("updated_at")) <= callback.terminal_read_at,
             "cancelled callback attempt contradicts the reviewed replacement window",
         )
         _callback_successors(api, policy, callback, live, checkpoint)
@@ -1866,9 +2072,32 @@ def _callback_successors(
         "cancelled callback does not bind the authenticated observation checkpoint",
     )
     assert checkpoint is not None
-    for run, ordinal, digest, role in (
-        (callback.after.run, callback.after.ordinal, callback.after.attempt_digest, "schedule"),
-        (checkpoint.run, checkpoint.ordinal, checkpoint.attempt_digest, "checkpoint"),
+    if callback.scheduled_publisher is not None:
+        _require(
+            checkpoint.publisher_digest is not None
+            and (callback.after.ordinal == checkpoint.ordinal)
+            == (callback.after.run == checkpoint.run)
+            and (
+                callback.after.run != checkpoint.run
+                or callback.after.created_at <= checkpoint.observed_at
+            ),
+            "historical callback lacks the committed exact restored publisher",
+        )
+    for run, ordinal, digest, publisher, role in (
+        (
+            callback.after.run,
+            callback.after.ordinal,
+            callback.after.attempt_digest,
+            callback.scheduled_publisher,
+            "schedule",
+        ),
+        (
+            checkpoint.run,
+            checkpoint.ordinal,
+            checkpoint.attempt_digest,
+            checkpoint.publisher_digest if callback.scheduled_publisher is not None else None,
+            "checkpoint",
+        ),
     ):
         index = ordinal - policy.listener_first_ordinal
         _require(0 <= index < len(live), "cancelled callback lacks a later rehearsal witness")
@@ -1880,6 +2109,15 @@ def _callback_successors(
             and _rehearsal_attempt(row, api, policy.opening.reader) == digest,
             "cancelled callback later rehearsal witness disagrees with the writer census",
         )
+        if publisher is not None:
+            _require(
+                _checkpoint_publisher(row, api, policy.opening.reader) == (digest, publisher)
+                and (
+                    role != "schedule"
+                    or _callback_time(row["run_started_at"]) <= callback.after.executed_at
+                ),
+                "historical callback live publisher disagrees with reviewed and restored metadata",
+            )
         if role == "checkpoint":
             _require(
                 _time(row["created_at"])
@@ -1946,6 +2184,7 @@ def read_provider_history(
     paid_writer_revisions: tuple[tuple[dict[str, Any], dict[str, Any]], ...] = (),
     expected_writer_depth: int | None = None,
     attest_writer_depth: Callable[[int], None] | None = None,
+    attest_retained_adoption: Callable[[tuple[str, datetime]], None] | None = None,
     topic_checkpoint: dict[str, Any] | None = None,
     retained_pr_base: str | None = None,
     observation_blob: str | None = None,
@@ -2032,6 +2271,7 @@ def read_provider_history(
             attempt_digest(by_source[0]) == original_attempt_digest,
             "source-wide original identity differs from the paid exact attempt",
         )
+    transitions: list[str] = []
     writer_bases, activation = _writer_sources(
         api,
         policy,
@@ -2039,7 +2279,23 @@ def read_provider_history(
         paid_writer_revisions,
         expected_writer_depth,
         observation_blob=observation_blob,
+        attest_retained_transition=transitions.append,
     )
+    retained_binding = ()
+    if retained_pr_base is not None and transitions:
+        from .recovery import _observation_merge_time
+
+        (promotion,) = transitions
+        api.check_scheduled_work(reserve_requests=1)
+        adopted_at = _observation_merge_time(api, promotion)
+        _require(
+            adopted_at < opening.opened_at,
+            "retained writer transition did not land before the original opening",
+        )
+        _require(attest_retained_adoption is not None, "retained adoption has no proof consumer")
+        assert attest_retained_adoption is not None
+        attest_retained_adoption((promotion, adopted_at))
+        retained_binding = (("retained-adoption", promotion, _utc_key(adopted_at)),)
     position = {sha: index for index, sha in enumerate(writer_bases)}
     rehearsal = policy.opening.route_baseline
     position[rehearsal] = -1
@@ -2196,6 +2452,7 @@ def read_provider_history(
             activation,
             preactivation.commitment,
             topic_lineage,
+            *retained_binding,
             *retained_base_frame,
             [_restriction_binding(row) for row in policy.restrictions],
             sorted(excluded),

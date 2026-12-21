@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     from .dependency_snapshots import HistoricalSnapshotCache
     from .fresh_binding import Binding
     from .operational import SnapshotCache
-    from .recovery import ServiceContext
+    from .recovery import NativeSourceProof, ServiceContext
     from .retained_quote import ColdProof
     from .retry_accounting import Binding as RetryBinding
     from .scoped_retry import ScopedRetry
@@ -155,7 +155,7 @@ _SCHEDULED_OPEN_PR_QUERY = (
     "repository(owner:$owner,name:$name){nameWithOwner "
     "pullRequests(first:$first,after:$after,states:[OPEN],"
     "orderBy:{field:CREATED_AT,direction:ASC}){"
-    "totalCount edges{cursor node{number state headRefOid repository{nameWithOwner}}} "
+    "totalCount edges{cursor node{number state headRefOid headRefName repository{nameWithOwner}}} "
     "pageInfo{hasNextPage endCursor}}}}"
 )
 
@@ -2378,6 +2378,7 @@ class GitHub:
         implementation: str,
         deadline: float,
         reserve_requests: int,
+        source_proof: NativeSourceProof | None = None,
     ) -> int:
         """Start the fixed preparation workflow once for an already qualified visit.
 
@@ -2410,12 +2411,15 @@ class GitHub:
             if self._retry_preparation_attempted:
                 raise EligibilityError("retry preparation was already attempted by this visit")
             self._retry_preparation_attempted = True
-        own_requests = RETRY_PREFIX_SOURCE_REQUESTS + 1
+        own_requests = (RETRY_PREFIX_SOURCE_REQUESTS if source_proof is None else 1) + 1
         ceiling = min(self.request_limit, work.request_limit - RECEIPT_SERVICE_REQUESTS)
         if work.deferred or self.requests + own_requests + reserve_requests > ceiling:
             raise ScheduledBudgetDeferred()
         with self.proof_window(min(deadline, work.deadline - RECEIPT_SERVICE_SECONDS)):
-            retry_prefix_reader_closure(self, implementation, caller)
+            if source_proof is None:
+                retry_prefix_reader_closure(self, implementation, caller)
+            else:
+                retry_prefix_reader_closure(self, implementation, caller, source_proof=source_proof)
             result = self._request(
                 "POST",
                 _RETRY_PREPARATION_PATH,
@@ -4418,7 +4422,22 @@ def scheduled_pr_page(
             raise ScheduledPageIncomplete(
                 "open PR page contains contradictory PR metadata or ordering"
             )
-        result.append((cursor, {"number": number, "head": {"sha": source}}))
+        head = {"sha": source}
+        ref_name = node.get("headRefName")
+        # Only a clearly valid branch spelling can exclude an optional probe.
+        if (
+            isinstance(ref_name, str)
+            and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,1023}", ref_name)
+            and ref_name != "HEAD"
+            and ".." not in ref_name
+            and not ref_name.endswith(".")
+            and all(
+                part and not part.startswith(".") and not part.endswith(".lock")
+                for part in ref_name.split("/")
+            )
+        ):
+            head["ref"] = ref_name
+        result.append((cursor, {"number": number, "head": head}))
         seen.add(cursor)
         last_number = number
     if info["endCursor"] != (result[-1][0] if result else None):
@@ -6049,6 +6068,7 @@ def _service_after_identity(
         RecoveryRefusedAfterObservation,
         assert_observation_carry,
         native_observation_context,
+        native_observation_proof,
         probe_retained,
         recover,
         recover_retained,
@@ -6538,6 +6558,7 @@ def _service_after_identity(
     native_publication = None
     native_publication_work: ScheduledWork | None = None
     retained_next = False
+    retained_enrolled: bool | None = None
 
     def native_caller() -> str | None:
         nonlocal native_epoch, native_epoch_loaded, native_epoch_failed
@@ -6557,6 +6578,33 @@ def _service_after_identity(
                 api.check_deadline()
                 errors.append(f"Native retry activation lookup unavailable: {error}")
         return native_epoch
+
+    def native_retained_enrolled() -> bool:
+        nonlocal retained_enrolled
+        if retained_enrolled is not None:
+            return retained_enrolled
+        retained_enrolled = False
+        from .recovery import signed_caller_inventory
+        from .retry_accounting import Refused
+        from .retry_routes import scoped_proof_window
+
+        try:
+            caller = revision(current_run.get("head_sha"))
+            observation = native_observation_proof(api, effect_context, caller, implementation)
+            if observation is not None:
+                retained_enrolled = observation.retained_policy_present
+            elif native_caller() is not None:
+                # Rootless visits still need a signed tree. Share that immutable
+                # inventory with the initial epoch loader in this invocation.
+                with scoped_proof_window(api, api.deadline):
+                    inventory = signed_caller_inventory(api, caller)
+                    effect_context.native_caller_inventory = inventory
+                    retained_enrolled = inventory.retained_policy_present
+        except (EligibilityError, RecoveryRefused, Refused) as error:
+            api.check_scheduled_work()
+            api.check_deadline()
+            errors.append(f"Native retained enrollment lookup unavailable: {error}")
+        return retained_enrolled
 
     def record_native_spend(binding: RetryBinding) -> None:
         from .recovery import ordinary_subject
@@ -6941,6 +6989,7 @@ def _service_after_identity(
                     event_name != "schedule"
                     or api._retry_preparation_attempted
                     or native_publication is not None
+                    or not native_retained_enrolled()
                     or (caller := native_caller()) is None
                 ):
                     return True
@@ -7049,7 +7098,14 @@ def _service_after_identity(
                 if fresh is not None:
                     evaluate_fresh(fresh)
                     return
-                if probe_retained(api, number, default_branch, source_head=pr["head"]["sha"]):
+                # The discovery ref can exclude unrelated PRs. Retained proof
+                # still authenticates the real, current REST and GraphQL views.
+                if (
+                    not native_source
+                    or (
+                        pr["head"].get("ref") in (None, native_topic) and native_retained_enrolled()
+                    )
+                ) and probe_retained(api, number, default_branch, source_head=pr["head"]["sha"]):
                     evaluate_retained(number, None)
                     return
                 proof.enter_context(_ordinary_blob_consumer(api, optimized))
@@ -7189,11 +7245,13 @@ def _service_after_identity(
             and locator["target"] == current_run.get("head_sha")
             and can_start_candidate()
         ):
+
+            def visit_retained_locator() -> None:
+                if native_retained_enrolled():
+                    evaluate_retained(locator["pr"], locator["original"])
+
             with api.scheduled_work():
-                finish_scheduled_attempt(
-                    f"PR {locator['pr']}",
-                    partial(evaluate_retained, locator["pr"], locator["original"]),
-                )
+                finish_scheduled_attempt(f"PR {locator['pr']}", visit_retained_locator)
         if native_publication is None:
             scan_ordinary_prs(queue_attempted=queue_attempted)
     else:

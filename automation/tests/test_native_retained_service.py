@@ -91,6 +91,7 @@ PRESSURE_ORIGINAL = datetime(2026, 12, 28, 12, tzinfo=UTC)
 PRESSURE_PRIOR_OPEN = datetime(2026, 12, 21, 9, tzinfo=UTC)
 PRESSURE_BEFORE_PRIOR, PRESSURE_AFTER_PRIOR = 390, 135
 EXTRA_PROTECTED_MAIN = "a6" * 20
+STAGED_LANDING, STAGED_LANDING_TREE = "ae" * 20, "af" * 20
 PRESSURE_RUN_START = 51_000_000_000
 STOCK_METADATA = dependencies.fetch_metadata
 
@@ -685,6 +686,7 @@ class RetainedServiceTests(unittest.TestCase):
             preparation_wait: ledger.Cost,
             authorize_seconds: float,
             cutoff_seconds: float,
+            source_proof: recovery.NativeSourceProof | None = None,
         ) -> None:
             trace = self.traces[self.active]
             trace["before_charge"] = api.requests
@@ -700,9 +702,11 @@ class RetainedServiceTests(unittest.TestCase):
                 + preparation_wait.requests
                 + 2 * engine._CONSUMER_READS
                 + prefix.preflight_requests(epoch)
-                + recovery.RETRY_PREFIX_SOURCE_REQUESTS
-                + getattr(
-                    recovery, "NATIVE_FINAL_SOURCE_REQUESTS", recovery.RETRY_PREFIX_SOURCE_REQUESTS
+                + (
+                    2
+                    if source_proof is not None
+                    else recovery.RETRY_PREFIX_SOURCE_REQUESTS
+                    + recovery.NATIVE_FINAL_SOURCE_REQUESTS
                 )
                 + 1
                 + engine._AUTHORIZE_FIXED_READS
@@ -735,6 +739,7 @@ class RetainedServiceTests(unittest.TestCase):
                 preparation_wait=preparation_wait,
                 authorize_seconds=authorize_seconds,
                 cutoff_seconds=cutoff_seconds,
+                **({"source_proof": source_proof} if source_proof is not None else {}),
             )
 
         def dispatch_read(
@@ -745,6 +750,7 @@ class RetainedServiceTests(unittest.TestCase):
             implementation: str,
             deadline: float,
             reserve_requests: int,
+            source_proof: recovery.NativeSourceProof | None = None,
         ) -> int:
             self.traces[self.active]["dispatch_reserve"] = reserve_requests
             return dispatch(
@@ -754,6 +760,7 @@ class RetainedServiceTests(unittest.TestCase):
                 implementation=implementation,
                 deadline=deadline,
                 reserve_requests=reserve_requests,
+                **({"source_proof": source_proof} if source_proof is not None else {}),
             )
 
         self.enterContext(patch.object(core.GitHub, "__init__", init))
@@ -1514,6 +1521,59 @@ class RetainedServiceTests(unittest.TestCase):
             summary = {k: v for k, v in trace.items() if k not in {"wire", "stdout"}}
             print(json.dumps({"run": run, **summary}, sort_keys=True))
 
+    def test_ordinary_only_refuses_moved_base_without_retained_probe(self) -> None:
+        self.assertNotEqual(self.birth.base, B)
+        caller_oid = self.rows[f"git/commits/{B}"]["tree"]["sha"]
+        caller_tree = self.rows[f"git/trees/{caller_oid}?recursive=1"]["tree"]
+        (policy_row,) = (row for row in caller_tree if row["path"] == retained_policy.POLICY_PATH)
+        # A regular dormant file at the signed current caller grants no authority.
+        policy_row["path"] = ".github/dependency-native-retained-policy.staged.json"
+        self.rows[f"pulls/{self.birth.pr}"]["merge_commit_sha"] = self.birth.tested
+        relationship = f"compare/{B}...{self.birth.tested}"
+        self.rows[relationship] = {"status": "diverged"}
+
+        with patch.object(recovery, "probe_retained", wraps=recovery.probe_retained) as probe:
+            state = self.invoke(S)
+
+        probe.assert_not_called()
+        self.assertIn(("GET", relationship), self.traces[S]["wire"])
+        self.assertTrue(
+            any("merge candidate unavailable" in row for row in state["infrastructure_errors"])
+        )
+        self.assertFalse(state["scan_ordinary_next"])
+        self.assertNotIn(retained.prep.ARCHIVE_FIELD, state)
+        self.assertNotIn(self.birth.tested, state["reports"])
+        self.assertNotIn(self.birth.tested, state["reruns"])
+        self.assertEqual((self.preparations, self.effects), ([], []))
+
+    def test_missing_discovery_ref_does_not_replace_enrolled_proof(self) -> None:
+        self.assert_enrolled_with_discovery_ref(None)
+
+    def test_printable_invalid_discovery_ref_does_not_replace_enrolled_proof(self) -> None:
+        self.assert_enrolled_with_discovery_ref(" ")
+
+    def assert_enrolled_with_discovery_ref(self, ref: str | None) -> None:
+        build_page = scheduled_page_fixture
+
+        def discovery_page(
+            repository: str, data: dict[str, Any], rows: list[dict[str, Any]]
+        ) -> dict[str, Any]:
+            page = build_page(repository, data, rows)
+            for edge in page["data"]["repository"]["pullRequests"]["edges"]:
+                if ref is None:
+                    edge["node"].pop("headRefName")
+                else:
+                    edge["node"]["headRefName"] = ref
+            return page
+
+        with patch(f"{__name__}.scheduled_page_fixture", side_effect=discovery_page):
+            self.prior_charge(self.through_r())
+            state = self.invoke(W)
+
+        self.assertEqual(self.effects, [self.birth.run], state["infrastructure_errors"])
+        self.assertEqual(len(self.preparations), 2)
+        self.assertEqual(self.fixture.timeline_reads.count(W), 2)
+
     def test_scheduled_retained_successor_uses_registered_cli(self) -> None:
         anchor = json.loads(history_anchor())["recovery_frontier"]
         self.assertEqual((len(anchor["observation_gaps"]), len(anchor["pending"])), (58, 7))
@@ -1785,6 +1845,239 @@ class RetainedServiceTests(unittest.TestCase):
             state = core.decode_artifact(self.provider.archives[run + 10000])
             self.assertEqual(root, state[core.NATIVE_OBSERVATION_ROOT])
         return checkpoint_bytes, checkpoint
+
+    def stage_retained_landing(self, *, change_landing_after_debit: bool) -> list[tuple[int, str]]:
+        staged_path = policy._STAGED_RETAINED_POLICY_PATH
+        active_path = policy._RETAINED_POLICY_PATH
+        for head in (
+            TOPIC_OLD_BASE,
+            scheduler.P,
+            EXTRA_PROTECTED_MAIN,
+            B,
+        ):
+            commit = self.rows.get(f"git/commits/{head}")
+            if commit is None:
+                assert head == EXTRA_PROTECTED_MAIN
+                continue
+            for key in dict.fromkeys((head, commit["tree"]["sha"])):
+                source = self.rows.get(f"git/trees/{key}?recursive=1")
+                if source is None or any(row["path"] == staged_path for row in source["tree"]):
+                    continue
+                active = next(dict(row) for row in source["tree"] if row["path"] == active_path)
+                source["tree"].append(dict(active, path=staged_path))
+                if head == TOPIC_OLD_BASE:
+                    source["tree"] = [row for row in source["tree"] if row["path"] != active_path]
+        p = self.rows[f"git/commits/{scheduler.P}"]
+        original_parent = p["parents"]
+        assert original_parent == [{"sha": TOPIC_OLD_BASE}]
+        tree = deepcopy(self.rows[f"git/trees/{p['tree']['sha']}?recursive=1"])
+        tree["sha"] = STAGED_LANDING_TREE
+        self.rows[f"git/trees/{STAGED_LANDING_TREE}?recursive=1"] = tree
+        self.rows[f"git/commits/{STAGED_LANDING}"] = {
+            **deepcopy(p),
+            "sha": STAGED_LANDING,
+            "tree": {"sha": STAGED_LANDING_TREE},
+        }
+        p["parents"] = [{"sha": STAGED_LANDING}]
+        queue = (
+            f"actions/runs?branch=gh-readonly-queue%2Fmain%2Fpr-{TOPIC_OLD_PR}-{STAGED_LANDING}"
+            "&per_page=50"
+        )
+        old_queue = queue.replace(STAGED_LANDING, TOPIC_OLD_BASE)
+        (old_group,) = self.rows[old_queue]["workflow_runs"]
+        self.rows[queue] = {
+            "total_count": 1,
+            "workflow_runs": [
+                dict(
+                    old_group,
+                    head_branch=f"gh-readonly-queue/main/pr-{TOPIC_OLD_PR}-{STAGED_LANDING}",
+                )
+            ],
+        }
+        older = self.rows[f"pulls/{TOPIC_OLD_PR}"]
+        landed = policy._utc_key(core.utc(old_group["created_at"]) - timedelta(seconds=2))
+        summary = {
+            "number": 406,
+            "state": "closed",
+            "base": older["base"],
+            "merge_commit_sha": STAGED_LANDING,
+            "merged_at": landed,
+        }
+
+        # These are the only additional provider responses. The clock wrapper
+        # removes the datetime subclass returned by the registered fixture clock.
+        base_open = self.provider.open
+        seen: list[tuple[int, str]] = []
+
+        def routed(request: Request, timeout: float) -> BytesIO:
+            if request.full_url == f"{scheduler.REST}/{queue}":
+                self.traces[self.active]["wire"].append(("GET", queue))
+                return scheduler.DispatchReply(scheduler.encode(self.rows[queue]))
+            visible = summary
+            if change_landing_after_debit and self.active == W and len(self.preparations) == 2:
+                visible = {
+                    **summary,
+                    "merged_at": policy._utc_key(core.utc(landed) - timedelta(seconds=1)),
+                }
+            if request.full_url == f"{scheduler.REST}/commits/{STAGED_LANDING}/pulls?per_page=100":
+                seen.append((self.active, "summary"))
+                return scheduler.DispatchReply(scheduler.encode([visible]))
+            if request.full_url == f"{scheduler.REST}/pulls/406":
+                seen.append((self.active, "exact"))
+                return scheduler.DispatchReply(scheduler.encode({**visible, "merged": True}))
+            return base_open(request, timeout)
+
+        self.enterContext(patch.object(self.provider, "open", side_effect=routed))
+        merge_time = recovery._observation_merge_time
+
+        def native_parsed_time(api: core.GitHub, head: str) -> datetime:
+            adopted = merge_time(api, head)
+            if head == STAGED_LANDING:
+                return datetime.fromtimestamp(adopted.timestamp(), UTC)
+            return adopted
+
+        self.enterContext(
+            patch.object(recovery, "_observation_merge_time", side_effect=native_parsed_time)
+        )
+        return seen
+
+    def run_staged_retained(
+        self, *, pressure: bool, change_landing_after_debit: bool = False
+    ) -> list[tuple[int, str]]:
+        self.prior_topic_charge()
+        if pressure:
+            self.extend_host_writer_window()
+            marker, _ = self.pin_pressure_observation()
+            self.install_full_success_window(observation_root=marker)
+        seen = self.stage_retained_landing(change_landing_after_debit=change_landing_after_debit)
+        self.through_r()
+        return seen
+
+    def assert_staged_retry(self, result: dict[str, Any], seen: list[tuple[int, str]]) -> None:
+        scope = self.traces[W]
+        self.assertEqual(self.effects, [self.birth.run])
+        self.assertEqual(len(self.preparations), 2)
+        self.assertEqual(
+            result["reruns"],
+            {
+                TOPIC_OLD_TESTED: TOPIC_OLD_RUN,
+                self.birth.tested: self.birth.run,
+            },
+        )
+        self.assertLessEqual(scope["total"], scope["quote"])
+        self.assertEqual(seen.count((W, "summary")), 2)
+        self.assertEqual(seen.count((W, "exact")), 2)
+        self.trace()
+
+    def test_host_pressure_restored_staged_at_468(self) -> None:
+        seen = self.run_staged_retained(pressure=True)
+        result = self.invoke(W)
+        self.assert_staged_retry(result, seen)
+        self.assertEqual(self.traces[W]["quote"], 468)
+        self.assertEqual(self.traces[W]["total"], 456)
+
+    def test_staged_sparse(self) -> None:
+        seen = self.run_staged_retained(pressure=False)
+        closure = recovery.native_final_reader_closure
+        authorize = prefix.authorize
+        live_source: list[tuple[core.GitHub, str, str, recovery.NativeSourceProof]] = []
+
+        def observe_closure(
+            api: core.GitHub,
+            implementation: str,
+            caller: str,
+            *,
+            source_proof: recovery.NativeSourceProof,
+        ) -> None:
+            self.assertTrue(source_proof.covers(api, implementation, caller, ()))
+            live_source.append((api, implementation, caller, source_proof))
+            closure(api, implementation, caller, source_proof=source_proof)
+
+        def observe_authorization(
+            api: core.GitHub,
+            epoch: prefix.Epoch,
+            preparation_run: int,
+            consumer: ledger.Writer,
+            route: retry_routes.RouteProof,
+            *,
+            nonce: str,
+            deadline: float,
+        ) -> prefix.Permit:
+            ((source_api, implementation, caller, proof),) = live_source
+            self.assertIs(api, source_api)
+            self.assertFalse(proof.covers(api, implementation, caller, ()))
+            return authorize(
+                api, epoch, preparation_run, consumer, route, nonce=nonce, deadline=deadline
+            )
+
+        with (
+            patch.object(recovery, "native_final_reader_closure", side_effect=observe_closure),
+            patch.object(prefix, "authorize", side_effect=observe_authorization),
+        ):
+            self.assert_staged_retry(self.invoke(W), seen)
+        self.assertEqual(self.traces[W]["quote"], 455)
+        self.assertEqual(self.traces[W]["total"], 438)
+
+    def test_host_pressure_restored_staged_one_short(self) -> None:
+        seen = self.run_staged_retained(pressure=True)
+        self.request_limit = 467 + core.RECEIPT_SERVICE_REQUESTS
+        state = self.invoke(W)
+        trace = self.traces[W]
+        self.assertEqual(trace["quote"], 468)
+        self.assertNotIn("preflight", trace)
+        self.assertEqual(self.effects, [])
+        self.assertEqual(len(self.preparations), 1)
+        self.assertEqual(state["reruns"], {TOPIC_OLD_TESTED: TOPIC_OLD_RUN})
+        self.assertTrue(any("headroom" in x for x in state["infrastructure_errors"]))
+        self.assertEqual(seen.count((W, "summary")), 1)
+        self.assertEqual(seen.count((W, "exact")), 1)
+        self.trace()
+
+    def test_host_pressure_restored_staged_landing_drift_after_debit(self) -> None:
+        seen = self.run_staged_retained(pressure=True, change_landing_after_debit=True)
+        state = self.invoke(W)
+        self.assertEqual(seen.count((W, "summary")), 2)
+        self.assertEqual(seen.count((W, "exact")), 2)
+        self.assertTrue(
+            any(
+                "adoption differs from its priced proof" in x
+                for x in state["infrastructure_errors"]
+            )
+        )
+        self.assertEqual(self.effects, [])
+        self.assertEqual(len(self.preparations), 2)
+        self.assertTrue(self.preparations[-1]["charged"])
+        self.assertEqual(
+            state["reruns"],
+            {
+                TOPIC_OLD_TESTED: TOPIC_OLD_RUN,
+                self.birth.tested: self.birth.run,
+            },
+        )
+        self.trace()
+
+    def test_staged_source_proof_closed_before_dispatch_refuses(self) -> None:
+        self.run_staged_retained(pressure=False)
+        closure = recovery.retry_prefix_reader_closure
+
+        def close_then_verify(
+            api: core.GitHub,
+            implementation: str,
+            caller: str,
+            *,
+            source_proof: recovery.NativeSourceProof,
+        ) -> None:
+            source_proof.close()
+            closure(api, implementation, caller, source_proof=source_proof)
+
+        with patch.object(recovery, "retry_prefix_reader_closure", side_effect=close_then_verify):
+            state = self.invoke(W)
+        self.assertEqual(self.effects, [])
+        self.assertEqual(len(self.preparations), 1)
+        self.assertTrue(
+            any("escaped its verified source" in x for x in state["infrastructure_errors"])
+        )
+        self.trace()
 
     def test_host_pressure_restored_two_slots_with_sticky_observations(self) -> None:
         checkpoint_bytes, checkpoint = self.restored_host_pressure()

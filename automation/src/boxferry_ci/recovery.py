@@ -368,6 +368,44 @@ def _inventory_from_tree(tree: dict[str, Any], modes: dict[str, str] | None) -> 
     return result
 
 
+@dataclass(frozen=True)
+class SignedCallerInventory:
+    """Regular files from one complete tree selected by the verified caller signature."""
+
+    api: core.GitHub
+    source: str
+    files: dict[str, str]
+    modes: dict[str, str]
+
+    @property
+    def retained_policy_present(self) -> bool:
+        return self.modes.get(NATIVE_RETAINED_POLICY_PATH) == "100644"
+
+
+def signed_caller_inventory(api: core.GitHub, source_sha: str) -> SignedCallerInventory:
+    from .retry_accounting import Refused
+
+    source_sha = core.revision(source_sha)
+    commit = api.get(f"git/commits/{source_sha}")
+    verification, pointer = commit.get("verification"), commit.get("tree")
+    if (
+        commit.get("sha") != source_sha
+        or not isinstance(verification, dict)
+        or verification.get("verified") is not True
+        or verification.get("reason") != "valid"
+        or not isinstance(pointer, dict)
+    ):
+        raise Refused("retry preparation requires a verified signature on protected source")
+
+    tree_sha = core.revision(pointer.get("sha"))
+    tree = api.get(f"git/trees/{tree_sha}?recursive=1")
+    if tree.get("sha") != tree_sha:
+        raise Refused("protected retry source tree identity changed")
+    modes: dict[str, str] = {}
+    files = _inventory_from_tree(tree, modes)
+    return SignedCallerInventory(api, source_sha, files, modes)
+
+
 def required_file(
     api: core.GitHub, path: str, sha: str, tree: dict[str, str], *, mode: str | None = None
 ) -> bytes:
@@ -685,7 +723,9 @@ def native_retained_initial(
         from . import retry_native_retained, retry_prefix, retry_prepare
         from .retry_accounting import RunScope
 
-        epoch = retry_prepare.load_epoch(api, caller, implementation)
+        epoch = retry_prepare.load_epoch(
+            api, caller, implementation, inventory=context.native_caller_inventory
+        )
         if (
             epoch.repository_id != IDENTITIES[api.repository][0]
             or publisher_job != epoch.consumer.job
@@ -785,21 +825,37 @@ _NATIVE_LINEAGE_SOURCE = "automation/src/boxferry_ci/retry_native_lineage.py"
 NATIVE_FINAL_SOURCE_REQUESTS = RETRY_PREFIX_SOURCE_REQUESTS + 1
 
 
-def native_final_reader_closure(api: core.GitHub, implementation: str, caller: str) -> None:
+def native_final_reader_closure(
+    api: core.GitHub,
+    implementation: str,
+    caller: str,
+    *,
+    source_proof: NativeSourceProof | None = None,
+) -> None:
     """Revalidate the prefix and lineage source before the final native proof."""
-    _verify_native_sources(
-        api, implementation, caller, (*_RETRY_PREFIX_READER_CLOSURE, _NATIVE_LINEAGE_SOURCE)
-    )
+    paths = (*_RETRY_PREFIX_READER_CLOSURE, _NATIVE_LINEAGE_SOURCE)
+    if source_proof is None:
+        _verify_native_sources(api, implementation, caller, paths)
+    else:
+        _verify_native_sources(api, implementation, caller, paths, source_proof=source_proof)
 
 
 def retry_prefix_reader_closure(
-    api: core.GitHub, implementation: str, caller: str, *, retained: bool = False
+    api: core.GitHub,
+    implementation: str,
+    caller: str,
+    *,
+    retained: bool = False,
+    source_proof: NativeSourceProof | None = None,
 ) -> None:
     """Independently authenticate extra source prior to dispatch or final proof."""
     paths = _RETRY_PREFIX_READER_CLOSURE
     if retained:
         paths += ("automation/src/boxferry_ci/retry_native_retained.py",)
-    _verify_native_sources(api, implementation, caller, paths)
+    if source_proof is None:
+        _verify_native_sources(api, implementation, caller, paths)
+    else:
+        _verify_native_sources(api, implementation, caller, paths, source_proof=source_proof)
 
 
 def _verify_native_sources(
@@ -809,12 +865,18 @@ def _verify_native_sources(
     paths: tuple[str, ...],
     *,
     observed_tree: dict[str, Any] | None = None,
+    source_proof: NativeSourceProof | None = None,
 ) -> None:
     """Compare only exact approved module bytes using a complete paid tree."""
     if api.repository != core.PRODUCER_REPOSITORY or api._scheduled_work is None:
         raise RecoveryRefused("retry preparation source requires a scheduled producer visit")
     caller = core.revision(caller)
-    requests = len(paths) + (2 if observed_tree is None else 1)
+    if source_proof is not None and (
+        type(source_proof) is not NativeSourceProof
+        or not source_proof.covers(api, implementation, caller, paths)
+    ):
+        raise RecoveryRefused("native immutable closure escaped its verified source")
+    requests = 1 if source_proof is not None else len(paths) + (2 if observed_tree is None else 1)
     api.check_scheduled_work(
         reserve_requests=core.RECEIPT_SERVICE_REQUESTS + requests - 1,
         reserve_seconds=core.RECEIPT_SERVICE_SECONDS,
@@ -824,18 +886,29 @@ def _verify_native_sources(
     root = Path(__file__).resolve().parents[3]
     modes: dict[str, str] = {}
     with core._ordinary_immutable_scope(api, False), core._retained_immutable_scope(api, False):
-        tree = (
-            inventory(api, implementation, modes=modes)
-            if observed_tree is None
-            else _inventory_from_tree(observed_tree, modes)
-        )
+        if source_proof is not None:
+            tree, modes = source_proof.inventory(api, implementation, caller)
+        else:
+            tree = (
+                inventory(api, implementation, modes=modes)
+                if observed_tree is None
+                else _inventory_from_tree(observed_tree, modes)
+            )
         for path in paths:
             local = root / path
             if modes.get(path) != "100644" or local.is_symlink() or not local.is_file():
                 raise RecoveryRefused("retry preparation source lacks a regular tracked file")
-            remote = required_file(api, path, implementation, tree)
-            if local.stat().st_size != len(remote) or local.read_bytes() != remote:
-                raise RecoveryRefused("retry preparation source differs from the trusted reader")
+            if source_proof is None:
+                remote = required_file(api, path, implementation, tree)
+                if local.stat().st_size != len(remote) or local.read_bytes() != remote:
+                    raise RecoveryRefused(
+                        "retry preparation source differs from the trusted reader"
+                    )
+            elif (
+                local.stat().st_size > core.MAX_FILE_BYTES
+                or core._git_blob_id(local.read_bytes()) != tree[path]
+            ):
+                raise RecoveryRefused("native immutable closure differs from trusted reader")
 
     _require_native_source_main(api, caller)
 
@@ -854,7 +927,7 @@ def _require_native_source_main(api: core.GitHub, caller: str) -> None:
 
 
 class NativeSourceProof:
-    """One same-visit receipt for immutable initial source checks only."""
+    """One same-visit receipt for exact immutable source, never for live authority."""
 
     def __init__(
         self,
@@ -1405,6 +1478,7 @@ class NativeObservationCheckpoint:
     acquired_at: datetime
     reviewed_at: datetime
     commitment: str
+    publisher_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1418,6 +1492,7 @@ class NativeObservationProof:
     attempt: int
     blob: str
     checkpoint: NativeObservationCheckpoint | None = None
+    retained_policy_present: bool = False
 
 
 @dataclass
@@ -1435,6 +1510,7 @@ class ServiceContext:
     retry_accounting: RequiredAccounting | None = None
     claim_observer: _ClaimObserver | None = None
     native_observation: NativeObservationProof | None = None
+    native_caller_inventory: SignedCallerInventory | None = None
 
 
 def native_observation_proof(
@@ -2274,6 +2350,7 @@ def observation_sequence_covers(
 _NATIVE_OBSERVATION_PATH = "automation/data/retry-native-observations.json"
 _NATIVE_APPROVAL_PATH = "automation/data/retry-native-approval.json"
 _NATIVE_EPOCH_PATH = "automation/data/retry-prefix-epoch.json"
+NATIVE_RETAINED_POLICY_PATH = ".github/dependency-native-retained-policy.json"
 _NATIVE_OBSERVATION_ANCHOR = "7b6f78d46f4867ac19ba71e6b53f38b80759fff5d6360291d982f3e536312be6"
 _NATIVE_OBSERVATION_RUNS = "actions/workflows/dependency-eligibility.yml/runs"
 _NATIVE_REPOSITORY_ID = 1318220645
@@ -2336,12 +2413,18 @@ def _signed_service_tree(api: core.GitHub, caller: str) -> tuple[dict[str, Any],
 
 
 def _observation_tree(
-    api: core.GitHub, caller: str, expected: dict[str, str], *, before_root: bool = False
+    api: core.GitHub,
+    caller: str,
+    expected: dict[str, str],
+    *,
+    before_root: bool = False,
+    modes: dict[str, str] | None = None,
 ) -> tuple[datetime, str | None]:
     from .retry_cutover import PATH as CUTOVER_PATH
 
     commit, tree = _signed_service_tree(api, caller)
-    modes: dict[str, str] = {}
+    if modes is None:
+        modes = {}
     entries = _inventory_from_tree(tree, modes)
     forbidden = {CUTOVER_PATH}
     if before_root:
@@ -2519,23 +2602,11 @@ def _native_observation_root(
         now=now,
     )
     checkpoint = root["checkpoint"]
+    minimal = {"run", "ordinal", "caller", "reader", "archive"}
+    timed = minimal | {"attempt_digest", "observed_at", "acquired_at", "reviewed_at"}
     if (
         not isinstance(checkpoint, dict)
-        or checkpoint.keys()
-        not in (
-            {"run", "ordinal", "caller", "reader", "archive"},
-            {
-                "run",
-                "ordinal",
-                "caller",
-                "reader",
-                "archive",
-                "attempt_digest",
-                "observed_at",
-                "acquired_at",
-                "reviewed_at",
-            },
-        )
+        or checkpoint.keys() not in (minimal, timed, timed | {"publisher_digest"})
         or type(checkpoint["run"]) is not int
         or checkpoint["run"] <= held["run_id"]
         or type(checkpoint["ordinal"]) is not int
@@ -2547,9 +2618,12 @@ def _native_observation_root(
     for field in ("caller", "reader"):
         core.revision(checkpoint[field])
     if "attempt_digest" in checkpoint:
-        attempt = checkpoint["attempt_digest"]
-        if not isinstance(attempt, str) or not re.fullmatch(r"[a-f0-9]{64}", attempt):
-            raise RecoveryRefused("native observation checkpoint has no exact attempt digest")
+        for field in ("attempt_digest", "publisher_digest"):
+            if field in checkpoint and (
+                type(checkpoint[field]) is not str
+                or not re.fullmatch(r"[a-f0-9]{64}", checkpoint[field])
+            ):
+                raise RecoveryRefused("native observation checkpoint has no exact publisher digest")
         for field in ("observed_at", "acquired_at", "reviewed_at"):
             stamp = checkpoint[field]
             if not isinstance(stamp, str) or stamp != core.utc(stamp).isoformat().replace(
@@ -2564,6 +2638,8 @@ def _observation_window(
     prior: dict[str, Any],
     current: dict[str, Any],
     branch: str,
+    *,
+    reviewed_publisher: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     lower, through = core.utc(prior["created_at"]), core.utc(current["created_at"])
     first, last = prior["run_number"], current["run_number"]
@@ -2578,6 +2654,8 @@ def _observation_window(
     previous_time = lower
     for row in sorted(complete_history_rows(listing), key=lambda item: item["run_number"]):
         _observation_run(row, branch)
+        if reviewed_publisher is not None and row["id"] == prior["id"]:
+            _require_observation_publisher(api, row, reviewed_publisher)
         created = core.utc(row["created_at"])
         if created < previous_time or (row["run_number"] < first and created != lower):
             raise RecoveryRefused("native observation continuation writer chronology changed")
@@ -2598,6 +2676,121 @@ def _observation_completed_before(completed: datetime, cutoff: datetime) -> bool
     return completed < cutoff
 
 
+def _publisher_time(value: object, *, canonical: bool = False) -> datetime:
+    if type(value) is not str or not value.endswith("Z"):
+        raise RecoveryRefused("noncanonical protected timestamp")
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise RecoveryRefused("invalid protected timestamp") from error
+    if canonical and instant.isoformat().replace("+00:00", "Z") != value:
+        raise RecoveryRefused("noncanonical callback witness timestamp")
+    return instant
+
+
+def _publisher_digest(fields: tuple[object, ...]) -> str:
+    return hashlib.sha256(
+        json.dumps(fields, separators=(",", ":"), sort_keys=True).encode()
+    ).hexdigest()
+
+
+def rehearsal_digest(row: dict[str, Any], reader: str, actors: list[int], pulls: list[int]) -> str:
+    return _publisher_digest(
+        (
+            _NATIVE_REPOSITORY_ID,
+            _NATIVE_WORKFLOW_ID,
+            row["id"],
+            row["run_number"],
+            row["run_attempt"],
+            row["check_suite_id"],
+            row["path"],
+            row["head_sha"],
+            reader,
+            row["event"],
+            row["status"],
+            row["conclusion"],
+            row["created_at"],
+            row["updated_at"],
+            actors,
+            pulls,
+        )
+    )
+
+
+def rehearsal_attempt(row: dict[str, Any], api: core.GitHub, reader: str) -> str:
+    from .admission_job import check_receipt_publisher_origin
+
+    try:
+        check_receipt_publisher_origin(api, row)
+    except core.EligibilityError as error:
+        raise RecoveryRefused(
+            "preactivation writer lacks the exact publisher registration"
+        ) from error
+    refs = row.get("referenced_workflows")
+    if (
+        row["run_attempt"] != 1
+        or type(refs) is not list
+        or len(refs) != 1
+        or core.service_revision(row) != reader
+        or row.get("status") != "completed"
+        or row.get("conclusion") not in ("success", "failure", "cancelled", "skipped")
+        or _publisher_time(row.get("created_at")) > _publisher_time(row.get("updated_at"))
+    ):
+        raise RecoveryRefused("preactivation writer does not match the closed rehearsal source")
+    pulls = row.get("pull_requests")
+    if (
+        type(pulls) is not list
+        or not all(
+            type(pr) is dict and type(pr.get("number")) is int and 0 < pr["number"] < 10**20
+            for pr in pulls
+        )
+        or len({pr["number"] for pr in pulls}) != len(pulls)
+    ):
+        raise RecoveryRefused("preactivation writer PR associations are missing or ambiguous")
+    actors = []
+    for field in ("actor", "triggering_actor"):
+        actor = row.get(field)
+        if type(actor) is not dict:
+            raise RecoveryRefused("preactivation writer actor is unknown")
+        identifier = actor.get("id")
+        if type(identifier) is not int or not 0 < identifier < 10**20:
+            raise RecoveryRefused("noncanonical provider identity")
+        actors.append(identifier)
+    return rehearsal_digest(row, reader, actors, sorted(pr["number"] for pr in pulls))
+
+
+def checkpoint_publisher(row: dict[str, Any], api: core.GitHub, reader: str) -> tuple[str, str]:
+    from .admission_job import PUBLISHER_FIELDS
+
+    attempt_digest = rehearsal_attempt(row, api, reader)
+    if (
+        not all(key in row for key in PUBLISHER_FIELDS)
+        or not _publisher_time(row["created_at"], canonical=True)
+        <= _publisher_time(row["run_started_at"], canonical=True)
+        <= _publisher_time(row["updated_at"], canonical=True)
+        or row["conclusion"] != "success"
+    ):
+        raise RecoveryRefused("exact checkpoint publisher metadata is incomplete or unordered")
+    return attempt_digest, _publisher_digest(tuple(row[key] for key in PUBLISHER_FIELDS))
+
+
+def _require_observation_publisher(
+    api: core.GitHub, run: dict[str, Any], reviewed: dict[str, Any]
+) -> None:
+    try:
+        if "publisher_digest" in reviewed:
+            identity = checkpoint_publisher(run, api, reviewed["reader"])
+            matches = identity == (reviewed["attempt_digest"], reviewed["publisher_digest"])
+        else:
+            matches = rehearsal_attempt(run, api, reviewed["reader"]) == reviewed["attempt_digest"]
+    except RecoveryRefused as error:
+        raise RecoveryRefused(
+            "native observation protected checkpoint publisher invalid"
+        ) from error
+    if not matches:
+        raise RecoveryRefused("native observation protected checkpoint publisher changed")
+
+
 def _open_observation_checkpoint(
     api: core.GitHub,
     run: dict[str, Any],
@@ -2608,6 +2801,7 @@ def _open_observation_checkpoint(
     digest: str | None = None,
     *,
     verified_head: bool = False,
+    reviewed_publisher: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .admission_job import PUBLISHER_FIELDS
 
@@ -2632,6 +2826,9 @@ def _open_observation_checkpoint(
         )
     ):
         raise RecoveryRefused("native observation predecessor is not the exact successful attempt")
+    if reviewed_publisher is not None:
+        _require_observation_publisher(api, run, reviewed_publisher)
+        _require_observation_publisher(api, exact, reviewed_publisher)
     inventory = api.get(f"actions/runs/{identifier}/artifacts?per_page=100")
     core.complete_artifact_inventory(inventory)
     if not core.observation_archive_owner(
@@ -2792,7 +2989,8 @@ def _bootstrap_observation(
         original["reader"],
     ):
         raise RecoveryRefused("native observation reviewed predecessor changed identity")
-    recent = _observation_window(api, prior, current, branch)
+    reviewed = original if "attempt_digest" in original else None
+    recent = _observation_window(api, prior, current, branch, reviewed_publisher=reviewed)
     deferred_writers = {run["id"]: (run, state) for run, state in deferred or []}
     successes = [
         row
@@ -2819,6 +3017,7 @@ def _bootstrap_observation(
         adopted,
         original["archive"],
         verified_head=True,
+        reviewed_publisher=reviewed,
     )
     if "attempt_digest" in original and not (
         core.utc(original["observed_at"]) == core.utc(state["observed_at"])
@@ -2904,6 +3103,9 @@ def _continued_observation(
         )
         disposition = state.get(core.NATIVE_OBSERVATION_ROOT)
         if disposition == marker:
+            # For a root with publisher_digest only this reader can mint the
+            # exact marker, after the paid cold publisher join. An older reader
+            # rejects that root shape, and a deferred archive cannot substitute.
             assert_observation_carry(held, state)
             recent = _observation_window(api, run, current, branch)
             recent = _observation_successes(listed, recent, run, [row for row, _ in deferred])
@@ -2956,7 +3158,8 @@ def native_observation_context(
         _NATIVE_EPOCH_PATH: core.revision(root["epoch"]),
         core.WORKFLOW_PATH: core.revision(root["workflow"]),
     }
-    signed = _observation_tree(api, caller, object_ids)
+    modes: dict[str, str] = {}
+    signed = _observation_tree(api, caller, object_ids, modes=modes)
     if not signed[0] <= core.utc(current["created_at"]) <= now:
         raise RecoveryRefused("native observation caller or active writer chronology changed")
     marker = hashlib.sha256(data).hexdigest()
@@ -3088,6 +3291,7 @@ def native_observation_context(
                     (original, root["custody"]), separators=(",", ":"), sort_keys=True
                 ).encode()
             ).hexdigest(),
+            original.get("publisher_digest"),
         )
     proof = NativeObservationProof(
         api,
@@ -3097,6 +3301,7 @@ def native_observation_context(
         1,
         object_ids[_NATIVE_OBSERVATION_PATH],
         checkpoint,
+        retained_policy_present=modes.get(NATIVE_RETAINED_POLICY_PATH) == "100644",
     )
     return ServiceContext(
         state, frontier, created, current["id"], 1, False, False, native_observation=proof

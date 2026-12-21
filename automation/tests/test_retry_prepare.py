@@ -143,6 +143,7 @@ class RetryPreparationHostTests(unittest.TestCase):
         if raw is None:
             raw = json.dumps(self.epoch).encode()
         self.api.responses[self.tree_route] = {
+            "sha": TREE,
             "truncated": False,
             "tree": [
                 {"path": path, "type": "blob", "mode": "100644", "sha": blob}
@@ -196,6 +197,27 @@ class RetryPreparationHostTests(unittest.TestCase):
         )
         self.assertEqual(list(self.output.parent.iterdir()), [self.output])
         self.assertEqual(self.output.read_bytes(), result)
+
+    def test_signed_inventory_reuse_is_bound_to_client_and_live_source(self) -> None:
+        inventory = host.signed_caller_inventory(self.api, SOURCE)
+        self.assertEqual(self.api.reads, [self.commit_route, self.tree_route])
+        self.api.reads.clear()
+        epoch = host.load_epoch(self.api, SOURCE, IMPLEMENTATION, inventory=inventory)
+        self.assertEqual(epoch.dispatch_actor_id, ACTOR_ID)
+        self.assertEqual(self.api.reads, [self.repo_route, self.branch_route, self.epoch_route])
+
+        other = FixtureGitHub()
+        other.responses.update(self.api.responses)
+        with self.assertRaisesRegex(Refused, "inventory belongs to a different source"):
+            host.load_epoch(other, SOURCE, IMPLEMENTATION, inventory=inventory)
+        self.assertEqual(other.reads, [self.repo_route, self.branch_route])
+
+        moved = "9" * 40
+        self.api.responses[self.branch_route]["commit"] = {"sha": moved}
+        with self.assertRaisesRegex(Refused, "current protected main revision"):
+            host.load_epoch(self.api, SOURCE, IMPLEMENTATION, inventory=inventory)
+        with self.assertRaisesRegex(Refused, "inventory belongs to a different source"):
+            host.load_epoch(self.api, moved, IMPLEMENTATION, inventory=inventory)
 
     def test_wrong_runner_context_is_rejected_before_provider_reads(self) -> None:
         for key, val in {
@@ -309,6 +331,15 @@ class IntegratedWire(Wire):
         self.pending_run = 0
         self.redirect_dispatch = False
         self.lose_dispatch_reply = False
+        self.protected_source = HEAD
+        self.retained_policy = [
+            {
+                "path": host.recovery.NATIVE_RETAINED_POLICY_PATH,
+                "type": "blob",
+                "mode": "100644",
+                "sha": _blob(b'{"fixture":"retained policy"}'),
+            }
+        ]
 
     def open(self, request: Request, timeout: float) -> BytesIO:
         url = request.full_url
@@ -348,13 +379,18 @@ class IntegratedWire(Wire):
         signed_bytes = {name: (root / name).read_bytes() for name in signed_paths}
         responses = {
             "": identity,
-            "branches/main": {"name": "main", "protected": True, "commit": {"sha": HEAD}},
-            f"git/commits/{HEAD}": {
-                "sha": HEAD,
+            "branches/main": {
+                "name": "main",
+                "protected": True,
+                "commit": {"sha": self.protected_source},
+            },
+            f"git/commits/{self.protected_source}": {
+                "sha": self.protected_source,
                 "tree": {"sha": TREE},
                 "verification": {"verified": True, "reason": "valid"},
             },
             f"git/trees/{TREE}?recursive=1": {
+                "sha": TREE,
                 "truncated": False,
                 "tree": [
                     {"path": name, "type": "blob", "mode": "100644", "sha": blob}
@@ -363,9 +399,10 @@ class IntegratedWire(Wire):
                         (epoch.preparation.path, epoch.preparation.blob),
                         (epoch.consumer.path, epoch.consumer.blob),
                     )
-                ],
+                ]
+                + self.retained_policy,
             },
-            f"contents/{host.EPOCH_PATH}?ref={HEAD}": {
+            f"contents/{host.EPOCH_PATH}?ref={self.protected_source}": {
                 "type": "file",
                 "encoding": "base64",
                 "size": len(raw),
@@ -657,6 +694,71 @@ class IntegratedPreparationTests(unittest.TestCase):
             client.scoped_retry_post(run, lambda: permit.consume(client, proof, latest))(
                 permit.expires_at
             )
+
+    def test_retained_intent_without_active_policy_refuses_before_charging(self) -> None:
+        client, proof = self.subject(100, 700, retained=True)
+        _, _, env = self.dispatch(client, proof, 200, 1)
+        active = self.wire.retained_policy[0]
+        for rows in (
+            [],
+            [{**active, "path": ".github/dependency-native-retained-policy.staged.json"}],
+            [{**active, "mode": "120000"}],
+        ):
+            with self.subTest(rows=rows):
+                self.wire.retained_policy = rows
+                api = GitHub(host.REPOSITORY, "synthetic-read-only")
+                with self.assertRaisesRegex(Refused, "active retained policy"):
+                    host.run(api, env)
+                self.assertEqual(api.requests, 5)
+                self.assertFalse((Path(env["RUNNER_TEMP"]) / prefix.ARTIFACT_NAME).exists())
+        self.assertEqual(self.wire.posts, [])
+
+    def test_conflicting_retained_entries_cannot_authorize_preparation(self) -> None:
+        client, proof = self.subject(100, 700, retained=True)
+        _, _, env = self.dispatch(client, proof, 200, 1)
+        self.wire.retained_policy.append({**self.wire.retained_policy[0], "mode": "120000"})
+
+        api = GitHub(host.REPOSITORY, "synthetic-read-only")
+        with self.assertRaisesRegex(Refused, "unavailable exact protected retry preparation epoch"):
+            host.run(api, env)
+        self.assertEqual(api.requests, 4)
+        self.assertFalse((Path(env["RUNNER_TEMP"]) / prefix.ARTIFACT_NAME).exists())
+        self.assertEqual(self.wire.posts, [])
+
+    def test_retained_intent_cannot_cross_the_policy_landing(self) -> None:
+        self.wire.retained_policy.clear()
+        client, proof = self.subject(100, 700, retained=True)
+        _, _, env = self.dispatch(client, proof, 200, 1)
+        landed = "9" * 40
+        self.assertNotEqual(proof.scope.caller_sha, landed)
+        self.wire.protected_source = landed
+        self.wire.retained_policy.append(
+            {
+                "path": host.recovery.NATIVE_RETAINED_POLICY_PATH,
+                "type": "blob",
+                "mode": "100644",
+                "sha": _blob(b'{"fixture":"retained policy"}'),
+            }
+        )
+        self.wire.runs[200]["head_sha"] = landed
+        self.wire.jobs[200][0]["head_sha"] = landed
+        env.update(GITHUB_SHA=landed, GITHUB_WORKFLOW_SHA=landed)
+        api = GitHub(host.REPOSITORY, "synthetic-read-only")
+        with self.assertRaisesRegex(Refused, "retained consumer and preparation source differ"):
+            host.run(api, env)
+        self.assertEqual(api.requests, 5)
+        self.assertFalse((Path(env["RUNNER_TEMP"]) / prefix.ARTIFACT_NAME).exists())
+
+        event_path = Path(env["GITHUB_EVENT_PATH"])
+        event = json.loads(event_path.read_bytes())
+        intent = json.loads(event["inputs"]["proposal"])
+        intent["writer"]["scope"]["caller_sha"] = landed
+        event["inputs"]["proposal"] = prefix.records.encode(intent)
+        event_path.write_text(json.dumps(event))
+        with self.assertRaisesRegex(Refused, "consumer job or source differs"):
+            self.prepare(env)
+        self.assertFalse((Path(env["RUNNER_TEMP"]) / prefix.ARTIFACT_NAME).exists())
+        self.assertEqual(self.wire.posts, [])
 
     def test_real_host_artifact_and_cold_runner_meter_at_both_ordinal_edges(self) -> None:
         for index in range(prefix.MAX_SLOTS):

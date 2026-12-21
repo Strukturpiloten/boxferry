@@ -37,6 +37,41 @@ merge-queue selectors. The repository and provider readbacks corroborate those f
 workflow token's declared permissions, a signed commit or GitHub's bot identity alone
 cannot establish exclusive sender coverage. Manual reruns retain the separate race in ADR 0098.
 
+### Ordinary first and optional retained admission
+
+Start with ordinary same-base originals. C uses the authenticated observation proof or a
+verified signed caller inventory to check for the regular active retained policy. Without it,
+C skips retained probes, follow-ups and carried locators. Preparation independently checks its
+own signed source for the regular active policy before any retained debit. It also authenticates
+that C and the preparation job use the same signed caller commit for that intent. Ambiguous
+source evidence leaves retained dormant. Ordinary current-base checks and the legacy send
+fence still apply.
+
+If opting into later admission, precommit the independently reviewed regular policy on B at
+`.github/dependency-native-retained-policy.staged.json`. This file is absent on inactive F and
+unchanged from B onward. Keep `.github/dependency-native-retained-policy.json` absent on B.
+One later protected signed commit G on B's first-parent line may add the exact staged bytes
+at that active path. The verifier checks the regular file's Git object identity and the exact
+protected PR landing of G. The landing must be within the same epoch and strictly before the
+original opening. A retained graph that crosses G is ineligible. Verified bypass visibility
+and the other retained proofs still apply. Unstaged histories keep exact writer-control
+equality, including the existing combined activation. A changed stage, removal, replacement,
+rollback or second transition fails closed.
+
+Both phases share one epoch, preparation prefix from ordinal one, alias and spend history,
+observation root, writer continuity, and all existing limits and deadlines. Admission at G
+adds no allowance and extends no deadline. The staged transition requires compatible source
+qualified while inactive. Retained acquisition and final reproof each charge two extra GETs
+for G's protected PR association and exact merge record, in addition to signed ancestry
+reads. Ordinary and unstaged retained proofs keep their existing prices for this check.
+
+On a staged retained send visit, dispatch and authorization may reuse the startup reader
+tree and the already verified immutable prefix and lineage blob identities. Both phases
+recheck local file modes and exact blob identities and read protected main live. The source
+proof is confined to that visit and closes after the authorization source check or on an
+earlier exit. The final retained reproof still reads its source tree, G's protected landing,
+and the live PR, attempt, receipt and protection evidence independently.
+
 ## Preparation and send
 
 1. C authenticates one live first-attempt scheduled job by repository, workflow registration,
@@ -95,7 +130,22 @@ spends and unresolved history. Authorization still needs the independent writer 
 preparation prefix and fresh final proof. Missing or interrupted continuation can leave the
 native route fenced even when stock eligibility still publishes. The reviewed Cargo supplier
 must be in place by activation and before the original opens. The writer interval pins
-`.github/renovate.json`, and the existing mixed PR #362 stays outside the trial.
+`.github/renovate.json`. Keep the split dormant while mixed PR #362 can still overlap.
+Require a verified terminal disposition and positive evidence that competing Cargo work and
+outstanding old-topic effects cannot reach the new opening. Any action on #362 needs its own
+authorization.
+
+Keep the existing same-caller callback witness and cancelled-schedule path. The proposed
+`historical-pending-replacement-v1` witness adds `replacement`, `source_chain`, `scope` and
+`scheduled_publisher` to the v2 callback fields. It binds the exact historical callback
+between an earlier successful schedule and a later successful schedule on the actual
+signed inactive F. The independent approval binds a complete writer bridge and reviewed
+denial of effects across its signed inactive sources. The later schedule may publish the
+observation checkpoint. Cold restore verifies the root's captured `publisher_digest` for
+that checkpoint. Warm reuse requires the same authenticated observation root. Adopt the
+root on F's direct signed successor. The historical cancellation earns no publication,
+refund or settlement of inherited uncertainty. Qualify the reader separately and keep
+the existing limits.
 
 The native trial can price two weekly opportunities in one upfront window. The second may
 need a fresh 72-hour hold and subsequent S, R and W observations. A second attempt needs a

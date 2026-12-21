@@ -672,6 +672,9 @@ class NativeOrdinarySchedulerTests(unittest.TestCase):
                                                         "number": self.case.pr,
                                                         "state": "OPEN",
                                                         "headRefOid": SOURCE,
+                                                        "headRefName": self.case.stock.provider.pr[
+                                                            "head"
+                                                        ]["ref"],
                                                         "repository": {
                                                             "nameWithOwner": policy.REPO
                                                         },
@@ -864,7 +867,7 @@ class NativeOrdinarySchedulerTests(unittest.TestCase):
         self.install_earlier_topic()
         result, paid = self.visit()
         self.assert_one_charged_opener(result, paid)
-        self.assertEqual(self.quotes[0]["paid"] + self.quotes[0]["reserve"], 452)
+        self.assertEqual(self.quotes[0]["paid"] + self.quotes[0]["reserve"], 446)
         prior = self.wire.runs[CURRENT]
         prior.update(status="completed", conclusion="success")
         self.canonical_listener(prior, stock_ordinary.C_JOB)
@@ -936,12 +939,12 @@ class NativeOrdinarySchedulerTests(unittest.TestCase):
 
     def test_second_same_topic_refuses_one_request_short(self) -> None:
         self.install_earlier_topic()
-        result, paid = self.visit(request_limit=431 + core.RECEIPT_SERVICE_REQUESTS)
+        result, paid = self.visit(request_limit=425 + core.RECEIPT_SERVICE_REQUESTS)
         self.assertEqual((self.dispatches, self.effects), (0, 0))
         self.assertEqual(len(self.archive_charges), 1)
         (quote,) = self.quotes
         self.assertEqual(
-            (paid, quote["paid"], quote["reserve"], quote["ceiling"]), (232, 232, 200, 431)
+            (paid, quote["paid"], quote["reserve"], quote["ceiling"]), (226, 226, 200, 425)
         )
         root_lookup = f"/contents/{recovery._NATIVE_OBSERVATION_PATH}?ref={BASE}"
         self.assertEqual(
@@ -955,7 +958,7 @@ class NativeOrdinarySchedulerTests(unittest.TestCase):
         )
         print(json.dumps({"one_short_quote": quote, "paid": paid}))
 
-    def test_second_same_topic_full_writer_ceiling_defers_before_preparation(self) -> None:
+    def install_full_writer_inventory(self) -> tuple[str, int]:
         self.install_earlier_topic()
         self.case.install_writer_chain(policy.MAX_WRITER_BASES)
         rows = self.rows[self.case.writers]["workflow_runs"]
@@ -980,13 +983,27 @@ class NativeOrdinarySchedulerTests(unittest.TestCase):
                 "total_count": len(rows),
                 "workflow_runs": rows[offset : offset + policy.WRITER_PAGE],
             }
+        return base, len(rows)
+
+    def test_second_same_topic_full_writer_history_fits_stock_ceiling(self) -> None:
+        base, rows = self.install_full_writer_inventory()
         result, paid = self.visit()
+
+        self.assert_one_charged_opener(result, paid)
+        (quote,) = self.quotes
+        self.assertEqual((quote["paid"], quote["reserve"], quote["ceiling"]), (251, 216, 468))
+        self.assertEqual((paid, rows), (451, 999))
+        self.assertTrue(any(path.endswith(f"{base}page=10") for _, path in self.trace))
+
+    def test_second_same_topic_full_writer_ceiling_defers_before_preparation(self) -> None:
+        base, rows = self.install_full_writer_inventory()
+        result, paid = self.visit(request_limit=466 + core.RECEIPT_SERVICE_REQUESTS)
         self.assertEqual((self.dispatches, self.effects, len(self.archive_charges)), (0, 0, 1))
         self.assertEqual(len(self.quotes), 1, (result["infrastructure_errors"], self.phases))
         (quote,) = self.quotes
-        self.assertEqual((quote["final_pass"], quote["reserve"], quote["ceiling"]), (152, 216, 468))
-        self.assertGreater(quote["paid"] + quote["reserve"], quote["ceiling"])
-        self.assertEqual(quote["paid"], paid)
+        self.assertEqual((quote["final_pass"], quote["reserve"], quote["ceiling"]), (152, 216, 466))
+        self.assertEqual((quote["paid"], paid), (251, 251))
+        self.assertEqual(quote["paid"] + quote["reserve"], quote["ceiling"] + 1)
         self.assertTrue(any(path.endswith(f"{base}page=10") for _, path in self.trace))
         self.assertTrue(
             any(
@@ -994,7 +1011,32 @@ class NativeOrdinarySchedulerTests(unittest.TestCase):
                 for error in result["infrastructure_errors"]
             )
         )
-        print(json.dumps({"maximum_registered_quote": quote, "writer_rows": len(rows)}))
+        print(json.dumps({"maximum_registered_quote": quote, "writer_rows": rows}))
+
+    def test_ordinary_only_ignores_carried_retained_locator_and_never_probes(self) -> None:
+        run = self.wire.runs[PRIOR]
+        state = core.decode_artifact(self.wire.archives[PRIOR + 10_000])
+        locator = {
+            "implementation": READER,
+            "run": PRIOR - 1,
+            "attempt": 1,
+            "pr": self.case.pr,
+            "original": OLD_RUN,
+            "target": BASE,
+        }
+        state[core.NATIVE_RETAINED_PREPARATION_LOCATOR] = locator
+        self.wire.add(run, state)
+        stock_ordinary.admission.complete_enrolled_publisher(self.wire, PRIOR)
+
+        with patch.object(recovery, "probe_retained", wraps=recovery.probe_retained) as probe:
+            result, paid = self.visit()
+
+        probe.assert_not_called()
+        self.assert_one_charged_opener(result, paid)
+        self.assertEqual(len(self.phases["source"]), 1)
+        self.assertEqual(result[core.NATIVE_RETAINED_PREPARATION_LOCATOR], locator)
+        self.assertNotIn("native_retained_preparation_run", result)
+        self.assertFalse(any("retained-original" in row for row in result["infrastructure_errors"]))
 
     def test_schedule_charges_ordinal_two_and_opens_once(self) -> None:
         observed = core.OperatorObservations()

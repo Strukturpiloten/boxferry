@@ -14,6 +14,7 @@ from typing import Any
 
 from . import eligibility as core
 from . import recovery, retry_prefix
+from .recovery import SignedCallerInventory, signed_caller_inventory
 from .retry_accounting import Refused
 
 REPOSITORY = "Strukturpiloten/boxferry"
@@ -80,14 +81,13 @@ def _workflow(raw: object, path: str) -> retry_prefix.Workflow:
     return retry_prefix.Workflow(_id(row["workflow_id"]), path, core.revision(row["blob"]), job)
 
 
-def load_epoch(
+def _load_epoch(
     api: core.GitHub,
     source_sha: str,
     implementation: str,
-    *,
-    dispatch_actor_id: int | None = None,
-) -> retry_prefix.Epoch:
-    """Load one finite activation record at the signed current protected revision."""
+    dispatch_actor_id: int | None,
+    inventory: SignedCallerInventory | None,
+) -> tuple[retry_prefix.Epoch, bool]:
     source_sha = core.revision(source_sha)
     implementation = core.revision(implementation)
     if api.repository != REPOSITORY or implementation == "0" * 40:
@@ -97,25 +97,33 @@ def load_epoch(
     if repository.get("full_name") != REPOSITORY or repository.get("default_branch") != BRANCH:
         raise Refused("retry preparation requires the admitted repository and default branch")
     _protected_head(api, source_sha)
-    commit = api.get(f"git/commits/{source_sha}")
-    verification = _object(commit.get("verification"))
-    if (
-        commit.get("sha") != source_sha
-        or verification.get("verified") is not True
-        or verification.get("reason") != "valid"
-    ):
-        raise Refused("retry preparation requires a verified signature on protected source")
-
-    tree_sha = core.revision(_object(commit.get("tree")).get("sha"))
-    modes: dict[str, str] = {}
     try:
-        tree = recovery.inventory(api, tree_sha, modes=modes)
-        if modes.get(EPOCH_PATH) != "100644":
+        if inventory is None:
+            inventory = signed_caller_inventory(api, source_sha)
+        if inventory.api is not api or inventory.source != source_sha:
+            raise Refused("retry preparation inventory belongs to a different source")
+        if inventory.modes.get(EPOCH_PATH) != "100644":
             raise Refused("protected retry preparation epoch is unavailable")
-        raw = recovery.required_file(api, EPOCH_PATH, source_sha, tree)
+        raw = recovery.required_file(api, EPOCH_PATH, source_sha, inventory.files)
     except recovery.RecoveryRefused:
         raise Refused("unavailable exact protected retry preparation epoch") from None
-    return parse_epoch(raw, repository_id, implementation, tree, modes, dispatch_actor_id)
+    epoch = parse_epoch(
+        raw, repository_id, implementation, inventory.files, inventory.modes, dispatch_actor_id
+    )
+    return epoch, inventory.retained_policy_present
+
+
+def load_epoch(
+    api: core.GitHub,
+    source_sha: str,
+    implementation: str,
+    *,
+    dispatch_actor_id: int | None = None,
+    inventory: SignedCallerInventory | None = None,
+) -> retry_prefix.Epoch:
+    """Load one finite activation record at the signed current protected revision."""
+    epoch, _ = _load_epoch(api, source_sha, implementation, dispatch_actor_id, inventory)
+    return epoch
 
 
 def parse_epoch(
@@ -222,7 +230,9 @@ def run(api: core.GitHub, env: Mapping[str, str]) -> None:
     implementation = core.revision(env["PREFIX_IMPLEMENTATION"])
     with api.proof_window(time.monotonic() + PROOF_SECONDS):
         api.request_limit = min(api.request_limit, MAX_REQUESTS)
-        epoch = load_epoch(api, source_sha, implementation, dispatch_actor_id=actor_id)
+        epoch, retained_policy_present = _load_epoch(
+            api, source_sha, implementation, actor_id, None
+        )
         if epoch.repository_id != repository_id:
             raise Refused("retry preparation repository identity changed")
         result = retry_prefix.prepare(
@@ -232,6 +242,7 @@ def run(api: core.GitHub, env: Mapping[str, str]) -> None:
             proposal,
             source_sha=source_sha,
             deadline=api.deadline,
+            retained_policy_present=retained_policy_present,
         )
         _protected_head(api, source_sha)
         api.check_deadline()

@@ -2510,11 +2510,18 @@ with (
                     if isinstance(node, ast.FunctionDef)
                     and node.name == "native_final_reader_closure"
                 )
-                expected_final = ast.parse(
-                    "_verify_native_sources(api, implementation, caller, "
-                    "(*_RETRY_PREFIX_READER_CLOSURE, _NATIVE_LINEAGE_SOURCE))"
+                expected_verification = ast.parse(
+                    "if source_proof is None:\n"
+                    "    _verify_native_sources(api, implementation, caller, paths)\n"
+                    "else:\n"
+                    "    _verify_native_sources(api, implementation, caller, paths,"
+                    " source_proof=source_proof)"
                 ).body[0]
-                self.assertEqual(ast.dump(final.body[-1]), ast.dump(expected_final))
+                expected_final_paths = ast.parse(
+                    "paths = (*_RETRY_PREFIX_READER_CLOSURE, _NATIVE_LINEAGE_SOURCE)"
+                ).body[0]
+                self.assertEqual(ast.dump(final.body[-2]), ast.dump(expected_final_paths))
+                self.assertEqual(ast.dump(final.body[-1]), ast.dump(expected_verification))
                 source_gate = next(
                     node
                     for node in tree.body
@@ -2528,6 +2535,10 @@ with (
                 self.assertEqual(
                     sum(ast.dump(node) == ast.dump(extra_paths) for node in source_gate.body), 1
                 )
+                self.assertEqual(ast.dump(source_gate.body[-1]), ast.dump(expected_verification))
+                self.assertIn("source_proof.covers(api, implementation, caller, paths)", verified)
+                self.assertIn("source_proof.inventory(api, implementation, caller)", verified)
+                self.assertIn("core._git_blob_id(local.read_bytes()) != tree[path]", verified)
                 guarded = next(
                     node
                     for node in tree.body

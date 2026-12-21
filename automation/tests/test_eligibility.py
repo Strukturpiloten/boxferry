@@ -54,6 +54,7 @@ def scheduled_page_fixture(
                 "number": pr["number"],
                 "state": "OPEN",
                 "headRefOid": pr.get("head", {}).get("sha", "0" * 40),
+                "headRefName": pr.get("head", {}).get("ref"),
                 "repository": {"nameWithOwner": repository},
             },
         }

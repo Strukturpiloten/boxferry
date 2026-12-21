@@ -320,7 +320,13 @@ class RetryPrefixTests(unittest.TestCase):
         self.wire.registered(run, self.epoch.preparation, ordinal)
         intent = prefix.encode_intent(writer, prefix.Proposal.from_proof(proof), NONCE)
         payload = prefix.prepare(
-            self.api, self.epoch, run, intent, source_sha=HEAD, deadline=self.deadline
+            self.api,
+            self.epoch,
+            run,
+            intent,
+            source_sha=HEAD,
+            deadline=self.deadline,
+            retained_policy_present=True,
         )
         if publish:
             self.wire.publish(run, payload)
