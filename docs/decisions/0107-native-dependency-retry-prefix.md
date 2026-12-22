@@ -30,12 +30,12 @@ evidence, the complete reviewed source inventory and the exact native policy rec
 The policy's `epoch` contains the complete approved preparation epoch. Both routes require its
 exact canonical file and join the registered C and preparation workflows, their protected blobs
 and jobs, dispatch actor, lease and ordinal cap. Common `protection` binds the effective rules
-and Required CI. The retained policy independently binds Required CI and visible bypass facts.
-The retained stages check both live views and carry the same policies, approval and epoch from
-the authenticated opening to current main. Exact historical restrictions apply to both PR and
-merge-queue selectors. The repository and provider readbacks corroborate those facts. The
-workflow token's declared permissions, a signed commit or GitHub's bot identity alone
-cannot establish exclusive sender coverage. Manual reruns retain the separate race in ADR 0098.
+and Required CI. The retained policy independently binds Required CI and applicable bypass facts.
+The retained stages verify current protection and the selected bypass evidence and carry the same
+policies, approval and epoch from the authenticated opening to current main. Exact historical
+restrictions apply to both PR and merge-queue selectors. The repository and provider readbacks
+corroborate those facts. The workflow token's declared permissions, a signed commit or GitHub's
+bot identity alone cannot establish exclusive sender coverage. Manual reruns retain the separate race in ADR 0098.
 
 ### Ordinary first and optional retained admission
 
@@ -53,7 +53,7 @@ unchanged from B onward. Keep `.github/dependency-native-retained-policy.json` a
 One later protected signed commit G on B's first-parent line may add the exact staged bytes
 at that active path. The verifier checks the regular file's Git object identity and the exact
 protected PR landing of G. The landing must be within the same epoch and strictly before the
-original opening. A retained graph that crosses G is ineligible. Verified bypass visibility
+original opening. A retained graph that crosses G is ineligible. The applicable bypass evidence
 and the other retained proofs still apply. Unstaged histories keep exact writer-control
 equality, including the existing combined activation. A changed stage, removal, replacement,
 rollback or second transition fails closed.
@@ -71,6 +71,58 @@ recheck local file modes and exact blob identities and read protected main live.
 proof is confined to that visit and closes after the authorization source check or on an
 earlier exit. The final retained reproof still reads its source tree, G's protected landing,
 and the live PR, attempt, receipt and protection evidence independently.
+
+### Bounded administrator-only retained pilot
+
+The default and legacy paths require live, visible applicable bypass actors. BoxFerry's native
+retained-original route has an opt-in administrator-only pilot with separate approval. It
+covers protected `main` in BoxFerry, organization ruleset 17023551 owned by
+`Strukturpiloten` and repository ruleset 26438060 owned by `Strukturpiloten/boxferry`. Other
+repositories and recovery routes keep their existing proofs. An omitted actor list in itself
+remains unknown.
+
+Before enrollment, independently acquire and compare authenticated observations for each
+ruleset, including the actual applicable rules, complete visible bypass actor list and exact
+ruleset identity. The observations must agree for each ruleset. Each complete actor list must
+contain exactly `OrganizationAdmin` with actor ID `null` and `RepositoryRole` with integer ID 5,
+both in `always` mode, irrespective of entry order. The owner explicitly commits to keeping
+the reviewed administrator-only bypass assignments fixed throughout the permitted interval.
+The protected retained policy v1 carries the optional `admin_bypass` object with `mode` set
+to `owner-reviewed-admin-only-v1`, `evidence` set to the lowercase SHA-256 of that review and
+commitment, and `expires` set to a canonical UTC deadline in `YYYY-MM-DDTHH:MM:SSZ` form.
+The deadline cannot exceed either the common policy expiry or the preparation epoch expiry.
+The preparation epoch lasts at most twelve days.
+The common policy's `retained_admin_bypass_sha256` binds the object in the
+`boxferry:native-retained-admin-bypass:v1` domain, with BoxFerry repository ID 1318220645,
+route `retained-original`, topic `renovate/cargo-lock-file-maintenance`, the exact ruleset
+identities and the approved administrator actor projection. The existing independent approval
+binds the exact common policy. The retained protection digest binds the Required CI provider
+and administrator-only review digest. Common protection keeps its effective-rule and Required
+CI binding. The retained verifier selects the pilot only after validating lineage, epoch and
+approvals. Complete the inactive source and protection checks before protected admission.
+A qualifying hosted retry and its fresh protected queue validation can establish hosted
+proof for the pilot only after admission. Publishing the producer or adopting its pin does
+not activate the pilot.
+
+The approved evidence supplies actor facts only when an otherwise verified ruleset detail
+response omits the actor field. At every applicable retained stage, bracket both current
+detail reads with live effective rule reads for current `main` and verify Required CI.
+Both rulesets must be active branch rulesets with the exact enrolled identity and must
+apply in both live views. A visible actor list must match the enrolled administrator-only
+projection. Missing rulesets, unavailable or inconsistent protection reads, changed rules
+or actors, expired evidence or changed authorization leave the retained route fenced. The
+approved deadline bounds the opening and authority lease and is rechecked through preparation
+and the final retry request. The pilot works with the existing listener credentials
+and needs neither an always-on broker nor an administrative read on each run. Its authority
+covers a retry request under the existing debit rules and grants no bypass of the queue, PR
+requirements or GitHub protection.
+
+Retire the pilot before changing an applicable ruleset or its bypass assignments. Account for
+in-flight work and retain previous debits before another reviewed enrollment. Hidden actor
+edits can leave the visible rules and ruleset metadata unchanged. An actor list identifies
+eligible roles. It gives no evidence about changes to individual membership or delegated
+access. Reassess such changes if they affect the approved automation boundary. Independent
+sender and downstream delivery checks remain required throughout the interval.
 
 ## Preparation and send
 
@@ -162,9 +214,9 @@ receipt can be reused after unrelated visits, with fresh evaluation and proof of
 sole age-wait failure. Retained-original admission binds the authentic earlier opening and
 the original tested merge with ordered parents `[P,H]`, where P is the original base and H
 is the unchanged Renovate source. It requires continuous protected first-parent history
-from P to newer main and visible applicable bypass information. A retained PR base must be
-stable across the independently authenticated PR views and belong to that interval. Live main
-must separately match its exact current tip. An earlier preparation observation and an exact
+from P to newer main and the applicable bypass proof for the selected mode. The retained PR
+base must agree across the independently authenticated PR views and belong to that interval.
+Live main must separately match its exact current tip. An earlier preparation observation and an exact
 historical receipt under the original immutable reader must come from completed successful
 visits. Loss of the visible retained receipt leaves the original fenced.
 

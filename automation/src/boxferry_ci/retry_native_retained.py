@@ -49,6 +49,68 @@ _RETAINED_ADOPTION_REQUESTS = 2
 # Includes the 154-request cold W reproof, fresh retained caller/source and both
 # protected policy module reads, bounded receipt drift, and one pending callback.
 _FINAL_COST = ledger.Cost(166, 145)
+_ADMIN_RULESETS = (
+    (17023551, "Organization", "Strukturpiloten"),
+    (26438060, "Repository", core.PRODUCER_REPOSITORY),
+)
+_ADMIN_ACTORS = (
+    ("OrganizationAdmin", None, "always"),
+    ("RepositoryRole", 5, "always"),
+)
+_ADMIN_BYPASS_MODE = "owner-reviewed-admin-only-v1"
+# W rechecks protection twice. Its legacy baseline prices one detail per bracket.
+_ADMIN_FINAL_REQUESTS = 2
+
+
+@dataclass(frozen=True)
+class AdminOnlyBypass:
+    """The owner-reviewed bypass roster for one protected retained epoch."""
+
+    commitment: str
+    expires_at: datetime
+
+    @classmethod
+    def from_record(cls, row: object) -> AdminOnlyBypass:
+        prep._require(
+            type(row) is dict and set(row) == {"mode", "evidence", "expires"},
+            "retained administrator-only review is malformed",
+        )
+        assert isinstance(row, dict)
+        prep._require(
+            row["mode"] == _ADMIN_BYPASS_MODE and subject._sha(row["evidence"], 64),
+            "retained administrator-only mode or evidence digest is invalid",
+        )
+        expires = fresh_binding.provider_second(row["expires"])
+        prep._require(
+            row["expires"] == expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "retained administrator-only expiry is not canonical UTC",
+        )
+        return cls(
+            retry_routes._digest(
+                "boxferry:native-retained-admin-bypass:v1",
+                subject.NATIVE_REPOSITORY_ID,
+                "retained-original",
+                _REF,
+                row,
+                _ADMIN_RULESETS,
+                _ADMIN_ACTORS,
+            ),
+            expires,
+        )
+
+
+@dataclass(frozen=True)
+class _ProtectionReadback:
+    ordinary: str
+    retained: str
+    admin_bypass: AdminOnlyBypass | None
+
+    def recheck(self, api: core.GitHub) -> bool:
+        return _read_protection(api, self.admin_bypass) == (self.ordinary, self.retained)
+
+
+type ProtectionReader = Callable[[AdminOnlyBypass | None], tuple[str, str]]
+type ProtectionInput = tuple[str, str] | ProtectionReader
 
 
 @dataclass(frozen=True)
@@ -154,7 +216,7 @@ type Acquire = Callable[
         recovery.RetainedBinding,
         dict[str, Any],
         list[dict[str, Any]],
-        tuple[str, str],
+        ProtectionInput,
         str,
         float,
     ],
@@ -170,7 +232,7 @@ class _PricedAcquire(Protocol):
         graph: recovery.RetainedBinding,
         original: dict[str, Any],
         jobs: list[dict[str, Any]],
-        protection: tuple[str, str],
+        protection: ProtectionInput,
         challenge: str,
         deadline: float,
         /,
@@ -272,6 +334,7 @@ class Evidence:
     _receipt: core.VerifiedCandidateReceipt
     _inputs: _WriterInputs
     _protected_depth: _ProtectedDepth | None
+    admin_bypass: AdminOnlyBypass | None = None
 
 
 @dataclass(frozen=True)
@@ -401,9 +464,70 @@ def _publisher_job(api: core.GitHub, run: dict[str, Any], name: str, *, complete
         fresh_binding.job_provider(api, run, name=name, active_states=frozenset({"in_progress"}))
 
 
-def _protection_digests(api: core.GitHub) -> tuple[str, str]:
-    facts, rules = recovery.protection_with_rules(api, "main")
-    return retry_routes._digest((rules, facts["required_ci_binding"])), retry_routes._digest(facts)
+def _protection_digests(
+    api: core.GitHub, admin_bypass: AdminOnlyBypass | None = None
+) -> tuple[str, str]:
+    if admin_bypass is None:
+        facts, rules = recovery.protection_with_rules(api, "main")
+        return retry_routes._digest((rules, facts["required_ci_binding"])), retry_routes._digest(
+            facts
+        )
+
+    prep._require(
+        api.repository == core.PRODUCER_REPOSITORY and datetime.now(UTC) < admin_bypass.expires_at,
+        "retained administrator-only review is out of scope or expired",
+    )
+    rules, binding = recovery.active_queue_protection(api, "main")
+    expected = frozenset(_ADMIN_RULESETS)
+    identities = [
+        (row.get("ruleset_id"), row.get("ruleset_source_type"), row.get("ruleset_source"))
+        for row in rules
+    ]
+    prep._require(
+        all(
+            type(identifier) is int and isinstance(kind, str) and isinstance(source, str)
+            for identifier, kind, source in identities
+        )
+        and set(identities) == expected,
+        "retained administrator-only effective ruleset identities changed",
+    )
+    for identifier, source_type, source in _ADMIN_RULESETS:
+        detail = api.get(f"rulesets/{identifier}?includes_parents=true")
+        prep._require(
+            isinstance(detail, dict)
+            and type(detail.get("id")) is int
+            and (detail["id"], detail.get("source_type"), detail.get("source"))
+            == (identifier, source_type, source)
+            and (detail.get("target"), detail.get("enforcement")) == ("branch", "active"),
+            "retained administrator-only ruleset detail changed",
+        )
+        if "bypass_actors" in detail:
+            actors = recovery._validate_ruleset_bypasses(
+                detail, identifier, f"ruleset {identifier}"
+            )
+            prep._require(
+                len(actors) == len(_ADMIN_ACTORS)
+                and {(row["actor_type"], row["actor_id"], row["bypass_mode"]) for row in actors}
+                == set(_ADMIN_ACTORS),
+                "retained administrator-only visible bypass roster changed",
+            )
+    prep._require(
+        recovery.active_queue_protection(api, "main") == (rules, binding)
+        and datetime.now(UTC) < admin_bypass.expires_at,
+        "retained administrator-only effective rules changed or review expired",
+    )
+    return (
+        retry_routes._digest((rules, binding)),
+        retry_routes._digest(
+            {"required_ci_binding": binding, "admin_bypass": admin_bypass.commitment}
+        ),
+    )
+
+
+def _read_protection(api: core.GitHub, admin_bypass: AdminOnlyBypass | None) -> tuple[str, str]:
+    if admin_bypass is None:
+        return _protection_digests(api)
+    return _protection_digests(api, admin_bypass)
 
 
 def _binding(
@@ -416,10 +540,20 @@ def _binding(
     publisher_job: str,
     *,
     expected_epoch: Epoch | None = None,
-) -> tuple[prep.Binding, ledger.RunScope, datetime, datetime, _ProtectedDepth | None, str]:
+) -> tuple[
+    prep.Binding, ledger.RunScope, datetime, datetime, _ProtectedDepth | None, _ProtectionReadback
+]:
     graph, original = evidence.retained, evidence.original
     candidate = graph.historical
-    ordinary_protection, protection = _protection_digests(api)
+    observed: _ProtectionReadback | None = None
+
+    def read_protection(admin_bypass: AdminOnlyBypass | None) -> tuple[str, str]:
+        nonlocal observed
+        prep._require(observed is None, "retained protection was already acquired")
+        ordinary, retained = _read_protection(api, admin_bypass)
+        observed = _ProtectionReadback(ordinary, retained, admin_bypass)
+        return ordinary, retained
+
     challenge = secrets.token_hex(32)
     authority = acquire(
         api,
@@ -427,19 +561,21 @@ def _binding(
         graph,
         original,
         evidence.jobs,
-        (ordinary_protection, protection),
+        read_protection,
         challenge,
         api.deadline,
     )
     api.check_deadline()
     api.check_scheduled_work()
+    prep._require(observed is not None, "retained protection was not acquired")
+    assert observed is not None
     prep._require(
         type(authority) is RetainedAuthority
         and type(authority.birth) is subject.Subject
         and authority.challenge == challenge
         and authority.target == graph.target
         and authority.reader == reader
-        and authority.protection == protection
+        and authority.protection == observed.retained
         and (expected_epoch is None or authority.epoch_digest == expected_epoch.digest)
         and all(
             subject._sha(value, 64)
@@ -492,13 +628,13 @@ def _binding(
             authority.history,
             retry_routes.attempt_digest(original),
             graph.identity,
-            protection,
+            observed.retained,
         ),
         scope,
         started,
         authority.lease_expires_at,
         _ProtectedDepth.from_authority(authority),
-        ordinary_protection,
+        observed,
     )
 
 
@@ -611,7 +747,7 @@ def prepare_visit(
             and admission_job.enrolled_receipt_base(api, candidate.base, implementation),
             "historical evaluation is not an exact enrolled pass",
         )
-        binding, scope, started, lease, depth, ordinary_protection = _binding(
+        binding, scope, started, lease, depth, protection_readback = _binding(
             api, context, graph, implementation, now, acquire, publisher_job
         )
         earlier, loaded = _preparation(
@@ -651,7 +787,7 @@ def prepare_visit(
                 current = _binding(api, context, graph, implementation, now, acquire, publisher_job)
                 prep._require(
                     current[:3] == (binding, scope, started)
-                    and current[4:] == (depth, ordinary_protection)
+                    and current[4:] == (depth, protection_readback)
                     and max(now, datetime.now(UTC)) < min(lease, current[3], loaded.archive[-1]),
                     "historical publication authority changed or preparation expired",
                 )
@@ -843,7 +979,7 @@ def authenticate(
         prep._require(
             recovery.report_matches(report, candidate), "historical re-evaluation is not a pass"
         )
-        binding, scope, _, lease, depth, ordinary_protection = _binding(
+        binding, scope, _, lease, depth, protection_readback = _binding(
             api,
             context,
             graph,
@@ -854,7 +990,9 @@ def authenticate(
             expected_epoch=expected_epoch,
         )
         prep._require(
-            prior is None or depth == prior._protected_depth,
+            prior is None
+            or (depth, protection_readback.admin_bypass)
+            == (prior._protected_depth, prior.admin_bypass),
             "retained protected ancestry changed between qualification and final proof",
         )
         birth = binding.birth
@@ -898,7 +1036,7 @@ def authenticate(
             observation.preparation == earlier.commitment
             and api.get(f"actions/runs/{receipt.run_id}") == historical.run
             and prep._unchanged(api, graph.retained, birth)
-            and _protection_digests(api) == (ordinary_protection, binding.protection),
+            and protection_readback.recheck(api),
             "historical preparation, original or protection moved during receipt verification",
         )
         core.require_unchanged_admission_status(
@@ -984,7 +1122,16 @@ def authenticate(
             if prior is None
             else prior._inputs
         )
-        return Evidence(proof, state, loaded.raw, historical.raw, receipt, inputs, depth)
+        return Evidence(
+            proof,
+            state,
+            loaded.raw,
+            historical.raw,
+            receipt,
+            inputs,
+            depth,
+            protection_readback.admin_bypass,
+        )
 
 
 @dataclass(frozen=True)
@@ -1349,6 +1496,7 @@ def prepared_retained_visit(
     depth = evidence._protected_depth
     reproof_cost = ledger.Cost(
         _FINAL_COST.requests
+        + (_ADMIN_FINAL_REQUESTS if evidence.admin_bypass is not None else 0)
         + final_source.additional_requests()
         + (0 if depth is None else depth.additional_requests()),
         _FINAL_COST.seconds,

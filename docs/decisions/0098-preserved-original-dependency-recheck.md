@@ -88,8 +88,10 @@ artifact must be explicitly live in a complete bounded listing. The service leav
 already-visible completed receipt in place for the bounded retry. Both receipt routes verify the original immutable
 reader, actual event and tested commit, GitHub Actions Required CI check, and current effective
 ALLGREEN queue rules. The same-run request carries no bypass proof. Historical and label operations
-still require explicit bypass evidence. Receipt discovery supplies readiness only and preserves
-current observations when evidence is unavailable. Queue and historical receipts keep their own
+still require explicit bypass evidence. The separately enrolled BoxFerry-native pilot in
+[ADR 0107](0107-native-dependency-retry-prefix.md#bounded-administrator-only-retained-pilot)
+specifies a bounded proof for its own retained route. Receipt discovery supplies readiness
+only and preserves current observations when evidence is unavailable. Queue and historical receipts keep their own
 candidate bindings.
 The ordinary effect reads the first attempt's jobs and then rechecks its exact
 policy receipt and original run before the request. It treats an original run already spent by either path as consumed, even when the live

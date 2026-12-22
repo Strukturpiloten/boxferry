@@ -174,7 +174,7 @@ class NativeRetainedTests(unittest.TestCase):
         graph: recovery.RetainedBinding,
         original: dict[str, Any],
         jobs: list[dict[str, Any]],
-        protection: tuple[str, str],
+        protection: native.ProtectionInput,
         challenge: str,
         deadline: float,
     ) -> native.RetainedAuthority:
@@ -190,7 +190,8 @@ class NativeRetainedTests(unittest.TestCase):
         self.assertLess(monotonic(), deadline)
         pull = api.get(f"pulls/{self.birth.pr}")
         self.assertEqual(pull["node_id"], self.birth.node)
-        self.assertEqual(protection[1], self.authority.protection)
+        observed = protection if isinstance(protection, tuple) else protection(None)
+        self.assertEqual(observed[1], self.authority.protection)
         return replace(self.authority, challenge=challenge)
 
     def publisher_job(self, run: int, *, completed: bool) -> None:

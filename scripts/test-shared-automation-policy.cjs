@@ -353,6 +353,203 @@
       }
     }
     await checkActualPolicy(local);
+
+    // Rehearse the pair in memory until the reviewed routing is deployed.
+    const maintenanceType = ["lockFileMaintenance"];
+    const fallback = {
+      matchUpdateTypes: maintenanceType,
+      branchTopic: "{{{manager}}}-lock-file-maintenance",
+    };
+    const cargo = {
+      matchManagers: ["cargo"],
+      matchUpdateTypes: maintenanceType,
+      branchTopic: "cargo-lock-file-maintenance",
+    };
+    const routing = [fallback, cargo];
+    const isRouting = (rule) =>
+      routing.some((expected) => rule.branchTopic === expected.branchTopic);
+    const installed = local.packageRules.filter(isRouting);
+    const baseline = local.packageRules.filter((rule) => !isRouting(rule));
+    if (installed.length) {
+      assert.equal(installed.length, routing.length, "one installed routing pair");
+      assert.deepEqual(
+        local.packageRules.slice(0, routing.length).map(({ description, ...rule }) => rule),
+        routing,
+        "the fallback and Cargo override start the package rules in order",
+      );
+    }
+
+    const packageFile = "automation/pyproject.toml";
+    fs.mkdirSync("automation");
+    for (const file of [packageFile, "automation/uv.lock"]) {
+      fs.copyFileSync(path.join(root, file), file);
+    }
+    const cargoLock = "Cargo.lock";
+    const npmLocks = ["automation/devcontainer/package-lock.json", "package-lock.json"];
+    const update = {
+      depName: "serde",
+      packageName: "serde",
+      datasource: "crate",
+      currentValue: "1.0.0",
+      currentVersion: "1.0.0",
+      updates: [{ updateType: "minor", newValue: "1.1.0", newVersion: "1.1.0" }],
+    };
+    const { getManagerConfig } = require(base + "config/index.js");
+    const { getManagerPackageFiles } = require(
+      base + "workers/repository/extract/manager-files.js",
+    );
+    const { branchifyUpgrades } = require(base + "workers/repository/updates/branchify.js");
+    async function plan(packageRules) {
+      const { config } = await resolveConfigPresets(structuredClone({ ...local, packageRules }));
+      const effective = mergeChildConfig(getConfig(), {
+        ...config,
+        baseBranch: "main",
+        defaultBranch: "main",
+        repoIsOnboarded: true,
+        semanticCommits: "disabled",
+        errors: [],
+        warnings: [],
+        remediations: {
+          [cargoLock]: [
+            {
+              depName: "memchr",
+              packageName: "memchr",
+              datasource: "crate",
+              currentVersion: "1.0.0",
+              newVersion: "1.0.1",
+              updateType: "patch",
+            },
+          ],
+        },
+      });
+      const files = {
+        cargo: [
+          { packageFile: "Cargo.toml", lockFiles: [cargoLock], deps: [structuredClone(update)] },
+        ],
+        npm: npmLocks.map((lock) => ({
+          packageFile: lock.replace("package-lock.json", "package.json"),
+          lockFiles: [lock],
+          deps: [],
+        })),
+      };
+      // The real uv manifest is detected by Poetry as well as PEP 621.
+      for (const manager of ["pep621", "poetry"]) {
+        const managerConfig = getManagerConfig(effective, manager);
+        files[manager] = await getManagerPackageFiles({
+          ...managerConfig,
+          fileList: [packageFile],
+        });
+        assert.equal(files[manager].length, 1, manager);
+        for (const dep of files[manager][0].deps) dep.updates = [];
+      }
+      return branchifyUpgrades(effective, files);
+    }
+
+    const before = await plan(baseline);
+    const after = await plan(installed.length ? local.packageRules : [...routing, ...baseline]);
+    const cargoOnly = await plan([cargo, ...baseline]);
+    const incomplete = await plan([
+      cargo,
+      {
+        matchManagers: ["npm"],
+        matchUpdateTypes: maintenanceType,
+        branchTopic: "npm-lock-file-maintenance",
+      },
+      ...baseline,
+    ]);
+    const mixed = "renovate/lock-file-maintenance";
+    const python = mixed + "-python-automation";
+    const cargoTopic = "renovate/" + cargo.branchTopic;
+    const npmTopic = "renovate/npm-lock-file-maintenance";
+    const poetryTopic = "renovate/poetry-lock-file-maintenance";
+    const maintenanceBranches = ({ branches }) =>
+      branches.filter((branch) => branch.isLockFileMaintenance);
+    function maintenancePlan(result) {
+      const branches = maintenanceBranches(result);
+      const topics = Object.fromEntries(
+        branches.map(({ branchName, upgrades }) => [
+          branchName,
+          {
+            managers: [...new Set(upgrades.map((upgrade) => upgrade.manager))].sort(),
+            lockFiles: [...new Set(upgrades.flatMap((upgrade) => upgrade.lockFiles ?? []))].sort(),
+          },
+        ]),
+      );
+      assert.equal(Object.keys(topics).length, branches.length, "one plan per maintenance topic");
+      return topics;
+    }
+
+    const baselinePlan = maintenancePlan(before);
+    const plansPoetry = baselinePlan[mixed]?.managers.includes("poetry") ?? false;
+    const version = require(runtime + "/package.json").version;
+    // The pinned runtime plans lockless Poetry. 45.47.1 skips it at planning.
+    const expectedPoetry = { "44.139.0": true, "45.47.1": false };
+    if (Object.hasOwn(expectedPoetry, version)) {
+      assert.equal(plansPoetry, expectedPoetry[version], "lockless Poetry baseline for " + version);
+    }
+    const cargoPlan = { managers: ["cargo"], lockFiles: [cargoLock] };
+    const npmPlan = { managers: ["npm"], lockFiles: npmLocks };
+    const poetryPlan = { managers: ["poetry"], lockFiles: [] };
+    const pythonPlan = { managers: ["pep621"], lockFiles: ["automation/uv.lock"] };
+    const npmManagers = plansPoetry ? ["npm", "poetry"] : ["npm"];
+    const mixedManagers = ["cargo", ...npmManagers];
+    assert.deepEqual(baselinePlan, {
+      [mixed]: { managers: mixedManagers, lockFiles: [cargoLock, ...npmLocks] },
+      [python]: pythonPlan,
+    });
+    assert.deepEqual(maintenancePlan(cargoOnly), {
+      [cargoTopic]: cargoPlan,
+      [mixed]: { ...npmPlan, managers: npmManagers },
+      [python]: pythonPlan,
+    });
+    assert.ok(cargoOnly.branchList.includes(mixed), "Cargo alone leaves npm on the old topic");
+    const dedicated = { [cargoTopic]: cargoPlan, [npmTopic]: npmPlan, [python]: pythonPlan };
+    assert.deepEqual(maintenancePlan(incomplete), {
+      ...dedicated,
+      ...(plansPoetry ? { [mixed]: poetryPlan } : {}),
+    });
+    assert.equal(incomplete.branchList.includes(mixed), plansPoetry);
+    assert.deepEqual(maintenancePlan(after), {
+      ...dedicated,
+      ...(plansPoetry ? { [poetryTopic]: poetryPlan } : {}),
+    });
+    assert.ok(!after.branchList.includes(mixed), "leave the retained mixed ref out of the plan");
+    const originalWindow = before.branches.find((branch) => branch.branchName === mixed);
+    const originalPython = before.branches.find((branch) => branch.branchName === python);
+    for (const branch of maintenanceBranches(after)) {
+      const original = branch.branchName === python ? originalPython : originalWindow;
+      for (const field of [
+        "schedule",
+        "timezone",
+        "groupName",
+        "automerge",
+        "automergeType",
+        "platformAutomerge",
+        "dependencyDashboardApproval",
+        "minimumReleaseAge",
+        "rebaseWhen",
+      ]) {
+        assert.deepEqual(branch[field], original[field], branch.branchName + " " + field);
+      }
+    }
+    const ordinaryBranches = ({ branches }) =>
+      branches.filter((branch) => !branch.isLockFileMaintenance);
+    const ordinaryUpgrades = ordinaryBranches(after).flatMap((branch) => branch.upgrades);
+    assert.ok(
+      ordinaryUpgrades.some(
+        (upgrade) => upgrade.depName === "serde" && !upgrade.isVulnerabilityAlert,
+      ),
+    );
+    assert.ok(
+      ordinaryUpgrades.some(
+        (upgrade) => upgrade.isVulnerabilityAlert && upgrade.lockFile === cargoLock,
+      ),
+    );
+    assert.deepEqual(ordinaryBranches(after), ordinaryBranches(before));
+    console.log(
+      `Renovate ${version} maintenance baseline: ${mixedManagers.join(", ")}. ` +
+        "Routing and ordinary/security parity passed.",
+    );
     const lateRebase = structuredClone(local);
     lateRebase.rebaseWhen = "behind-base-branch";
     await assert.rejects(() => checkActualPolicy(lateRebase), /rebaseWhen/);

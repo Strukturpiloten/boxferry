@@ -6,6 +6,7 @@ import base64
 import json
 import math
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -13,7 +14,12 @@ from typing import Any
 from . import admission_job, fresh_binding, recovery, retry_native_policy, retry_routes
 from . import eligibility as core
 from . import retry_subject as subject
-from .retry_native_retained import _RETAINED_ADOPTION_REQUESTS, RetainedAuthority
+from .retry_native_retained import (
+    _RETAINED_ADOPTION_REQUESTS,
+    AdminOnlyBypass,
+    ProtectionInput,
+    RetainedAuthority,
+)
 
 POLICY_PATH = retry_native_policy._RETAINED_POLICY_PATH
 # The bound counts advances after P. A longer protected history needs a new price.
@@ -351,10 +357,9 @@ def _policy_blob(api: core.GitHub, base: _Revision, path: str, reused: list[str]
 def _policy(
     api: core.GitHub,
     base: _Revision,
-    protection: tuple[str, str],
+    protection: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], str, retry_native_policy.ProtectedNativePolicy, tuple[str, ...]]:
     reused: list[str] = []
-    ordinary_protection, retained_protection = protection
     oid = base.protected[POLICY_PATH][2]
     policy_bytes = _policy_blob(api, base, POLICY_PATH, reused)
     policy = _json(_blob(api, oid) if policy_bytes is None else policy_bytes)
@@ -368,7 +373,7 @@ def _policy(
         _blob(api, base.protected[recovery.MANIFEST_PATH][2]) if manifest is None else manifest
     )
     _require(
-        set(policy)
+        set(policy) - {"admin_bypass"}
         == {
             "version",
             "route",
@@ -393,7 +398,7 @@ def _policy(
         and policy["reader"] == reader
         and policy_path == admission_job.POLICY
         and policy["catalog"] == retry_routes._digest(catalog)
-        and policy["protection"] == retained_protection
+        and subject._sha(policy["protection"], 64)
         and all(subject._sha(policy[key], 64) for key in ("generation", "cutover", "lineage")),
         "retained prospective authority differs from the protected reader, sender or catalog",
     )
@@ -428,12 +433,35 @@ def _policy(
         paid_record=_policy_blob(api, base, retry_native_policy.PATH, reused),
     )
     _require(
-        (shared.opening.reader, shared.opening.generation, shared.record, shared.opening.protection)
-        == (reader, policy["generation"], policy["cutover"], ordinary_protection)
+        (shared.opening.reader, shared.opening.generation, shared.record)
+        == (reader, policy["generation"], policy["cutover"])
         and shared.consumer_job == fresh_binding.LISTENER_JOB,
         "retained and ordinary history do not share the exact generation and accounting root",
     )
+    if protection is not None:
+        _require(
+            "admin_bypass" not in policy and shared.retained_admin_bypass_sha256 is None,
+            "retained administrator-only review needs a policy-selected protection read",
+        )
+        _require_protection(protection, policy, shared)
     return policy, oid, shared, tuple(sorted(reused))
+
+
+def _require_protection(
+    protection: tuple[str, str],
+    policy: dict[str, Any],
+    shared: retry_native_policy.ProtectedNativePolicy,
+) -> None:
+    _require(
+        type(protection) is tuple
+        and len(protection) == 2
+        and protection[1] == policy["protection"],
+        "retained prospective authority differs from the protected reader, sender or catalog",
+    )
+    _require(
+        protection[0] == shared.opening.protection,
+        "retained and ordinary history do not share the exact generation and accounting root",
+    )
 
 
 def _recorded_slots(context: recovery.ServiceContext) -> frozenset[str]:
@@ -522,7 +550,7 @@ def acquire(
     graph: recovery.RetainedBinding,
     original: dict[str, Any],
     jobs: list[dict[str, Any]],
-    protection: tuple[str, str],
+    protection: ProtectionInput,
     challenge: str,
     deadline: float,
     *,
@@ -584,18 +612,26 @@ def acquire(
         and context.retry_accounting is None
         and context.frontier.get("observation_only") is True
         and candidate.scope == "pull_request"
-        and type(protection) is tuple
-        and len(protection) == 2
-        and all(subject._sha(digest, 64) for digest in protection)
+        and (
+            callable(protection)
+            or (
+                type(protection) is tuple
+                and len(protection) == 2
+                and all(subject._sha(digest, 64) for digest in protection)
+            )
+        )
         and subject._sha(challenge, 64)
         and type(deadline) in {int, float}
         and math.isfinite(deadline),
         "retained policy requires the observation-only protected listener",
     )
-    with retry_routes.scoped_proof_window(api, min(deadline, time.monotonic() + MAX_SECONDS)):
+    with retry_routes.scoped_proof_window(api, deadline), ExitStack() as policy_window:
+        policy_end = time.monotonic() + MAX_SECONDS
+        policy_window.enter_context(api.proof_window(policy_end))
         start = api.requests
+        outer_limit = api.request_limit
         _require(
-            start + requests <= api.request_limit,
+            start + requests <= outer_limit,
             "retained policy has insufficient request headroom",
         )
         api.check_scheduled_work(reserve_requests=requests - 1)
@@ -613,7 +649,7 @@ def acquire(
             expected_protected_bases is None or staged == (expected_retained_adoption is not None),
             "retained adoption does not match the priced proof",
         )
-        policy, oid, shared, reused_policy = _policy(api, chain[0], protection)
+        policy, oid, shared, reused_policy = _policy(api, chain[0])
         observation = recovery.native_observation_proof(
             api, context, graph.target, shared.opening.reader
         )
@@ -626,6 +662,45 @@ def acquire(
         epoch = retry_native_policy.require_epoch(
             shared, chain[0].tree, created_at=context.created_at, now=datetime.now(UTC)
         )
+        admin_bypass = (
+            AdminOnlyBypass.from_record(policy["admin_bypass"])
+            if "admin_bypass" in policy
+            else None
+        )
+        _require(
+            (None if admin_bypass is None else admin_bypass.commitment)
+            == shared.retained_admin_bypass_sha256,
+            "retained administrator-only review differs from the independent native approval",
+        )
+        lease = min(shared.expires, epoch.expires_at)
+        if admin_bypass is not None:
+            _require(
+                callable(protection) and datetime.now(UTC) < admin_bypass.expires_at <= lease,
+                "retained administrator-only review is expired or unbound from this epoch",
+            )
+            lease = admin_bypass.expires_at
+        protection_requests = 0
+        if isinstance(protection, tuple):
+            live_protection = protection
+        else:
+            # Protection was already charged to the enclosing provider budget
+            # before policy selection moved inside this proof. Keep its spend
+            # and time separate from the policy/history allowance. The enclosing
+            # proof window remains active and also clips the resumed deadline.
+            protection_start = api.requests
+            api.request_limit = outer_limit
+            policy_window.close()
+            protection_clock = time.monotonic()
+            live_protection = protection(admin_bypass)
+            policy_end += time.monotonic() - protection_clock
+            policy_window.enter_context(api.proof_window(policy_end))
+            protection_requests = api.requests - protection_start
+            _require(
+                start + requests + protection_requests <= outer_limit,
+                "retained policy has insufficient request headroom after protection",
+            )
+            api.request_limit = start + requests + protection_requests
+        _require_protection(live_protection, policy, shared)
         opening = _opening(api, candidate, original, jobs, policy["reader"])
         routing_since = fresh_binding.provider_second(policy["routing_since"])
         _require(
@@ -704,17 +779,17 @@ def acquire(
         _require(
             _pull(api, graph, opening) == pr_base
             and core.target_revision(api, "main") == graph.target
-            and datetime.now(UTC) < min(shared.expires, epoch.expires_at),
+            and datetime.now(UTC) < lease,
             "retained PR, protected target or owner control window moved during proof",
         )
         api.check_scheduled_work()
         api.check_deadline()
-        assert api.requests - start <= requests
+        assert api.requests - start - protection_requests <= requests
         return RetainedAuthority(
             birth,
             graph.target,
             policy["reader"],
-            protection[1],
+            live_protection[1],
             retry_routes._digest("boxferry:native-retained-policy:v1", oid),
             policy["cutover"],
             policy["generation"],
@@ -732,7 +807,7 @@ def acquire(
                 sorted((alias.kind, alias.value) for alias in aliases),
             ),
             challenge,
-            min(shared.expires, epoch.expires_at),
+            lease,
             epoch_digest=epoch.digest,
             protected_bases=bases,
             writer_depth=writer_depth[0],
