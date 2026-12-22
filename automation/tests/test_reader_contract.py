@@ -269,6 +269,55 @@ class ReaderContractTests(unittest.TestCase):
         with self.assertRaises(subject.EligibilityError):
             subject.reader_contract(b"#" * (subject.MAX_FILE_BYTES + 1))
 
+    def test_cache_reuses_exact_bytes_but_rejects_changed_or_oversized_source(self) -> None:
+        cache = subject._cached_reader_contract
+        cache.cache_clear()
+        self.addCleanup(cache.cache_clear)
+        source = b"ADMISSION_READER_CONTRACT = 2  # cache regression\n"
+        with patch.object(subject.ast, "parse", wraps=subject.ast.parse) as parse:
+            self.assertEqual(subject.reader_contract(source), 2)
+            self.assertEqual(subject.reader_contract(bytes(bytearray(source))), 2)
+            parse.assert_called_once_with(source)
+
+            for changed, reason in (
+                (source.replace(b"= 2", b"= 3"), "unknown or malformed capability"),
+                (source.replace(b"= 2", b"= ("), "capability source is malformed"),
+            ):
+                for _ in range(2):
+                    with self.assertRaisesRegex(subject.EligibilityError, reason):
+                        subject.reader_contract(changed)
+            self.assertEqual(parse.call_count, 5)
+
+            with (
+                patch.object(subject, "MAX_FILE_BYTES", len(source) - 1),
+                self.assertRaisesRegex(subject.EligibilityError, "exceeds its byte bound"),
+            ):
+                subject.reader_contract(source)
+            self.assertEqual(parse.call_count, 5)
+
+            second_source = source + b"# second source\n"
+            self.assertEqual(subject.reader_contract(second_source), 2)
+            self.assertEqual(subject.reader_contract(source + b"# third source\n"), 2)
+            self.assertEqual(cache.cache_info().currsize, 2)
+            parse.reset_mock()
+            self.assertEqual(subject.reader_contract(second_source), 2)
+            parse.assert_not_called()
+            self.assertEqual(subject.reader_contract(source), 2)
+            parse.assert_called_once_with(source)
+
+    def test_bytes_subclass_uses_the_original_parser(self) -> None:
+        class UncacheableBytes(bytes):
+            def __hash__(self) -> int:
+                raise AssertionError("bytes subclasses are not cache keys")
+
+        self.addCleanup(subject._cached_reader_contract.cache_clear)
+        source = b"ADMISSION_READER_CONTRACT = 2  # subclass regression\n"
+        self.assertEqual(subject.reader_contract(source), 2)
+        with patch.object(subject.ast, "parse", wraps=subject.ast.parse) as parse:
+            subclass = UncacheableBytes(source)
+            self.assertEqual(subject.reader_contract(subclass), 2)
+            parse.assert_called_once_with(subclass)
+
     def test_receipt_requires_exact_tested_base(self) -> None:
         api = Mock(spec=subject.GitHub)
         api.repository = "Strukturpiloten/boxferry"

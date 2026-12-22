@@ -38,7 +38,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from enum import IntFlag, auto
-from functools import partial
+from functools import lru_cache, partial
 from hmac import compare_digest
 from http.client import HTTPException
 from pathlib import Path
@@ -7394,6 +7394,12 @@ def reader_contract(content: bytes) -> int:
     """Inspect an immutable reader's own static capability, never an artifact flag."""
     if len(content) > MAX_FILE_BYTES:
         raise EligibilityError("admission reader capability source exceeds its byte bound")
+    if type(content) is bytes:
+        return _cached_reader_contract(content)
+    return _parse_reader_contract(content)
+
+
+def _parse_reader_contract(content: bytes) -> int:
     try:
         tree = ast.parse(content)
     except (SyntaxError, ValueError) as error:
@@ -7419,6 +7425,10 @@ def reader_contract(content: bytes) -> int:
     ):
         raise EligibilityError("admission reader declares an unknown or malformed capability")
     return 2
+
+
+# Cache only successful parses of exact, size-bounded source bytes.
+_cached_reader_contract = lru_cache(maxsize=2)(_parse_reader_contract)
 
 
 @dataclass(frozen=True)
