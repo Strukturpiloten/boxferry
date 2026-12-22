@@ -54,6 +54,10 @@ only an explicit visible list, including an empty list, provides bypass facts.
 OrganizationAdmin IDs are ignored by GitHub and can be explicitly null; the
 reviewed RepositoryRole bypass still requires integer ID 5 and mode `always`.
 Diagnostics identify bounded ruleset/source facts without response bodies.
+The separately enrolled BoxFerry-native pilot in
+[ADR 0107](0107-native-dependency-retry-prefix.md#bounded-administrator-only-retained-pilot)
+has its own bounded evidence contract. This ADR's live visibility requirement applies to
+its existing routes.
 
 A completed trusted artifact first persists separate reports and a prepared
 reservation. A later completed receipt can authorize one logical effect, keyed

@@ -276,6 +276,7 @@ class ProtectedNativePolicy:
     preactivation: _Preactivation | None = None
     topic_controls: lineage.TopicControls | None = None
     epoch: dict[str, Any] | None = None
+    retained_admin_bypass_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1348,11 +1349,19 @@ def _policy(
         "topic_controls",
         "preactivation",
         "epoch",
+        "retained_admin_bypass_sha256",
     ):
         if optional in decoded:
             fields += " " + optional
     row = _object(decoded, fields)
     record = hashlib.sha256(raw).hexdigest()
+    retained_admin_bypass_sha256 = None
+    if "retained_admin_bypass_sha256" in row:
+        _require(
+            approval.record_sha256 is not None and "epoch" in row,
+            "retained administrator review requires exact native approval and epoch",
+        )
+        retained_admin_bypass_sha256 = _hash(row["retained_admin_bypass_sha256"])
     owner_evidence = _digest({key: value for key, value in row.items() if key != "owner_evidence"})
     _require(
         (row["schema"], row["repository_id"], row["topic"])
@@ -1518,6 +1527,7 @@ def _policy(
         preactivation=preactivation,
         topic_controls=topic_controls,
         epoch=row.get("epoch"),
+        retained_admin_bypass_sha256=retained_admin_bypass_sha256,
     )
 
 

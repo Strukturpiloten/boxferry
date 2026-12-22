@@ -1644,6 +1644,8 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
             "scripts/test-git-source-renovate.cjs",
             "automation/tool-artifacts.json",
         )
+        if script == "scripts/test-shared-automation-policy.cjs":
+            files = (*files, "automation/pyproject.toml", "automation/uv.lock")
         if (ROOT / PREPARATION_PATH).exists():
             files = (*files, PREPARATION_PATH)
         pin = json.loads((ROOT / ".github/automation.json").read_text())["revision"]

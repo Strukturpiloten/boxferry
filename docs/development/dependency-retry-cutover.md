@@ -8,7 +8,7 @@ An ordinary retry uses a completed exact receipt for the active candidate. The l
 
 The listener can find the receipt in its previous checkpoint or through the candidate status's completed service run. Both paths use the same receipt and writer checks. Discovery uses at most 12 requests and ten seconds per lookup, including archive redirects, while reserving 32 requests and 40 seconds for service work. An unfinished publisher's success status cannot replace an authenticated completed receipt. A newer policy wait or failure blocks reuse even if its archive expires. A new exact evaluation can publish its own URL and become usable after the publisher completes. Uncertain discovery leaves the existing status discoverable. Ordinary readers on an admitted base use a status scoped to their immutable source and PR. Late publication by a legacy shared-context writer cannot replace that scoped result. The waiter uses the same scope on a failed-jobs-only attempt 2. Queue and legacy read paths retain their existing context. The listener accounts for the tested commit, original run, PR and source head before sending the request. An ambiguous response consumes the same allowance.
 
-The listener's declared scopes cover effective branch rules and Actions check evidence. Repository ruleset bypass actors can be hidden from this token and remain unknown. Historical and retained-original recovery and rebase handoffs still require visible bypass evidence under [ADR 0095](../decisions/0095-bounded-older-base-dependency-recovery.md). Each repository needs an observation-only rehearsal of the exact fixed-step log and signed-hop reads under its actual listener token. Confirm this access before enabling effects. An unsupported legacy receipt format or inaccessible log leaves that original attempt fenced. [Effective rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) · [Ruleset visibility](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset) · [Workflow step logs](https://docs.github.com/en/rest/actions/workflow-jobs#download-step-logs-for-a-workflow-run-job)
+The listener's declared scopes cover effective branch rules and Actions check evidence. Repository ruleset bypass actors can be hidden from this token and remain unknown. Historical and retained-original recovery and rebase handoffs require visible bypass evidence under [ADR 0095](../decisions/0095-bounded-older-base-dependency-recovery.md) by default. The [bounded BoxFerry pilot](#bounded-administrator-only-retained-pilot) is available only through separate protected enrollment. Each repository needs an observation-only rehearsal of the exact fixed-step log and signed-hop reads under its actual listener token. Confirm this access before enabling effects. An unsupported legacy receipt format or inaccessible log leaves that original attempt fenced. [Effective rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) · [Ruleset visibility](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset) · [Workflow step logs](https://docs.github.com/en/rest/actions/workflow-jobs#download-step-logs-for-a-workflow-run-job)
 
 Retained-graph and retained-original retries publish the historical report under the context selected by the original immutable reader at its protected tested base. An adopted reader uses its own PR and authority context. A legacy reader at a base without the record uses the shared context. A historical failed-jobs request needs a prior completed, exact report that the original waiter can discover in that context. A current publication alone cannot authorize an effect. The historical evidence kind, retained-original queue requirement and stricter protections still apply. A newer hold blocks reuse of an old pass. An authority handoff cannot publish a receipt on behalf of the old reader.
 
@@ -152,7 +152,8 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    `status: "visible"` for both organization ruleset 17023551 and repository ruleset 26438060.
    Each visible entry includes `actor_count` and `actors_sha256` for the validated actor
    projection. The statuses `omitted`, `unavailable` and `not-read`, an unstable rules
-   bracket, or a missing log line leave retained visibility unqualified. Ordinary effects
+   bracket, or a missing log line leave live retained visibility unqualified. A separately
+   approved administrator-only pilot has its own independent evidence. Ordinary effects
    still require actual effective rules and Required CI. The diagnostic supplies no retry
    authority and does not replace the live protection reads.
 
@@ -232,9 +233,10 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    reproof, in addition to the signed ancestry reads. The existing cold retained authority
    ceiling stays 67 requests. The final reproof must confirm G and its landing time again.
    Require the landing within the live epoch and strictly before the original opens.
-   Require separately approved retained controls and actual applicable bypass visibility
-   before the opening. Each retained stage checks that protection. Keep retained dormant if
-   the evidence, remaining time or priced capacity cannot support it.
+   Require separately approved retained controls and applicable bypass proof before the
+   opening. Verify live bypass visibility by default. Use the bounded BoxFerry pilot only
+   when its separate enrollment qualifies. Each retained stage checks current protection.
+   Keep retained dormant if the evidence, remaining time or priced capacity cannot support it.
 
    The staged send can reuse startup tree and blob identities within that scheduled visit
    for dispatch and authorization. Both phases still recheck local source and read live
@@ -280,6 +282,50 @@ must agree across the authenticated PR reads and lie on the protected first-pare
 In both cases record the separate protected queue result against current main. Preserve known
 spends and unresolved historical restrictions throughout. The finite preparation window closes on expiry or exhausted
 capacity. A new window requires separate review and accounted continuity.
+
+### Bounded administrator-only retained pilot
+
+Use this option only for the separately approved native retained-original route in BoxFerry.
+Confirm the exact org ruleset 17023551 and repo ruleset 26438060 apply to protected `main`.
+Obtain matching independent authenticated observations of each ruleset's identity, applicable
+protection and complete visible bypass list. Preserve the observed administrator-only lists,
+their identity and chronology in the reviewed evidence. Each list must contain exactly
+`OrganizationAdmin` with actor ID `null` and `RepositoryRole` with integer ID 5, both in
+`always` mode. Enrollment requires complete visible lists and matching observations. Obtain
+the owner's explicit commitment to keep the reviewed administrator-only bypass assignments
+fixed. Set the retained policy v1's optional `admin_bypass` object to the
+`owner-reviewed-admin-only-v1` mode, the review's lowercase SHA-256 in `evidence`, and the
+canonical UTC deadline in `expires`. The deadline cannot exceed either the common policy
+expiry or the preparation epoch expiry. The preparation epoch lasts at most twelve days. Bind the review and the exact ruleset and administrator actor projection
+through the common policy's `retained_admin_bypass_sha256` and its existing independent
+approval. If using staged admission, include those exact retained bytes in the precommitted
+policy. Complete the source, evidence and inactive protection checks before separate protected
+admission. Collect hosted qualification evidence from the admitted pilot, including the actual
+retained retry and its separate fresh protected queue validation.
+
+Use the existing listener token and check the live effective rules and Required CI for
+current `main` at each applicable retained stage. Read both active branch ruleset details
+between two live effective-rule reads. Both rulesets must have the enrolled identities and
+apply in both views. Use the approved actor facts only when an otherwise verified detail
+response omits its actor field. A visible list must match the approved administrator-only
+projection. Refuse on observable drift, an unknown ruleset, incomplete live protections,
+an inconsistent list, stale or missing enrollment evidence or expiry.
+The operator obtains administrative observations for the bounded approval. The service uses
+no wider credential, broker or per-run administrative read.
+
+Keep the exact PR, original tested graph, immutable reader, original CI attempt and
+Required CI proof, completed retained receipt and one-use preparation debit. Obtain the
+separate mandatory fresh protected queue validation against current main even when the
+original retry passes. Leave ordinary same-base roles, legacy and default policy, and the
+supplier and #362 requirements as specified above.
+
+Retire the pilot before changing protection or a bypass assignment. Account for in-flight
+sends and committed debits before changes take effect. For an unexpected protection or bypass
+change, retire the pilot and reconcile outstanding work before a new reviewed enrollment.
+The listener can refuse changes it observes. Hidden actor-list edits and changes to individual
+membership or delegated access can leave visible metadata unchanged. Reassess membership
+and delegation changes when they affect the approved automation boundary. Keep independent
+sender coverage and downstream delivery checks in force.
 
 ## Activation and continuity
 
