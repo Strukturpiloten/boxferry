@@ -80,6 +80,8 @@ Before opening or updating a PR, follow the [local validation selection policy](
 
 The assigned worker runs validation. Record the checked commit or source snapshot, commands and results, CI and artifact links or paths, and any unverified outcomes. For reruns, identify the original attempt and the attempt that produced the reported evidence. If a check fails or work is blocked, preserve the evidence and report the cause and completed work to the parent.
 
+Cleanup is part of task completion. The architect collects worker cleanup reports, assigns outstanding cleanup to its owner or a replacement worker, and accounts for retained resources before declaring the task complete. Missing cleanup evidence is an incomplete handoff.
+
 The architect reviews the actual deliverables and evidence against the user's requirements. Independent reviewers assess the requirements and evidence within their assignment. Before committing or pushing, the integration worker verifies that the exact content matches the reviewed changes and validation evidence. For an authorized merge, the integration worker follows the safeguards in [Repository and GitHub scope](#repository-and-github-scope).
 
 A review-only assignment ends after the review and report. Monitoring, merging, and further changes require inclusion in the user's requested outcome.
@@ -94,10 +96,24 @@ The implementation owner diagnoses failures or makes fixes and commissions fresh
 
 ## Temporary data and worktree cleanup
 
-At the end of its assignment, each worker removes the temporary files, disposable checkouts, and regeneratable build outputs it created and no longer needs. Preserve logs, artifacts, and source needed for review or follow-up, and include their paths in the handoff.
+### Repository-local temporary data
 
-When asked to clean up older data, inspect each candidate for active use, recoverability, and references from other work. Remove only verified disposable data. Report uncertain paths with their size and the reason they were kept.
+All agents must place agent-controlled scratch data in unique task and worker directories under `tmp/` at the root of the repository checkout or worktree they are working in, using `tmp/<task-id>/<worker-id>/`. Create these directories on demand, record their paths when creating them, and keep their contents out of commits. Use this location for temporary scripts, downloads, logs, test artifacts, disposable checkouts, and other scratch files. Configure temporary directories for child commands with a command-scoped absolute `TMPDIR` (and `TMP` or `TEMP` where supported). Do not change global temporary-directory settings. When a tool requires another location, record the path and reason and apply the same ownership and cleanup rules there.
 
-The assigned integration worker handles Git worktree cleanup. Before removing a worktree, verify that it is inactive, that the worktree and index are clean, and that any local commits are preserved. For merged PRs, confirm that the worktree’s exact head was included in the merge, including squash merges. Use Git or Orca’s worktree removal command and verify the remaining registrations afterward.
+Each worker owns the temporary resources and disposable task-specific build outputs it creates, including resources outside `tmp/`. Preserve shared build caches and existing user data. Remove disposable resources as soon as they are no longer needed and before the assignment ends. Include failed and cancelled operations when execution is still possible. Keep only the evidence needed for review or reproduction, with an explicit removal condition.
 
-Report what was removed, how much space was recovered when measurable, and what still needs attention.
+### Cleanup evidence and completion
+
+Every worker handoff must report the paths created, what was removed, and space recovered when measurable. For each retained resource, report its path, size, owner, reason, and the condition for removal. Explicitly report when no temporary resources were created. Do not describe apparent file sizes as recovered filesystem space when snapshots or shared extents make that uncertain.
+
+The architect includes cleanup results and outstanding retained resources in the final task report.
+
+### Historical cleanup
+
+At the start of repository maintenance tasks, inspect previously retained agent resources and abandoned temporary directories. Standing authorization covers removal of verified disposable agent-created resources that are no longer needed for active work, review, or reproduction. Inspect active use, recoverability, and references from other work before removal. Preserve user-created data, unknown resources, active work, and unpublished changes. Never delete based solely on age or naming patterns, and never clear the shared `tmp/` directory indiscriminately. Report uncertain paths with their size and reason for retention.
+
+### Git worktrees
+
+Only the assigned integration worker removes Git worktrees, including those under `tmp/`. It handles cleanup after a verified task-related merge and during historical cleanup. Before removing a worktree, verify that it is inactive, that the worktree and index are clean, and that any local commits are preserved. Inspect untracked and ignored files, including its `tmp/`, for evidence or other data that must be retained. Preserve required data before removal. For merged PRs, confirm that the worktree's exact head was included in the merge, accounting for squash merges. Use Git or Orca's worktree removal command and verify the remaining registrations afterward.
+
+Report removed worktrees, space recovered when measurable, and retained worktrees with their paths, sizes, owners, and reasons for retention and removal conditions.
