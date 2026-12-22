@@ -1680,6 +1680,34 @@ class AdmissionReceiptContextTests(unittest.TestCase):
                 self.assertEqual(len(self.api.posts), before_count)
                 self.assertTrue(self.api.responses[path][0]["target_url"].endswith("/2003"))
 
+    def test_same_head_pass_is_not_republished_on_publisher_timestamp_disagreement(self) -> None:
+        self.visit(1, "pull_request")
+        route = f"commits/{N}/statuses?per_page=100"
+        original_page = deepcopy(self.api.items(route))
+        (status,) = original_page
+        self.assertEqual(
+            (status["context"], status["state"]), (self.context("pull_request"), "success")
+        )
+        original_posts = deepcopy(self.api.posts)
+        exact = self.api.responses["actions/runs/2001/attempts/1"]
+        later = core.utc(exact["updated_at"]) + timedelta(seconds=1)
+
+        with patch.dict(exact, updated_at=later.isoformat()):
+            with self.assertRaisesRegex(core.EligibilityError, "exact publisher attempt changed"):
+                self.receipt("pull_request")
+            refused = self.visit(2, "pull_request")
+
+        self.assertNotIn(N, refused["reports"])
+        self.assertEqual(self.api.posts, original_posts)
+        self.assertEqual(self.api.items(route), original_page)
+
+        # Matching provider clocks let normal evaluation reuse the original receipt.
+        confirmed = self.visit(3, "pull_request")
+        self.assertEqual(confirmed["reports"][N]["status"], "pass")
+        self.assertEqual(self.api.posts, original_posts)
+        self.assertEqual(self.api.items(route), original_page)
+        self.hosted_read("pull_request", "pass", publisher=2001)
+
     def test_distinct_head_writer_refuses_unknown_publishers_and_ambiguous_evidence(self) -> None:
         for case in (
             "wrong publisher",
