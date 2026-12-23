@@ -2,7 +2,8 @@
 (async () => {
   const assert = require("node:assert/strict");
   const fs = require("node:fs");
-  const [runtimeArg, rootArg, selectedArg] = process.argv.slice(2);
+  const [runtimeArg, rootArg, selectedArg, supplierArg] = process.argv.slice(2);
+  assert.ok(supplierArg === undefined || supplierArg === "--expect-dedicated-cargo");
   const os = require("node:os");
   const path = require("node:path");
   const runtime = path.resolve(runtimeArg);
@@ -370,7 +371,7 @@
       routing.some((expected) => rule.branchTopic === expected.branchTopic);
     const installed = local.packageRules.filter(isRouting);
     const baseline = local.packageRules.filter((rule) => !isRouting(rule));
-    if (installed.length) {
+    if (installed.length || supplierArg === "--expect-dedicated-cargo") {
       assert.equal(installed.length, routing.length, "one installed routing pair");
       assert.deepEqual(
         local.packageRules.slice(0, routing.length).map(({ description, ...rule }) => rule),

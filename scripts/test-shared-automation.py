@@ -1721,6 +1721,8 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
                     directory,
                     str(scratch / ".native-presets"),
                 ]
+                if (ROOT / "automation/data/retry-native-observations.json").is_file():
+                    command.append("--expect-dedicated-cargo")
             else:
                 command = [
                     str(runtime / "node"),

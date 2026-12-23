@@ -1,0 +1,24 @@
+{
+  "admin_bypass": {
+    "evidence": "5e2ad75ca892a39b36014af64d3d1ab8a5340093d543c96c372f8465952f3d1e",
+    "expires": "2027-01-08T12:00:00Z",
+    "mode": "owner-reviewed-admin-only-v1"
+  },
+  "catalog": "a0b12ad0c296ffc9b8157f235080b17369f78e8475388fe5596d2cd9921e036f",
+  "ci": 324427239,
+  "cutover": "8493c22406e4943c9c000b7fb7f2caaefe97fae4facc283d6e1ca6bfed9f55b8",
+  "generation": "ea4132496807d25ff3847dc9f9c6d01fadfb004614c303972f72586bde45be28",
+  "lineage": "9060e030cd7e6baae86b44ee54c1a2d921a79b95c2377f522d7132e5e2525c89",
+  "protection": "f18c8134225307745be8f75a1c51df12725071d58c6f161739ed24f174edd7a3",
+  "reader": "b50c4491d5190b8f047e91d6598095a0fcdc1dbc",
+  "repository_id": 1318220645,
+  "route": "retained-original",
+  "routing_since": "2026-12-27T12:00:00Z",
+  "sender": [406525455, 1, "schedule", ".github/workflows/dependency-eligibility.yml"],
+  "shared_history": {
+    "owner_evidence": "79cecfd1fce3c6bf74bacbe9b91ee31ffde5c447a480cf99e6ef790da5fa6348",
+    "record": "8493c22406e4943c9c000b7fb7f2caaefe97fae4facc283d6e1ca6bfed9f55b8",
+    "source_inventory": "92e8451549704682f69d278ba6c213069292bc9e3bb8ac28ced0cbbc4d3555fe"
+  },
+  "version": 1
+}

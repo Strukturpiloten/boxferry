@@ -1,0 +1,21 @@
+{
+  "consumer": {
+    "blob": "952e61a4b09f7b0e51d4a35fd081c6fbd44c10ba",
+    "job": "Trusted dependency metadata / Trusted dependency metadata",
+    "path": ".github/workflows/dependency-eligibility.yml",
+    "workflow_id": 406525455
+  },
+  "dispatch_actor_id": 41898282,
+  "expires_at": "2027-01-08T12:00:00Z",
+  "implementation": "b50c4491d5190b8f047e91d6598095a0fcdc1dbc",
+  "last_ordinal": 2,
+  "opens_at": "2026-12-27T12:00:00Z",
+  "preparation": {
+    "blob": "221bf7863d4a1a35c950e796c897214398df82f5",
+    "job": "Dependency retry preparation",
+    "path": ".github/workflows/dependency-retry-prepare.yml",
+    "workflow_id": 461735216
+  },
+  "repository_id": 1318220645,
+  "schema": "boxferry.retry-prefix-epoch.v1"
+}
