@@ -2428,7 +2428,17 @@ def _observation_tree(
     entries = _inventory_from_tree(tree, modes)
     forbidden = {CUTOVER_PATH}
     if before_root:
-        forbidden.update((_NATIVE_OBSERVATION_PATH, _NATIVE_APPROVAL_PATH, _NATIVE_EPOCH_PATH))
+        forbidden.update(
+            (
+                _NATIVE_OBSERVATION_PATH,
+                _NATIVE_APPROVAL_PATH,
+                _NATIVE_EPOCH_PATH,
+                "automation/data/retry-native-policy.json",
+                NATIVE_RETAINED_POLICY_PATH,
+                ".github/dependency-native-retained-policy.staged.json",
+                ".github/dependency-retry-accounting.json",
+            )
+        )
     if any(entry["path"] in forbidden for entry in tree["tree"]) or any(
         modes.get(path) != "100644" or entries.get(path) != blob for path, blob in expected.items()
     ):
@@ -2954,6 +2964,34 @@ def _restore_deferred_observations(
     return run, state
 
 
+def _transitional_observation_publisher(
+    api: core.GitHub,
+    row: dict[str, Any],
+    exact: dict[str, Any],
+    summary: dict[str, Any],
+    reader: str,
+) -> dict[str, str]:
+    """Bind the complete census and latest publisher to the original attempt."""
+    from .admission_job import PUBLISHER_FIELDS
+
+    if not all(key in row for key in PUBLISHER_FIELDS) or tuple(
+        row[key] for key in PUBLISHER_FIELDS
+    ) != tuple(exact.get(key) for key in PUBLISHER_FIELDS):
+        raise RecoveryRefused("native observation transitional callback is not exact")
+    # The stock success-page protocol allows an id/ordinal projection. Any
+    # additional supplied provider fields must retain their original meaning.
+    if summary.get("id") != exact["id"] or any(
+        summary[key] != exact.get(key)
+        for key in (*PUBLISHER_FIELDS, "actor", "triggering_actor", "pull_requests")
+        if key in summary
+    ):
+        raise RecoveryRefused("native observation transitional callback success listing changed")
+    identity = checkpoint_publisher(exact, api, reader)
+    if checkpoint_publisher(row, api, reader) != identity:
+        raise RecoveryRefused("native observation transitional callback is not exact")
+    return {"reader": reader, "attempt_digest": identity[0], "publisher_digest": identity[1]}
+
+
 def _bootstrap_observation(
     api: core.GitHub,
     current: dict[str, Any],
@@ -3000,13 +3038,17 @@ def _bootstrap_observation(
     ]
     if len(successes) > _MAX_OBSERVATION_BOOTSTRAP_SUCCESSES:
         raise RecoveryRefused("native observation bootstrap success coverage exceeds its bound")
+    active_seen = False
     for row in recent:
         caller, source = row["head_sha"], core.service_revision(row)
         created = core.utc(row["created_at"])
         if caller == rehearsal and source == original["reader"] and created <= adopted:
+            if active_seen:
+                raise RecoveryRefused("native observation bootstrap writer source moved backward")
             continue
         if caller not in active or source != implementation or created < adopted:
             raise RecoveryRefused("native observation bootstrap writer source is not protected")
+        active_seen = True
 
     state = _open_observation_checkpoint(
         api,
@@ -3032,6 +3074,10 @@ def _bootstrap_observation(
     assert_observation_carry(held, state)
     opened = []
     original_prior = prior
+    # A queued receiving run can predate the final inactive callback's completion.
+    # Its actual service start, and every already-published deferred observation,
+    # are independent upper bounds. Neither changes the reviewed adoption bound.
+    receiving = min([now, *(core.utc(state["observed_at"]) for _, state in deferred or [])])
     for row in successes:
         exact = newest if row["id"] == newest["id"] else _listed_observation(api, row, branch)
         if (
@@ -3040,9 +3086,54 @@ def _bootstrap_observation(
             or (exact["event"] == "schedule" and original["reader"] != implementation)
         ):
             raise RecoveryRefused("native observation bootstrap successful writer source changed")
+        through = adopted
+        publisher = None
+        crossing = not _observation_completed_before(core.utc(exact.get("updated_at")), adopted)
+        if crossing:
+            # Only the independently authenticated callback class is relevant.
+            # No triggering payload, eligibility, or effect authority is inferred.
+            if (
+                row is not successes[-1]
+                or exact["event"] != "workflow_run"
+                or original["reader"] != implementation
+                or not _observation_completed_before(core.utc(exact["created_at"]), adopted)
+                or not _observation_completed_before(adopted, core.utc(exact.get("updated_at")))
+            ):
+                raise RecoveryRefused("native observation transitional callback is not exact")
+            through = receiving
+            summary = next((item for item in listed if item["id"] == exact["id"]), {})
+            publisher = _transitional_observation_publisher(
+                api, row, exact, summary, implementation
+            )
         later = _open_observation_checkpoint(
-            api, exact, implementation, branch, now, adopted, verified_head=True
+            api,
+            exact,
+            implementation,
+            branch,
+            now,
+            through,
+            verified_head=True,
+            reviewed_publisher=publisher,
         )
+        if crossing and (
+            any(
+                key in later
+                for key in (
+                    core.NATIVE_OBSERVATION_ROOT,
+                    core.NATIVE_OBSERVATION_DEFERRED,
+                    core.NATIVE_OBSERVATION_INTERRUPTED,
+                    core.NATIVE_RETAINED_PREPARATION_LOCATOR,
+                    "scoped_retained_observation",
+                )
+            )
+            or any(
+                later.get(key, {}) != state.get(key, {})
+                for key in ("reruns", "ordinary_subjects", "recoveries")
+            )
+        ):
+            raise RecoveryRefused(
+                "native observation transitional callback contains new authority or spend"
+            )
         _observation_chain(prior, state, later)
         opened.append(exact)
         prior, state = exact, later

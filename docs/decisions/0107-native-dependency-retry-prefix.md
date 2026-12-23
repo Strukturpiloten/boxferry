@@ -199,6 +199,17 @@ root on F's direct signed successor. The historical cancellation earns no public
 refund or settlement of inherited uncertainty. Qualify the reader separately and keep
 the existing limits.
 
+Cold restore can carry one final `workflow_run` success from signed inactive F with the same
+pinned reader as its direct signed successor B. Its creation must strictly precede B's protected
+landing. Its verified completion must strictly follow that landing and strictly precede the live
+visit's service evaluation and any earlier deferred observation. The reviewed checkpoint and the
+other successes from inactive F complete before B lands, and all F rows precede the active caller
+rows in the census. The callback counts against the existing limit of four intervening successes.
+Require exact publisher agreement and the original live observation-only archive. Carry ages, gaps
+and pending writers with exact equality of the retry, ordinary subject and recovery ledgers. A
+native continuation marker or retained preparation state disqualifies the archive. Triggering CI,
+scheduler causality and any effect or settlement require their own evidence.
+
 The native trial can price two weekly opportunities in one upfront window. The second may
 need a fresh 72-hour hold and subsequent S, R and W observations. A second attempt needs a
 new independently authenticated opening after disposition of the first PR, with prior spend
