@@ -166,6 +166,23 @@ their own role. Preparation registration, a new branch or a new reader pin grant
    coherent pins and requalify the new signed F with fresh rehearsal and pre-root observation.
    Hold activation if the transition does not fit the bounded proof.
 
+   The first cold restore can carry one final successful `workflow_run` on signed inactive F
+   across B's landing. It must use the same pinned reader as B and have been created strictly
+   before the landing. Require completion strictly after the landing and before the live visit
+   starts service evaluation. If restoring deferred visits, require completion before their earliest
+   observation as well. A whole-second tie leaves the sequence unqualified. This callback counts
+   against the four intervening successful publishers. The reviewed checkpoint and other successes
+   from inactive F still complete before B lands. All F rows must precede the active caller rows in
+   the census, including failures and skips.
+
+   Require exact census, latest run and first-attempt agreement and the original live archive.
+   Verify that F lacks every protected retry control. The observation-only archive can add ages,
+   gaps and pending observations while preserving inherited state and the exact retry, ordinary
+   subject and recovery ledgers. A native continuation marker or retained preparation state
+   disqualifies the archive. Bind any triggering CI payload, scheduler cause or replacing request
+   with separate evidence. A second late success, conflicting evidence or insufficient budget
+   leaves native sends fenced.
+
    An outage before the exact observation root is authenticated may interrupt continuity.
    Bounded recovery can reopen at most two authenticated deferred visits. Exact publisher
    disagreement, including a timestamp mismatch, refuses recovery. Restored history can
