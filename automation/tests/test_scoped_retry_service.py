@@ -13,7 +13,6 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -30,7 +29,6 @@ from boxferry_ci import (
     fresh_binding,
     recovery,
     retry_cutover,
-    retry_ledger,
     retry_ledger_scoped,
     retry_ledger_sqlite,
     retry_routes,
@@ -915,6 +913,7 @@ class ScopedServiceTests(unittest.TestCase):
             self.assertIsNone(self.api._retained_content)
             self.assertIsNone(self.api._retained_reader_digests)
 
+    @selected.local_ledger_clock()
     def test_retained_without_typed_s_r_does_not_enter_admission(self) -> None:
         chosen, _ = self.setup_subject(retained=True)
         state, _ = self.visit(chosen)
@@ -1125,6 +1124,7 @@ class ScopedServiceTests(unittest.TestCase):
             ],
         )
 
+    @selected.local_ledger_clock()
     def test_ordinary_actual_scoped_sqlite_intent_debit_and_final_send(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
         setup: list[tuple[str, int]] = []
@@ -1141,6 +1141,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(len(self.pending), 1)
         self.assertLessEqual(spent, 468)
 
+    @selected.local_ledger_clock()
     def test_ordinary_actual_sqlite_lost_charge_keeps_pending_and_never_sends(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
         writes, hops = self.install_sqlite_host(controller, lost_reply=True)
@@ -1156,6 +1157,36 @@ class ScopedServiceTests(unittest.TestCase):
         )
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    def test_expired_sqlite_debit_window_preserves_pending_without_send(self) -> None:
+        chosen, controller = self.setup_subject(retained=False)
+        writes, hops = self.install_sqlite_host(controller)
+        debit = retry_ledger_sqlite.Storage.scoped_debit
+        with selected.local_ledger_clock() as advance:
+
+            def expired_debit(
+                storage: retry_ledger_sqlite.Storage,
+                record: str,
+                request: ledger.ClaimRequest,
+                meter: retry_routes.RequestMeter,
+            ) -> ledger.ChargeRecord:
+                # The 0.6-second local write window is already open at storage entry.
+                advance(0.601)
+                return debit(storage, record, request, meter)
+
+            with patch.object(retry_ledger_sqlite.Storage, "scoped_debit", expired_debit):
+                state, _ = self.visit(chosen)
+
+        self.assertEqual(state["infrastructure_errors"], ["PR 17: qualified ledger window expired"])
+        self.assertEqual(writes, ["admit", "intent"])
+        self.assertEqual(hops, [("admit", 3), ("intent", 9), ("debit", 1)])
+        self.assertEqual(len(self.pending), 1)
+        self.assertEqual(
+            state["recovery_frontier"]["pending"], [{"run_id": WRITER, "run_attempt": 1}]
+        )
+        self.assertEqual(self.debits, [])
+        self.assertNotIn(RAW_POST, self.api.posts)
+
+    @selected.local_ledger_clock()
     def test_cold_ordinary_commits_one_claim_and_dispatches(self) -> None:
         chosen, _ = self.setup_subject(retained=False)
         state, spent = self.visit(chosen)
@@ -1223,6 +1254,7 @@ class ScopedServiceTests(unittest.TestCase):
             state, _ = self.visit(chosen)
         return state
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_admits_paid_q274_with_original_tail(self) -> None:
         chosen, controller = self._ordinary_reservation()
         state = self._visit_at_ordinary_quote(chosen, 274)
@@ -1241,6 +1273,7 @@ class ScopedServiceTests(unittest.TestCase):
         assert self.service_client is not None
         self.assertIsNone(self.service_client._ordinary_objects)
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_refuses_paid_q275_before_entering_host(self) -> None:
         chosen, _ = self._ordinary_reservation()
         state = self._visit_at_ordinary_quote(chosen, 275)
@@ -1252,6 +1285,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertNotIn(RAW_POST, self.api.posts)
         self.assertFalse(any(row["phase"] == "protected_admission" for row in self.phase_trace))
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_host_rejects_copied_reentrant_and_wrong_meter(self) -> None:
         chosen, _ = self._ordinary_reservation()
         host = bridge.ScopedLocalHostBridge.host
@@ -1376,12 +1410,15 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertNotIn(RAW_POST, self.api.posts)
         self.assertEqual(self.send_hops, [])
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_refuses_oversized_proof_cost_at_paid_q274(self) -> None:
         self._assert_ordinary_proof_cost_refused(ledger.Cost(154, 1), paid_at_issue=274)
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_refuses_undersized_proof_cost_before_issue(self) -> None:
         self._assert_ordinary_proof_cost_refused(ledger.Cost(1, 1))
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_protected_overhop_is_terminal_even_if_caught(self) -> None:
         chosen, controller = self._ordinary_reservation()
         original = controller.read_record
@@ -1409,6 +1446,7 @@ class ScopedServiceTests(unittest.TestCase):
         quote.assert_not_called()
         self.assertEqual((self.auth_reads, self.writes, self.debits), (0, [], []))
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_refuses_missing_common_source_evidence(self) -> None:
         chosen, _ = self._ordinary_reservation()
         with (
@@ -1423,6 +1461,7 @@ class ScopedServiceTests(unittest.TestCase):
         quote.assert_not_called()
         self.assertEqual((self.auth_reads, self.writes, self.debits), (0, [], []))
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_admission_echo_drift_refuses_before_claim(self) -> None:
         chosen, _ = self._ordinary_reservation()
         admit = bridge._LiveHost.admit
@@ -1445,6 +1484,7 @@ class ScopedServiceTests(unittest.TestCase):
         )
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_ordinary_reservation_caps_redirect_during_final_protected_reads(self) -> None:
         chosen, controller = self._ordinary_reservation()
         read = controller.read_record
@@ -1476,19 +1516,11 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertNotIn(RAW_POST, self.api.posts)
         self.assertIn("request/time budget exhausted", " ".join(state["infrastructure_errors"]))
 
+    @selected.local_ledger_clock()
     def test_intent_refusal_keeps_mirror_and_never_reaches_ledger_claim(self) -> None:
         chosen, _ = self.setup_subject(retained=False)
         self.intent_result = False
-        # This control isolates the intent refusal from elapsed local SQLite time.
-        # Keep the service, authorization and UTC clocks live.
-        now = core.time.monotonic()
-        local_clock = SimpleNamespace(monotonic=lambda: now)
-        with (
-            patch.object(retry_ledger, "time", local_clock),
-            patch.object(local, "time", local_clock),
-            patch.object(retry_ledger_sqlite, "time", local_clock),
-        ):
-            state, _ = self.visit(chosen)
+        state, _ = self.visit(chosen)
         self.assertIn(
             "scoped claim intent is not durable", " ".join(state["infrastructure_errors"])
         )
@@ -1501,6 +1533,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(len(self.debits), 0)
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_mismatched_host_refuses_before_pending_or_claim(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
         controller.foreign_returns = True
@@ -1515,6 +1548,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(len(self.debits), 0)
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_unrelated_receipt_role_never_reaches_a_claim(self) -> None:
         chosen, _ = self.setup_subject(retained=False, fault="role")
         state, _ = self.visit(chosen)
@@ -1528,6 +1562,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(len(self.debits), 0)
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_ordinary_final_rule_change_keeps_debit_without_send(self) -> None:
         chosen, _ = self.setup_subject(retained=False)
 
@@ -1549,6 +1584,7 @@ class ScopedServiceTests(unittest.TestCase):
         )
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_short_lease_cannot_cover_qualified_phases(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
         controller.backend.lease = 32
@@ -1559,6 +1595,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(self.pending, [])
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_one_hop_short_never_stages_pending_or_claims(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
 
@@ -1586,6 +1623,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(len(self.debits), 0)
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_lost_reply_keeps_pending_and_second_ordinary_alias_refuses(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
         self.lost_reply = True
@@ -1657,6 +1695,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(self.auth_reads, 1)
         self.assertEqual(self.writes, ["admit", "intent", "charge"])
 
+    @selected.local_ledger_clock()
     def test_missing_current_settlement_never_enters_host(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
         controller.settlement_fault = "missing"
@@ -1669,6 +1708,7 @@ class ScopedServiceTests(unittest.TestCase):
         self.assertEqual(self.pending, [])
         self.assertNotIn(RAW_POST, self.api.posts)
 
+    @selected.local_ledger_clock()
     def test_conflicting_current_settlement_never_enters_host(self) -> None:
         chosen, controller = self.setup_subject(retained=False)
         controller.settlement_fault = "wrong-boundary"

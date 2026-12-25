@@ -6,10 +6,12 @@ import json
 import os
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from urllib.request import Request
@@ -20,8 +22,16 @@ import test_retry_routes as routes
 import test_retry_subject as fixtures
 
 from boxferry_ci import eligibility as core
-from boxferry_ci import recovery, retry_cutover, retry_routes, retry_selection, retry_subject
+from boxferry_ci import (
+    recovery,
+    retry_cutover,
+    retry_ledger,
+    retry_routes,
+    retry_selection,
+    retry_subject,
+)
 from boxferry_ci import retry_accounting as accounting
+from boxferry_ci import retry_ledger_local_custody as local
 from boxferry_ci import retry_ledger_scoped_bridge as bridge
 from boxferry_ci import retry_ledger_sqlite as disk
 from boxferry_ci import retry_subject_selection as scoped
@@ -422,6 +432,24 @@ def answer_approval(
     )
 
 
+@contextmanager
+def local_ledger_clock() -> Generator[Callable[[float], None]]:
+    """Keep host scheduling delays out of the compact local SQLite test windows."""
+    now = time.monotonic()
+    local_clock = SimpleNamespace(monotonic=lambda: now)
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    with (
+        patch.object(retry_ledger, "time", local_clock),
+        patch.object(local, "time", local_clock),
+        patch.object(disk, "time", local_clock),
+    ):
+        yield advance
+
+
 def local_bridge(
     test: unittest.TestCase,
     controller: FixtureController,
@@ -703,6 +731,7 @@ class ScopedSubjectTests(unittest.TestCase):
                 context=context,
             )
 
+    @local_ledger_clock()
     def test_ordinary_reproof_charges_before_single_inert_send(self) -> None:
         grant = self.issue_for_dispatch()
         self.dispatch(grant)
@@ -726,6 +755,7 @@ class ScopedSubjectTests(unittest.TestCase):
         self.assertEqual(self.api.requests, requests)
         self.assertEqual((self.debits, self.pending, self.posted), ([], [], []))
 
+    @local_ledger_clock()
     def test_retained_preserves_birth_and_only_binds_b_as_live_target(self) -> None:
         grant = self.issue_for_dispatch(RETAINED)
         self.assertEqual(grant.birth.subject.base, self.controller.subject.base)
@@ -763,6 +793,7 @@ class ScopedSubjectTests(unittest.TestCase):
                 self.issue(RETAINED)
         self.assertFalse(self.controller.backend.ledger.charges)
 
+    @local_ledger_clock()
     def test_cached_challenge_and_constructed_copy_are_unusable(self) -> None:
         grant = self.issue_for_dispatch()
         (issued_challenge,) = self.controller.challenges
@@ -808,6 +839,7 @@ class ScopedSubjectTests(unittest.TestCase):
         self.assertEqual(self.custody.images(), durable)
         self.assertEqual((self.pending, self.debits, self.posted), ([], [], []))
 
+    @local_ledger_clock()
     def test_after_charge_target_drift_and_lost_reply_never_send(self) -> None:
         for fault in ("drift", "lost-reply"):
             with self.subTest(fault=fault):
@@ -832,6 +864,7 @@ class ScopedSubjectTests(unittest.TestCase):
     def change_live_base(self) -> None:
         self.controller.fault = "wrong-base"
 
+    @local_ledger_clock()
     def test_unavailable_record_and_wrong_original_binding_never_claim(self) -> None:
         record = self.controller.record
         self.controller.record = None
@@ -870,6 +903,7 @@ class ScopedSubjectTests(unittest.TestCase):
         self.assertEqual(len(self.debits), 1)
         self.assertEqual(len(self.posted), 1)
 
+    @local_ledger_clock()
     def test_service_reserve_refuses_before_pending_or_claim(self) -> None:
         self.api.deadline = core.time.monotonic() + 55
         self.controller.backend.limits = routes.SHORT_LIMITS
@@ -885,6 +919,7 @@ class ScopedSubjectTests(unittest.TestCase):
             self.issue()
         self.assertEqual(self.pending, [])
 
+    @local_ledger_clock()
     def test_lost_reply_keeps_pending_and_fresh_writer_cannot_debit(self) -> None:
         grant = self.issue_for_dispatch()
         self.lost_reply = True
