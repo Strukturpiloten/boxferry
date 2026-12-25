@@ -4088,8 +4088,9 @@ def merged_queue_completion(
             )
         except (AdmissionError, RecoveryRefused) as error:
             raise EligibilityError(str(error)) from error
-    if api.repository != admission_job.REPOSITORY or not admission_job.reviewed_caller(
-        caller, implementation
+    if admission_context is None and (
+        api.repository != admission_job.REPOSITORY
+        or not admission_job.reviewed_caller(caller, implementation)
     ):
         try:
             reader_shape(caller, implementation)

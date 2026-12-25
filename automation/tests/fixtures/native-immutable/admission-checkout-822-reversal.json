@@ -1,0 +1,205 @@
+{
+  "edits": {
+    "action_pins": {
+      ".github/workflows/ci.yml": [
+        [
+          61,
+          "        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n",
+          "        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0\n"
+        ],
+        [
+          101,
+          "        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5\n",
+          "        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1\n"
+        ]
+      ],
+      ".github/workflows/kubernetes-tool-checksum-refresh.yml": [
+        [
+          59,
+          "        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0\n",
+          "        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0\n"
+        ]
+      ],
+      ".github/workflows/shared-devcontainer-updates.yml": [
+        [
+          62,
+          "        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0\n",
+          "        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0\n"
+        ]
+      ],
+      ".github/workflows/shared-devcontainer-validation.yml": [
+        [
+          190,
+          "        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n",
+          "        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0\n"
+        ],
+        [
+          288,
+          "        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n",
+          "        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0\n"
+        ]
+      ],
+      ".github/workflows/shared-release-prepare.yml": [
+        [
+          85,
+          "        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0\n",
+          "        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0\n"
+        ],
+        [
+          94,
+          "        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149\n",
+          "        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148\n"
+        ]
+      ],
+      ".github/workflows/shared-rust-dependencies.yml": [
+        [
+          102,
+          "        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5\n",
+          "        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1\n"
+        ]
+      ],
+      ".github/workflows/shared-rust-semver.yml": [
+        [
+          234,
+          "        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10\n",
+          "        uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9\n"
+        ]
+      ]
+    },
+    "runner_labels": {
+      ".github/workflows/ci.yml": [
+        [49, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [111, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [134, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [155, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [176, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [372, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [441, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [463, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [545, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [632, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/dependency-retry-prepare.yml": [
+        [26, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/devcontainer-source-report-diagnostics.yml": [
+        [21, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/distribute-automation.yml": [
+        [24, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/documentation-links.yml": [
+        [18, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/kubernetes-tool-checksum-refresh.yml": [
+        [20, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/migration-readiness.yml": [
+        [52, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [182, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [213, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [253, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [360, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/podman-limitation-revalidation.yml": [
+        [24, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [88, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [117, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/podman-live-conformance.yml": [
+        [33, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [46, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [85, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [120, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [154, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [192, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [231, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [269, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [322, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/recovery-cancellation-probe-effect.yml": [
+        [38, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/recovery-cancellation-probe-prepare.yml": [
+        [32, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/release-binaries.yml": [
+        [24, "            runs-on: ubuntu-26.04\n", "            runs-on: ubuntu-24.04\n"],
+        [26, "            runs-on: ubuntu-26.04-arm\n", "            runs-on: ubuntu-24.04-arm\n"],
+        [28, "            runs-on: ubuntu-26.04\n", "            runs-on: ubuntu-24.04\n"],
+        [30, "            runs-on: ubuntu-26.04\n", "            runs-on: ubuntu-24.04\n"],
+        [32, "            runs-on: macos-26-intel\n", "            runs-on: macos-15-intel\n"],
+        [34, "            runs-on: macos-26\n", "            runs-on: macos-15\n"],
+        [85, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/release-plz.yml": [
+        [46, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/release.yml": [
+        [37, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [83, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [131, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [224, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/reviewed-application-validation.yml": [
+        [40, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [65, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [200, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/reviewed-docker-consumer-lane.yml": [
+        [58, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [101, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/reviewed-docker-consumer-validation.yml": [
+        [87, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [143, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [218, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [279, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-dependency-eligibility.yml": [
+        [28, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-dependency-wait.yml": [
+        [51, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-devcontainer-updates.yml": [
+        [25, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-devcontainer-validation.yml": [
+        [37, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [149, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"],
+        [247, "    runs-on: ubuntu-26.04-arm\n", "    runs-on: ubuntu-24.04-arm\n"],
+        [346, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-release-inventory.yml": [
+        [48, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-release-prepare.yml": [
+        [41, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-release-validation.yml": [
+        [40, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-rust-ci.yml": [
+        [45, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-rust-dependencies.yml": [
+        [37, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-rust-semver.yml": [
+        [56, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ],
+      ".github/workflows/shared-validation-plan.yml": [
+        [83, "    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-24.04\n"]
+      ]
+    }
+  },
+  "profiles": {
+    "8e445db46ec466825434ee8c38ad2646b10f592883e476264bb7bb1863c0241c": ["action_pins"],
+    "d35d1043c09569ba575120963886216b3b85c0704227d6b4ae41bce85b4489c0": [
+      "runner_labels",
+      "action_pins"
+    ],
+    "dae654561e93be5cf09cea5c9d4fa87283e1f0ad4694ccc73c4845b4cfe69606": ["runner_labels"]
+  }
+}

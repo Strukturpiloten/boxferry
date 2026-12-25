@@ -1641,7 +1641,10 @@ class NativePresetTests(unittest.TestCase):
     const nodeFileMatches = require(base + "util/string-match.js").matchRegexOrGlobList;
     assert.ok(nodeFileMatches(nodeActionFile,actions.defaultConfig.managerFilePatterns),
       "shared composite must remain in native manager file discovery");
-    assert.equal((nodeAction.match(/uses: actions\/setup-node@/g)||[]).length,1);
+    const setupPins = [...nodeAction.matchAll(
+      /^ +uses: actions\/setup-node@([a-f0-9]{40}) # (v[0-9]+\.[0-9]+\.[0-9]+)$/gm,
+    )];
+    assert.equal(setupPins.length,1,"one literal immutable setup-node pin and tag");
     const sharedDiscovery = await actions.extractPackageFile(nodeAction,nodeActionFile,{});
     const dynamicNodes = sharedDiscovery.deps.filter(dep => dep.depName === "node");
     assert.ok(dynamicNodes.length >= 1,"dynamic Node input must be discovered");
@@ -1713,8 +1716,8 @@ class NativePresetTests(unittest.TestCase):
     }
     const setupOwners = sharedDiscovery.deps.filter(dep => dep.depName === "actions/setup-node");
     assert.equal(setupOwners.length,1,"one native Action owner for this literal occurrence");
-    assert.equal(setupOwners[0].currentDigest,"949feb2413d6458794dcd2491c4babbbce0c15c1");
-    assert.equal(setupOwners[0].currentValue,"v7.1.0");
+    assert.equal(setupOwners[0].currentDigest,setupPins[0][1]);
+    assert.equal(setupOwners[0].currentValue,setupPins[0][2]);
     assert.equal((await nodeCustom(nodeActionFile,nodeAction)).length,0);
     const updaterFile = ".github/workflows/shared-devcontainer-updates.yml";
     const updaterText = fs.readFileSync(root + "/" + updaterFile,"utf8");

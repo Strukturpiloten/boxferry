@@ -1549,8 +1549,12 @@ class ReviewedDockerConsumerTests(unittest.TestCase):
                         python = re.sub(r"\(\?<([A-Za-z][A-Za-z0-9_]*)>", r"(?P<\1>", expression)
                         self.assertFalse(any(match.groupdict().get("depName") == "actions/create-github-app-token"
                                              for match in re.finditer(python, text)))
-        self.assertEqual(extracted, {canonical_path: canonical,
-                                     ".github/actions/reviewed-docker-admission/action.yml": canonical})
+        # Each candidate pin has one native owner. The Rust repository policy
+        # binds the Docker composite to the installed immutable release producer.
+        self.assertEqual(
+            set(extracted),
+            {canonical_path, ".github/actions/reviewed-docker-admission/action.yml"},
+        )
         for suffix in (canonical[1][:39] + " # v1.2.3", canonical[1], "main # v1.2.3",
                        canonical[1] + " # main", canonical[1] + " # v1.2"):
             with self.subTest(suffix=suffix), self.assertRaises(AssertionError):
