@@ -326,7 +326,7 @@ class NativeCoverageOwnership(unittest.TestCase):
   const fs=require("fs"), os=require("os"), assert=require("assert/strict");
   const base=process.argv[1]+"/dist/", root=process.argv[2];
   await require(base+"logger/index.js").init();
-  const {extractPackageFile:extract}=require(base+"modules/manager/custom/regex/index.js");
+  const {extractPackageFile:extract}=require(base+"modules/manager/index.js");
   const {doAutoReplace}=require(base+"workers/repository/update/branch/auto-replace.js");
   const {applyPackageRules}=require(base+"util/package-rules/index.js");
   require(root+"/automation/tests/native_preset_source.cjs")(base);
@@ -342,14 +342,14 @@ class NativeCoverageOwnership(unittest.TestCase):
     const matches=[];
     for(const manager of config.customManagers || []) {
       if(!matchRegexOrGlobList(file,manager.managerFilePatterns || [])) continue;
-      const result=extract(original,file,manager);
+      const result=await extract(manager.customType,original,file,manager);
       for(const [index,dep] of (result?.deps || []).entries())
         if(dep.depName==="cargo-llvm-cov") matches.push({manager,dep,index});
     }
     assert.equal(matches.length,1,"one native extraction owner");
     const {manager,dep,index}=matches[0], next="99.7.3";
     assert.equal(dep.datasource,"crate");
-    const updated=await doAutoReplace({...manager,...dep,manager:"regex",depIndex:index,
+    const updated=await doAutoReplace({...manager,...dep,manager:manager.customType,depIndex:index,
       packageFile:file,newValue:next},original,false);
     assert.equal(updated,original.replace("ARG CARGO_LLVM_COV_VERSION="+dep.currentValue,
       "ARG CARGO_LLVM_COV_VERSION="+next),"only existing declaration may change");
@@ -358,7 +358,7 @@ class NativeCoverageOwnership(unittest.TestCase):
     for(const item of config.customManagers || []) {
       const workflow=".github/workflows/shared-rust-ci.yml";
       if(!matchRegexOrGlobList(workflow,item.managerFilePatterns || [])) continue;
-      assert.equal((extract(old,".github/workflows/shared-rust-ci.yml",item)?.deps || [])
+      assert.equal(((await extract(item.customType,old,workflow,item))?.deps || [])
         .filter(d=>d.depName==="cargo-llvm-cov").length,0,"obsolete install route removed");
     }
     for(const [name,datasource,enabled] of [["cargo-llvm-cov","crate",true],

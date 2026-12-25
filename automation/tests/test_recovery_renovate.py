@@ -20,6 +20,7 @@ class NativeRecoveryPolicyTests(unittest.TestCase):
 (async () => {
   const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
   const base=process.argv[1]+'/dist/',root=process.argv[2];
+  const runtimeRequire=require('node:module').createRequire(process.argv[1]+'/package.json');
   const common=JSON.parse(fs.readFileSync(root+'/renovate-presets/common.json'));
   assert.equal(common.rebaseWhen,'auto');
   const defaults=require(base+'config/defaults.js').getConfig();
@@ -60,6 +61,7 @@ class NativeRecoveryPolicyTests(unittest.TestCase):
   queue=true;conflict=true;result=await reuse.shouldReuseExistingBranch(config);
   assert.equal(result.reuseExistingBranch,false);conflict=false;
   const automerge=await native('workers/repository/update/pr/automerge.js',{
+    '@sindresorhus/is':{isNullOrUndefined:runtimeRequire('@sindresorhus/is').isNullOrUndefined},
     '../../../../config/global.js':{GlobalConfig:{get:()=>undefined}},
     '../../../../logger/index.js':{logger},'../branch/schedule.js':{isScheduledNow:()=>true},
     '../../../../modules/platform/scm.js':{scm},
@@ -85,6 +87,7 @@ class NativeRecoveryPolicyTests(unittest.TestCase):
   inQueue=false;queue=false;result=await automerge.checkAutoMerge({number:17},mergeConfig);
   assert.equal(result.automerged,true);assert.deepEqual(removed,['renovate/retained']);
   removed.length=0;
+  const {PackageFiles}=require(base+'workers/repository/package-files.js');
   const prune=await native('workers/repository/finalize/prune.js',{
     '../../../constants/error-messages.js':{},
     '../../../util/regex.js':{regEx:value=>new RegExp(value)},
@@ -95,15 +98,28 @@ class NativeRecoveryPolicyTests(unittest.TestCase):
     '../../../modules/platform/scm.js':{scm},
     '../../../modules/platform/index.js':{platform:{findPr:async()=>null}},
     '../../../modules/platform/comment.js':{ensureComment:()=>{throw Error('comment');}},
+    '../package-files.js':{PackageFiles},
     '../process/index.js':{isMultiBaseBranch:()=>false},
     '../reconfigure/utils.js':{getReconfigureBranchName:value=>value+'reconfigure'},
     '@sindresorhus/is':{isNonEmptyStringAndNotWhitespace:
       value=>typeof value==='string'&&!!value.trim()},
   });
-  await prune.pruneStaleBranches({repoIsOnboarded:true,defaultBranch:'main',
+  const pruneConfig={repoIsOnboarded:true,defaultBranch:'main',
     branchPrefix:'renovate/',
-    pruneStaleBranches:true},['renovate/retained']);
+    pruneStaleBranches:true};
+  await prune.pruneStaleBranches(pruneConfig,['renovate/retained']);
   assert.deepEqual(removed,[]);
+  await prune.pruneStaleBranches(pruneConfig,[]);
+  assert.deepEqual(removed,['renovate/retained']);
+  removed.length=0;
+  if(typeof PackageFiles.hasLookupFailure==='function') {
+    try {
+      PackageFiles.add('main',{'github-actions':[{deps:[{lookupFailed:true}]}]});
+      assert.equal(PackageFiles.hasLookupFailure(),true);
+      await prune.pruneStaleBranches(pruneConfig,[]);
+      assert.deepEqual(removed,[]);
+    } finally { PackageFiles.clear(); }
+  }
 })().catch(error=>{console.error(error);process.exit(1);});
 """
         result = subprocess.run(
@@ -198,6 +214,10 @@ class NativeRecoveryPolicyTests(unittest.TestCase):
   const imports=new Map();
   for(const match of source.matchAll(/^import (.+) from ["']([^"']+)["'];$/gm)) {
     const clause=match[1],specifier=match[2];
+    if(specifier==='../../../util/http/status.js') {
+      const {isNotFound,isMethodNotAllowed}=require(base+'util/http/status.js');
+      overrides[specifier]={isNotFound,isMethodNotAllowed};
+    }
     const names=clause.startsWith('{')?clause.slice(1,-1).split(',').map(
       name=>name.trim().split(/\s+as\s+/)[0]):['default'];
     const values=Object.fromEntries(names.map(name=>[name,
