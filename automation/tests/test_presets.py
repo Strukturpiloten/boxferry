@@ -750,7 +750,7 @@ class NativePresetTests(unittest.TestCase):
   const fs = require("fs"), path = require("path"), assert = require("assert/strict");
   const base = process.argv[1] + "/dist/", root = process.argv[2];
   await require(base + "logger/index.js").init();
-  const { extractPackageFile: extract } = require(base + "modules/manager/custom/regex/index.js");
+  const { extractPackageFile: extract } = require(base + "modules/manager/index.js");
   const actions = require(base + "modules/manager/github-actions/index.js");
   const { doAutoReplace } = require(base + "workers/repository/update/branch/auto-replace.js");
   const { applyPackageRules } = require(base + "util/package-rules/index.js");
@@ -820,7 +820,9 @@ class NativePresetTests(unittest.TestCase):
           fileMatches(file, manager));
         for (const slot of item.slots.filter(slot => slot.kind.startsWith("shared-"))) {
           const line = original.split("\n")[slot.line - 1] + "\n";
-          assert.equal(managers.filter(manager => (extract(line, file, manager)?.deps || [])
+          const extracted = await Promise.all(managers.map(manager =>
+            extract(manager.customType, line, file, manager)));
+          assert.equal(extracted.filter(result => (result?.deps || [])
             .some(dep => dep.currentDigest === before)).length, 1,
             `${consumer.repository}:${slot.line}`);
           if (!candidate) slot.kind === "shared-source" ? existingInputs++ : newInputs++;
@@ -829,13 +831,14 @@ class NativePresetTests(unittest.TestCase):
         for (const manager of managers) {
           for (let count = 0; ; count++) {
             assert.ok(count < 200, "bounded native replacement");
-            const deps = extract(updated, file, manager)?.deps || [];
+            const deps = (await extract(manager.customType, updated, file, manager))?.deps || [];
             const depIndex = deps.findIndex(dep => dep.depName === "Strukturpiloten/boxferry" &&
               dep.currentDigest === before);
             if (depIndex < 0) break;
             const dep = deps[depIndex];
-            const next = await doAutoReplace({...manager, ...dep, manager:"regex", packageFile:file,
-              depIndex, newValue:dep.currentValue, newDigest:"b".repeat(40)}, updated, false);
+            const next = await doAutoReplace({...manager, ...dep, manager:manager.customType,
+              packageFile:file, depIndex, newValue:dep.currentValue, newDigest:"b".repeat(40)},
+              updated, false);
             assert.notEqual(next, updated); updated = next;
           }
         }
@@ -911,9 +914,9 @@ class NativePresetTests(unittest.TestCase):
   assert.equal(require(base + "util/regex.js").regexEngineStatus.type, "available");
   await require(base + "logger/index.js").init();
   const { GlobalConfig } = require(base + "config/global.js");
-  const { extractPackageFile: extract } = require(
-    base + "modules/manager/custom/regex/index.js",
-  );
+  const { extractPackageFile } = require(base + "modules/manager/index.js");
+  const extract = (content, file, manager) =>
+    extractPackageFile(manager.customType, content, file, manager);
   const { doAutoReplace } = require(
     base + "workers/repository/update/branch/auto-replace.js",
   );
@@ -980,7 +983,7 @@ class NativePresetTests(unittest.TestCase):
     ];
     for (const [file, content, index, current, replacement] of fixtures) {
       const manager = common.customManagers[index],
-        result = extract(content, file, manager);
+        result = await extract(content, file, manager);
       assert.equal(result.deps.length, 1, file);
       if (index === 4)
         assert.equal(result.deps[0].depType, JSON.parse(content).filename);
@@ -1014,9 +1017,12 @@ class NativePresetTests(unittest.TestCase):
     const actions = require(base + "modules/manager/github-actions/index.js");
     // Node's producer literal has one native manager, even when YAML aliases reuse it.
     const producerConfig = JSON.parse(fs.readFileSync(root + "/.github/renovate.json"));
-    const nodeCustom = (file, content) => (producerConfig.customManagers || []).flatMap(manager =>
-      manager.managerFilePatterns.some(pattern => new RegExp(pattern.slice(1,-1)).test(file))
-        ? (extract(content,file,manager)?.deps || []).filter(dep => dep.depName === "node") : []);
+    const nodeCustom = async (file, content) => {
+      const managers = (producerConfig.customManagers || []).filter(manager =>
+        manager.managerFilePatterns.some(pattern => new RegExp(pattern.slice(1,-1)).test(file)));
+      const results = await Promise.all(managers.map(manager => extract(content,file,manager)));
+      return results.flatMap(result => result?.deps || []).filter(dep => dep.depName === "node");
+    };
     const producerFile = ".github/workflows/ci.yml";
     const producerText = fs.readFileSync(root + "/" + producerFile,"utf8");
     const literalVersions = [...producerText.matchAll(
@@ -1029,7 +1035,8 @@ class NativePresetTests(unittest.TestCase):
     assert.ok(producerNodes.every(dep => dep.currentValue === nodeVersion &&
       dep.datasource === "github-releases" &&
       dep.packageName === "actions/node-versions" && !dep.skipReason));
-    assert.equal(nodeCustom(producerFile,producerText).length,0,"no duplicate custom Node owner");
+    assert.equal((await nodeCustom(producerFile,producerText)).length,0,
+      "no duplicate custom Node owner");
     const replacedNode = await doAutoReplace({...producerNodes[0],manager:"github-actions",
       packageFile:producerFile,depIndex:producerDiscovery.deps.indexOf(producerNodes[0]),
       newValue:"99.7.3"},producerText,false);
@@ -1043,7 +1050,7 @@ class NativePresetTests(unittest.TestCase):
       const legacyNative = await actions.extractPackageFile(legacyNode,oldFile,{});
       assert.equal(legacyNative.deps.filter(
         dep => dep.depName === "node" && !dep.skipReason).length,1);
-      assert.equal(nodeCustom(oldFile,legacyNode).length,1,
+      assert.equal((await nodeCustom(oldFile,legacyNode)).length,1,
         "both former annotations duplicated native ownership");
     }
         // Independent decoded YAML-node inventory prevents native extraction from silently
@@ -1122,13 +1129,52 @@ class NativePresetTests(unittest.TestCase):
         "native manager config disabled");
       assert.ok(!fields.length || matchFiles(file, nativeManager.managerFilePatterns ||
         actions.defaultConfig.managerFilePatterns), "native manager file discovery excluded owner");
+      const literalFields = fields.filter(({ value }) =>
+        YAML.isScalar(value) && (typeof value.value === "string" || Number.isFinite(value.value)));
+      let nodeProbes;
       const customRows = [];
       for (const manager of config.customManagers || []) {
         if (!matchFiles(file, manager.managerFilePatterns)) continue;
-        for (const dep of extract(text, file, manager)?.deps || []) {
-          if (!(dep.replaceString || "").includes("node-version")) continue;
+        const result = await extract(text, file, manager);
+        let rows = result?.deps || [];
+        if (manager.customType === "jsonata") {
+          if (!rows.length || !literalFields.length) continue;
+          // JSONata rows have no source range. Change each Node input independently,
+          // keeping its scalar type, and subtract unchanged rows one at a time.
+          nodeProbes ??= literalFields.map(({ value }) => {
+            const [start, end] = value.range;
+            const current = value.value;
+            let probe;
+            if (typeof current === "number") {
+              const next = current + 1;
+              probe = next === current ? 98 : next;
+            } else {
+              let component = 0n;
+              const bumped = current.replace(/\d+/g, digits => {
+                component += 1n;
+                return String(BigInt(digits) + component);
+              });
+              probe = bumped === current ? "98.7.1" : bumped;
+            }
+            return text.slice(0, start) + JSON.stringify(probe) + text.slice(end);
+          });
+          const overlaps = new Set();
+          for (const probe of nodeProbes) {
+            const probeResult = await extract(probe, file, manager);
+            const unchanged = (probeResult?.deps || []).map(dep => JSON.stringify(dep));
+            for (const dep of rows) {
+              const index = unchanged.indexOf(JSON.stringify(dep));
+              if (index < 0) overlaps.add(dep);
+              else unchanged.splice(index, 1);
+            }
+          }
+          rows = [...overlaps];
+        } else {
+          rows = rows.filter(dep => (dep.replaceString || "").includes("node-version"));
+        }
+        for (const dep of rows) {
           const effective = await applyPackageRules(
-            { ...config, ...manager, ...dep, manager: "regex", packageFile: file },
+            { ...config, ...manager, ...dep, manager: manager.customType, packageFile: file },
             config.packageRules || [],
           );
           if (effective.enabled !== false) customRows.push(dep);
@@ -1137,7 +1183,7 @@ class NativePresetTests(unittest.TestCase):
       assert.equal(
         customRows.length,
         0,
-        "competing effective regex owner for Node input",
+        "competing effective custom owner for Node input",
       );
       // Validate every physical owner/SDK record before any replacement side effect.
       for (const field of fields) {
@@ -1332,10 +1378,16 @@ class NativePresetTests(unittest.TestCase):
       "missing SDK actions/setup-node": "missing setup-node SDK record",
     };
     const competingCategories = {
-      "node-version/node": "competing effective regex owner for Node input",
-      "github-tags/nodejs/node": "competing effective regex owner for Node input",
-      "npm/other-package blank line": "competing effective regex owner for Node input",
-      "node-version/node blank line": "competing effective regex owner for Node input",
+      "node-version/node": "competing effective custom owner for Node input",
+      "github-tags/nodejs/node": "competing effective custom owner for Node input",
+      "npm/other-package blank line": "competing effective custom owner for Node input",
+      "node-version/node blank line": "competing effective custom owner for Node input",
+      "jsonata Node owner": "competing effective custom owner for Node input",
+      "jsonata different package": "competing effective custom owner for Node input",
+      "jsonata equal rows on different inputs": "competing effective custom owner for Node input",
+      "jsonata Node major only": "competing effective custom owner for Node input",
+      "jsonata numeric Node input": "competing effective custom owner for Node input",
+      "jsonata coupled Node inputs": "competing effective custom owner for Node input",
       "disabled native manager": "native manager disabled",
       "disabled native manager config": "native manager config disabled",
       "excluded native manager file": "native manager file discovery excluded owner",
@@ -1430,6 +1482,59 @@ class NativePresetTests(unittest.TestCase):
             "          node-version:",
         ),
       );
+    const nodeSelector = '**.with."node-version"[$type($) = "string"].{"currentValue": $}';
+    const nodeMajorSelector = '**.with."node-version"[$type($) = "string"].' +
+      '{"currentValue": $substringBefore($, ".")}';
+    const numericSelector = '**.with."node-version"[$type($) = "number"].' +
+      '{"currentValue": $string($)}';
+    const coupledSelector = '($v := **.with."node-version"; ' +
+      '$a := $number($substringBefore($v[0], ".")); ' +
+      '$b := $number($substringBefore($v[1], ".")); {"currentValue": $string($a-$b+24)})';
+    const phpSelector = '**.with."php-version"[$type($) = "string"].{"currentValue": $}';
+    const jsonataManager = (matchStrings, datasourceTemplate, depNameTemplate) => ({
+      customType: "jsonata",
+      managerFilePatterns: [producerFile],
+      fileFormat: "yaml",
+      matchStrings,
+      datasourceTemplate,
+      depNameTemplate,
+    });
+    const withManager = (manager) => ({
+      ...effectiveProducer,
+      customManagers: [...effectiveProducer.customManagers, manager],
+    });
+    const equalVersions = wrapSteps(validStep.replace("25.0.0", "8.3.2") +
+      "      - uses: shivammathur/setup-php@" + "a".repeat(40) +
+      "\n        with:\n          php-version: 8.3.2\n");
+    const disjointManager = jsonataManager([phpSelector], "npm", "other-package");
+    const disjointRows = (await extract(equalVersions, producerFile, disjointManager))?.deps || [];
+    assert.deepEqual(disjointRows.map(dep => dep.currentValue), ["8.3.2"]);
+    const duplicateManager = jsonataManager([phpSelector, nodeSelector], "npm", "other-package");
+    const duplicateRows =
+      (await extract(equalVersions, producerFile, duplicateManager))?.deps || [];
+    assert.equal(duplicateRows.length, 2);
+    assert.deepEqual(duplicateRows[0], duplicateRows[1]);
+    const disjoint = await validateNodeOwners(equalVersions, producerFile, {
+      required: true,
+      config: withManager(disjointManager),
+    });
+    matrix.positive.push({ name: "jsonata equal version on disjoint input", accepted: true,
+      ...disjoint });
+    const numericNode = valid.replace("25.0.0", "25");
+    const numericDiscovery = await actions.extractPackageFile(numericNode, producerFile, {});
+    assert.ok(numericDiscovery.deps.some(dep => nodeRecord(dep) && dep.currentValue === "25"));
+    const coupledNode = wrapSteps(validStep + validStep.replace("25.0.0", "24.0.0"));
+    for (const [name, text, manager] of [
+      ["jsonata Node owner", valid, jsonataManager([nodeSelector], "node-version", "node")],
+      ["jsonata different package", valid, jsonataManager([nodeSelector], "npm", "other-package")],
+      ["jsonata equal rows on different inputs", equalVersions, duplicateManager],
+      ["jsonata Node major only", valid,
+        jsonataManager([nodeMajorSelector], "npm", "other-package")],
+      ["jsonata numeric Node input", numericNode,
+        jsonataManager([numericSelector], "npm", "other-package")],
+      ["jsonata coupled Node inputs", coupledNode,
+        jsonataManager([coupledSelector], "npm", "other-package")],
+    ]) await refused("competing", name, text, { config: withManager(manager) });
     await refused("competing", "disabled native manager", valid, {
       config: { ...effectiveProducer, enabledManagers: ["custom.regex"] },
     });
@@ -1610,13 +1715,13 @@ class NativePresetTests(unittest.TestCase):
     assert.equal(setupOwners.length,1,"one native Action owner for this literal occurrence");
     assert.equal(setupOwners[0].currentDigest,"949feb2413d6458794dcd2491c4babbbce0c15c1");
     assert.equal(setupOwners[0].currentValue,"v7.1.0");
-    assert.equal(nodeCustom(nodeActionFile,nodeAction).length,0);
+    assert.equal((await nodeCustom(nodeActionFile,nodeAction)).length,0);
     const updaterFile = ".github/workflows/shared-devcontainer-updates.yml";
     const updaterText = fs.readFileSync(root + "/" + updaterFile,"utf8");
     const updaterDiscovery = await actions.extractPackageFile(updaterText,updaterFile,{});
     assert.equal(updaterDiscovery.deps.filter(
       dep => dep.depName === "node" && !dep.skipReason).length,0);
-    assert.equal(nodeCustom(updaterFile,updaterText).length,0);
+    assert.equal((await nodeCustom(updaterFile,updaterText)).length,0);
     const workflow = await actions.extractPackageFile(
       "---\njobs:\n  shared:\n    uses: Strukturpiloten/boxferry/.github/workflows/rust-ci.yml@" +
         old +
@@ -1810,6 +1915,7 @@ class NativePresetTests(unittest.TestCase):
     replacements += 2;
     // Execute the unmodified pinned ESM prune algorithm with no real platform writes.
     const vm = require("node:vm");
+    const {PackageFiles} = require(base+"workers/repository/package-files.js");
     const context = vm.createContext({});
     const removed = [], visited = [];
     const prefix = "renovate-devcontainer/";
@@ -1829,6 +1935,7 @@ class NativePresetTests(unittest.TestCase):
       "../../../modules/platform/index.js": {platform:{findPr:async()=>null}},
       "../../../modules/platform/comment.js": {ensureComment:()=>{
         throw Error("unexpected comment");}},
+      "../package-files.js": {PackageFiles},
       "../process/index.js": {isMultiBaseBranch:()=>false},
       "../reconfigure/utils.js": {getReconfigureBranchName: value=>value+"reconfigure"},
       "@sindresorhus/is": {isNonEmptyStringAndNotWhitespace:
@@ -1853,6 +1960,15 @@ class NativePresetTests(unittest.TestCase):
     await pruneModule.namespace.pruneStaleBranches(pruneConfig,[prefix+"features"]);
     assert.deepEqual(removed,[]);
     assert.deepEqual(visited,[]);
+    if (typeof PackageFiles.hasLookupFailure === "function") {
+      try {
+        PackageFiles.add("main", {"github-actions": [{deps: [{lookupFailed: true}]}]});
+        assert.equal(PackageFiles.hasLookupFailure(), true);
+        await pruneModule.namespace.pruneStaleBranches(pruneConfig,[]);
+        assert.deepEqual(removed,[]);
+        assert.deepEqual(visited,[]);
+      } finally { PackageFiles.clear(); }
+    }
     GlobalConfig.set({localDir:root});
     const npmExtractor = require(base+"modules/manager/npm/extract/index.js");
     const cliManifest = "automation/devcontainer/package.json";
@@ -1861,18 +1977,19 @@ class NativePresetTests(unittest.TestCase):
     assert.equal(cliPackage.managerData.npmLock,"automation/devcontainer/package-lock.json");
     assert.equal(cliPackage.deps.filter(dep=>dep.depName==="@devcontainers/cli").length,1);
     for(const manager of common.customManagers) {
-      assert.equal(extract(fs.readFileSync(root+"/"+cliManifest,"utf8"),cliManifest,manager),null);
+      assert.equal(
+        await extract(fs.readFileSync(root+"/"+cliManifest,"utf8"),cliManifest,manager),null);
     }
     GlobalConfig.set({localDir:temporary});
     const limited = JSON.parse(process.argv[3]);
     const optionManager = limited.customManagers[0];
-    const option = extract(declaration,featurePath,optionManager);
+    const option = await extract(declaration,featurePath,optionManager);
     assert.equal(option.deps.length,1);
     assert.equal(option.deps[0].depName,"cli/cli");
     const optionUpdated = await doAutoReplace({...optionManager,...option.deps[0],
       manager:"regex",depIndex:0,packageFile:featurePath,newValue:"2.104.0"},declaration,false);
     assert.equal(JSON.parse(optionUpdated).features[featureName+":1.1.0"].version,"2.104.0");
-    assert.equal(extract('{"version":"2.103.2"}',featurePath,optionManager),null);
+    assert.equal(await extract('{"version":"2.103.2"}',featurePath,optionManager),null);
     for(const [depType,enabled] of [["feature",true],["image",false],["node",false],
       ["go",false],["python",false],["ruby",false]]) {
       const actual = await applyPackageRules({...limited,manager:"devcontainer",depType,
@@ -2053,7 +2170,7 @@ class NativePresetTests(unittest.TestCase):
       ],
     };
     const matrixRows =
-      extract(matrixWorkflow, runnerFile, matrixManager)?.deps || [];
+      (await extract(matrixWorkflow, runnerFile, matrixManager))?.deps || [];
     assert.equal(matrixRows.length, 1);
     for (const dep of matrixRows) {
       const result = await runnerPolicy(dep, "regex", runnerFile);
@@ -2065,11 +2182,11 @@ class NativePresetTests(unittest.TestCase):
         result,
       });
     }
-    const canonicalRunnerRows = (shared.customManagers || [])
-      .flatMap(
-        (manager) =>
-          extract(runnerWorkflow + matrixWorkflow, runnerFile, manager)?.deps || [],
-      )
+    const canonicalRunnerExtractions = await Promise.all((shared.customManagers || []).map(
+      manager => extract(runnerWorkflow + matrixWorkflow, runnerFile, manager),
+    ));
+    const canonicalRunnerRows = canonicalRunnerExtractions
+      .flatMap(result => result?.deps || [])
       .filter((dep) => dep.datasource === "github-runners");
     assert.equal(
       canonicalRunnerRows.length,
@@ -2347,7 +2464,7 @@ class NativePresetTests(unittest.TestCase):
           )
         )
           continue;
-        const result = extract(
+        const result = await extract(
           fs.readFileSync(path.join(root, file), "utf8"),
           file,
           manager,
@@ -2447,7 +2564,7 @@ validationWiring: (() => {
 
     def test_native_node_owner_accepts_real_block_anchor_alias_and_decoded_yaml(self) -> None:
         matrix = self._native_report()["nodeOwnership"]["matrix"]
-        self.assertEqual(len(matrix["positive"]), 7)
+        self.assertEqual(len(matrix["positive"]), 8)
         for observed in matrix["positive"]:
             with self.subTest(observed=observed["name"]):
                 self.assertTrue(observed["accepted"])
@@ -2474,7 +2591,7 @@ validationWiring: (() => {
 
     def test_native_node_owner_rejects_competing_effective_managers(self) -> None:
         cases = self._native_report()["nodeOwnership"]["matrix"]["competing"]
-        self.assertEqual(len(cases), 8)
+        self.assertEqual(len(cases), 14)
         for case in cases:
             self.assertEqual(case["category"], case["expectedCategory"])
             self.assertEqual(case["refusal"].splitlines()[0], case["expectedCategory"])
