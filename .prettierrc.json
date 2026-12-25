@@ -1,4 +1,7 @@
 {
   "printWidth": 100,
-  "proseWrap": "preserve"
+  "proseWrap": "preserve",
+  "overrides": [
+    { "files": "automation/data/retry-native-policy.json", "options": { "printWidth": 1000 } }
+  ]
 }

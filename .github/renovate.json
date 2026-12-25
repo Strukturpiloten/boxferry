@@ -237,6 +237,17 @@
   ],
   "packageRules": [
     {
+      "description": "Keep lock file maintenance off the former mixed branch",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "branchTopic": "{{{manager}}}-lock-file-maintenance"
+    },
+    {
+      "description": "Keep Cargo lock file maintenance in its own branch",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "branchTopic": "cargo-lock-file-maintenance"
+    },
+    {
       "description": "Keep non-major Dev Container image updates together",
       "matchManagers": ["custom.regex"],
       "matchFileNames": [".devcontainer/Dockerfile"],
