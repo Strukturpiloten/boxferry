@@ -39,9 +39,7 @@
     {
       "customType": "regex",
       "description": "Advance the native preparation reader in the shared BoxFerry automation pin group.",
-      "managerFilePatterns": [
-        "/^\\.github/workflows/dependency-retry-prepare\\.yml$/"
-      ],
+      "managerFilePatterns": ["/^\\.github/workflows/dependency-retry-prepare\\.yml$/"],
       "matchStrings": [
         "(?<prefix>(?:^|\\n)      PREFIX_IMPLEMENTATION: \")(?<currentDigest>[a-f0-9]{40})(?<suffix>\"\\n)"
       ],
@@ -90,9 +88,7 @@
     {
       "customType": "regex",
       "description": "Track the immutable DockerLens custody helper commit",
-      "managerFilePatterns": [
-        "/^\\.github/workflows/reviewed-docker-consumer-validation\\.yml$/"
-      ],
+      "managerFilePatterns": ["/^\\.github/workflows/reviewed-docker-consumer-validation\\.yml$/"],
       "matchStrings": [
         "(?<indentation>[ \\t]*)# renovate: datasource=github-digest depName=(?<depName>Strukturpiloten/docker-lens) currentValue=(?<currentValue>TheRealBecks/issue172)\\n[ \\t]*CUSTODY_HELPER_REVISION:\\s*(?<currentDigest>[a-f0-9]{40})"
       ],
@@ -148,9 +144,7 @@
       "datasourceTemplate": "github-release-attachments",
       "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$",
       "description": "Update the active Supabase Compose provider catalogue release and checksum",
-      "managerFilePatterns": [
-        "/^fixtures/conformance/supabase-application/providers\\.tsv$/"
-      ],
+      "managerFilePatterns": ["/^fixtures/conformance/supabase-application/providers\\.tsv$/"],
       "matchStrings": [
         "docker-compose\\t[0-9]+\\.[0-9]+\\.[0-9]+\\tlinux-amd64\\t(?<currentDigest>[a-f0-9]{64})\\thttps://github\\.com/docker/compose/releases/download/(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)/docker-compose-linux-x86_64"
       ],
@@ -171,9 +165,7 @@
     {
       "customType": "regex",
       "description": "Track release-bound native Lens conformance revisions",
-      "managerFilePatterns": [
-        "/^fixtures/conformance/migration-readiness/tiers\\.toml$/"
-      ],
+      "managerFilePatterns": ["/^fixtures/conformance/migration-readiness/tiers\\.toml$/"],
       "matchStrings": [
         "# renovate: datasource=github-tags depName=(?<depName>[^\\s]+) version=(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)\\nrevision = \"(?<currentDigest>[a-f0-9]{40})\""
       ],
@@ -182,9 +174,7 @@
     {
       "customType": "regex",
       "description": "Track reviewed live Podman matrix images",
-      "managerFilePatterns": [
-        "/^fixtures/conformance/podman-live/matrix\\.tsv$/"
-      ],
+      "managerFilePatterns": ["/^fixtures/conformance/podman-live/matrix\\.tsv$/"],
       "matchStrings": [
         "(?:^|\\n)[^#\\s]+[ \\t]+(?<depName>[^\\s:@]+(?:/[^\\s:@]+)+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})(?:[ \\t]|$)"
       ],
@@ -396,9 +386,7 @@
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     }
   ],
-  "gitIgnoredAuthors": [
-    "317908760+strukturpiloten-release-plz[bot]@users.noreply.github.com"
-  ],
+  "gitIgnoredAuthors": ["317908760+strukturpiloten-release-plz[bot]@users.noreply.github.com"],
   "customDatasources": {
     "kernel-git": {
       "defaultRegistryUrlTemplate": "https://www.kernel.org/pub/software/scm/git/sha256sums.asc",
