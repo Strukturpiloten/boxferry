@@ -170,12 +170,57 @@ def fixture_files(
     return rebound
 
 
+def assert_current_catalog(source: dict[str, bytes], pin: str) -> None:
+    api = authored.API()
+    api.repository = subject.REPOSITORY
+    api.files(B, source)
+    subject.workflow_catalog(api, B, B, pin)
+
+
+def historical_checkout_files() -> dict[str, bytes]:
+    """Reconstruct the precisely reviewed #822 fixture from a qualified checkout."""
+    source = checkout_files()
+    pin, _ = admission.parse_manifest(source[admission.MANIFEST_PATH])
+    if pin == A:
+        return source
+    assert_current_catalog(source, pin)
+    normalized = hashlib.sha256(
+        source[subject.CALLER].replace(pin.encode(), subject.NORMALIZED_REVISION)
+    ).hexdigest()
+    if normalized == subject.NATIVE_CALLER_SHA256:
+        return source
+    variations = json.loads(
+        (
+            ROOT / "automation/tests/fixtures/native-immutable/admission-checkout-822-reversal.json"
+        ).read_text()
+    )
+    if normalized not in variations["profiles"]:
+        raise core.EligibilityError("checkout has no reviewed historical reversal")
+    for group in variations["profiles"][normalized]:
+        for path, edits in variations["edits"][group].items():
+            lines = source[path].decode().splitlines(keepends=True)
+            for number, current, previous in edits:
+                if lines[number] != current:
+                    raise core.EligibilityError("checkout differs from the exact reversal preimage")
+                lines[number] = previous
+            source[path] = "".join(lines).encode()
+    if subject.PREPARATION_WORKFLOW not in source:
+        raise core.EligibilityError("historical checkout reversal lacks preparation")
+    restored = hashlib.sha256(
+        source[subject.CALLER].replace(pin.encode(), subject.NORMALIZED_REVISION)
+    ).hexdigest()
+    if restored != subject.NATIVE_CALLER_SHA256:
+        raise core.EligibilityError("historical checkout reversal recovered a different caller")
+    assert_current_catalog(source, pin)
+    return source
+
+
 def enrolled_files(authority: str) -> dict[str, bytes]:
-    return fixture_files(checkout_files(), authority)
+    return fixture_files(historical_checkout_files(), authority)
 
 
 def held_files() -> dict[str, bytes]:
-    return fixture_files(checkout_files(), A, held=True)
+    return fixture_files(historical_checkout_files(), A, held=True)
 
 
 def boxferry_merged_api() -> merged.MergedAPI:
@@ -903,10 +948,29 @@ class AdmissionFixtureTests(unittest.TestCase):
             self.assertFalse(subject.reviewed_caller(caller, pin))
             self.assertIsNone(recovery.reader_shape(caller, pin))
         else:
-            self.assertTrue(subject.reviewed_caller(caller, pin))
             self.assertEqual(caller.count(b"boxferry_admission_v2: true"), 1)
             with self.assertRaises(recovery.RecoveryRefused):
                 recovery.reader_shape(caller, pin)
+            if not subject.reviewed_caller(caller, pin):
+                without_p = {
+                    path: raw
+                    for path, raw in source.items()
+                    if path != subject.PREPARATION_WORKFLOW
+                }
+                with self.assertRaisesRegex(core.EligibilityError, "no exact reviewed identity"):
+                    assert_current_catalog(without_p, pin)
+                with self.assertRaises(recovery.RecoveryRefused):
+                    recovery.reader_shape(caller, pin, boxferry_admission=True)
+        if pin == A:
+            fixture_files(source, C)
+        else:
+            assert_current_catalog(source, pin)
+
+    def test_historical_checkout_remains_an_independently_reviewed_fixture(self) -> None:
+        source = historical_checkout_files()
+        pin, policy = admission.parse_manifest(source[admission.MANIFEST_PATH])
+        self.assertEqual(policy, subject.POLICY)
+        self.assertTrue(subject.reviewed_caller(source[subject.CALLER], pin))
         fixture_files(source, C)
 
     def test_held_and_distinct_adopted_inputs_build_identical_fixtures(self) -> None:

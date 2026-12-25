@@ -273,7 +273,13 @@ class NodeSetupTests(unittest.TestCase):
     def test_fake_setup_node_receives_dynamic_version_and_explicit_cache_inputs(self) -> None:
         action = (ROOT / ".github/actions/shared-node/action.yml").read_text()
         setup = action.split("    - name: Install the canonical Node toolchain", 1)[1]
-        self.assertIn("actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0", setup)
+        action_ref = r"(?m)^ +uses: (actions/setup-node@[a-f0-9]{40} # v[0-9]+\.[0-9]+\.[0-9]+)$"
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        producer = ci.split("      - name: Install pinned Node.js toolchain", 1)[1]
+        producer = producer.split("      - name:", 1)[0]
+        composite_pins = re.findall(action_ref, setup)
+        self.assertEqual(len(composite_pins), 1)
+        self.assertEqual(composite_pins, re.findall(action_ref, producer))
         bindings = dict(re.findall(r"^        ([a-z-]+): (.+)$", setup, re.MULTILINE))
         self.assertEqual(set(bindings), {"node-version", "cache", "cache-dependency-path"})
         for cache, lock in (("", ""), ("npm", "package-lock.json")):
