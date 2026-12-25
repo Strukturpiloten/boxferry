@@ -4,7 +4,7 @@
   "consumer": { "blob": "952e61a4b09f7b0e51d4a35fd081c6fbd44c10ba", "first_ordinal": 1911, "job": "Trusted dependency metadata / Trusted dependency metadata", "path": ".github/workflows/dependency-eligibility.yml", "protocol": "opaque-prefix-only-scheduled-v1", "workflow": 406525455 },
   "epoch": { "consumer": { "blob": "952e61a4b09f7b0e51d4a35fd081c6fbd44c10ba", "job": "Trusted dependency metadata / Trusted dependency metadata", "path": ".github/workflows/dependency-eligibility.yml", "workflow_id": 406525455 }, "dispatch_actor_id": 41898282, "expires_at": "2027-01-08T12:00:00Z", "implementation": "b50c4491d5190b8f047e91d6598095a0fcdc1dbc", "last_ordinal": 2, "opens_at": "2026-12-27T12:00:00Z", "preparation": { "blob": "221bf7863d4a1a35c950e796c897214398df82f5", "job": "Dependency retry preparation", "path": ".github/workflows/dependency-retry-prepare.yml", "workflow_id": 461735216 }, "repository_id": 1318220645, "schema": "boxferry.retry-prefix-epoch.v1" },
   "expires": "2027-01-08T12:00:00Z",
-  "generation": "ea4132496807d25ff3847dc9f9c6d01fadfb004614c303972f72586bde45be28",
+  "generation": "309c457fbff4ffe56ca6c49c7ba46309e86163ff6cbbdffc6216a4f6f59d6081",
   "history": {
     "direct-grant:762:49224951931:1": {
       "aliases": [
@@ -207,20 +207,20 @@
         "effects": {
           "historical-c-322024d-1": {
             "direct": { "custody": "81c37e4981665bfe1c99011db6247c338346f2bb6b4996143a76d690e1209ea4", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "0c206a9ac672987edf939b4f1a19f3e6f8d43a83aa86af9fdbaf3db26049dc7c", "routes": {} },
+            "downstream": { "custody": "f8ce71abc43d2d3a0d8494fce050aa01ef41bebd8349cc8b470fddc72dc08452", "routes": {} },
             "labels": { "custody": "ab5da3511834013d5647f14bf639e35969d2d48505d5841fc77a59fa2e250dfd", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "1be116a4edeeb427e3b36352476567b0c9bb46fe811e82fda932936ec44f4e97", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
           "historical-c-322024d-2": {
             "direct": { "custody": "0453f7b5285fdb88b63e3daef0ca85600f9676bf4c783adf541ca41acaec7bfb", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "02ebff39cf15856bd8521a25574643ad8997fe4ab346394265d8b5771bd06365", "routes": {} },
+            "downstream": { "custody": "bd79a504d4eab68919086f99492c6f235d0397099c617b269139d3caf55cbcf1", "routes": {} },
             "labels": { "custody": "c5a1cb4fefabf5466926160c33afa9b32560ba5a46dd51d47e3fd4e752181767", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "61d33a7ae20737f38d00381f73951faee141d9f934eed07d90f10557bf3c79f1", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
           "standard-mend-observed-fixed": {
             "direct": { "custody": "8aa8a3d3dd7d95332ee1a2c5bd8c26f758d7196cc70500972ff57f5aa9b671a3", "routes": { "ea55a64db6b66efa4b09754c735fdacb521205c8d361b1735d26682613c3bfa7": { "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844", "selector": "no-effect" } } },
             "downstream": {
-              "custody": "82ba9b89a9186823f12183e873ade24b92743299e7fc6341dc0df1ad4fb6865f",
+              "custody": "756a54e167ded9bdec9af6edcd5c22bbca140a16f95225a1ce6295e79571a020",
               "routes": {
                 "1db3d40d97ce77172763c486d73df52c2b8f31094bb824e3551811a3f5b5d7f8": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -232,9 +232,9 @@
                 }
               }
             },
-            "labels": { "custody": "fc39fac23e700c4bd0d619ed16258c38817bbbd6c1a767e357431124e46aab6f", "routes": {} },
+            "labels": { "custody": "c51572cb5a7459c264e5bef0d34cde73b9be124f4775a25ad566a21a4e8ab88a", "routes": {} },
             "refs": {
-              "custody": "5640c70f4165c9076af14c26ba9b8e87cb05c98e1fed56cbc4a84c8f29965e5d",
+              "custody": "0b32bcf3e997a25d00588bad1230fd424a858dd66411adcc09f5d4b036d9adcb",
               "routes": {
                 "ce6dc1867dfd17315bf19f9b70d38482349bf87a6127cb4f2bda00d69e5d08a9": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -256,27 +256,27 @@
         "scope": ["before", "2026-12-14T01:29:06Z"]
       },
       "history_evidence": "0d9cb360b3aa2f640df56a83d8d8c343e5e1198f6e48591ec15f21ae0e790045",
-      "review": "d6331986dc1e24f54a04b71e5e38dd29df297564a65c13ee972e89a304776d74"
+      "review": "34a4380437264cb5d7274a7baddc98f20319766f2ed6ea5a9e914026db27950e"
     },
     "prehistory:interval:2": {
       "aggregate": {
         "effects": {
           "historical-c-322024d-1": {
             "direct": { "custody": "eb62bf588fd8a7e066ba1880efb2294ef850aeb8ea83439eea98b7c34e7b7699", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "2b2508290a425589b69aeb91cafb52ec8cefe8dde5eb2ea40735c1956fee5b56", "routes": {} },
+            "downstream": { "custody": "cf6e208fd77b374b86c89713a6f882eb23ded9d57126308a8d79d0f27669da9a", "routes": {} },
             "labels": { "custody": "fb141de8600a168e9bc751d4a4e0f1804e4d6e2b734a92286f83056311cf81a7", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "b45dd0c548cae3997b7a9b5012a50fe3a6ffc21dd4261ecf97b2f2c80c47e4b1", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
           "historical-c-322024d-2": {
             "direct": { "custody": "45d7ac60fc524acb8fad00630a7e90a97db27c6ae8e7a982105ddadda221fe53", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "b8f1a5e77a0ad269102d9f14f052972601f181e785367f38b4a1c6747ba2ebbc", "routes": {} },
+            "downstream": { "custody": "bd0b72fb794ee02539d34a7d853bfda723465944d0ea5e481f1b82745e663bd0", "routes": {} },
             "labels": { "custody": "cf1c4c51f7cb794fcdfe32ba319b2e332f476edb7e344ab3c9b1839b9c3c77ad", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "87420fe29f575a3f1af9c12b68f7e355909e0128726aa6c7748749d1f4aa29e3", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
           "standard-mend-observed-fixed": {
             "direct": { "custody": "389f35feb42b31b48719298245eae877bffbe5529d1949dba6c8db0bbac1ae17", "routes": { "ea55a64db6b66efa4b09754c735fdacb521205c8d361b1735d26682613c3bfa7": { "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844", "selector": "no-effect" } } },
             "downstream": {
-              "custody": "c06d6180f7e64880c154985a4fd4ea0d13deed3fe5b5a09ba55992c2eabbb2a0",
+              "custody": "2026d4c5cc37ce1dad6e63ddf8403c1df4af99d07c20c5f01ebe41bfbda7fc35",
               "routes": {
                 "1db3d40d97ce77172763c486d73df52c2b8f31094bb824e3551811a3f5b5d7f8": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -288,9 +288,9 @@
                 }
               }
             },
-            "labels": { "custody": "f58b7d1123cd06194971b1c5513f3fc37f9f519648f603ed8e391b76b9a08dfc", "routes": {} },
+            "labels": { "custody": "50004f4d7bd5acdb9e7d9ab084767b81bb81408319daed7939248ffe40bced77", "routes": {} },
             "refs": {
-              "custody": "4bb4e3d6903350a002cf65a19fe2832a31e893d7efa03f8d0b21ce73df5f46da",
+              "custody": "261b508bc5c6b1b8dc3534beb85fc16677cb5ed9636daa764a73addab3dcd2f5",
               "routes": {
                 "ce6dc1867dfd17315bf19f9b70d38482349bf87a6127cb4f2bda00d69e5d08a9": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -312,20 +312,20 @@
         "scope": ["inclusive", "2026-12-14T01:29:06Z", "2026-12-17T10:11:10Z"]
       },
       "history_evidence": "ee2cdeab52799ed6c6d114c6cd9ac2fea30c633b4e684206ec1192d872c8f24a",
-      "review": "1aa6cd245a34d6b454cede0bdcd085889bce4494a874f7e2a6713bb8fa12e556"
+      "review": "6b7e897755bab16e5fc3c496ae78bb497b3cdafc4ddae28e380fb9fb30dc7fd1"
     },
     "prehistory:interval:3": {
       "aggregate": {
         "effects": {
           "historical-c-322024d-1": {
             "direct": { "custody": "bb80274309ea6f6de34e6dbe19ba25b2352a6183e5d6bf2ec1f4fe4c0c8b8a9e", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "db176e2894f59efb47d700171dcd0b7953dc237a6556869344507bdb8e90a3c0", "routes": {} },
+            "downstream": { "custody": "f9f4069daefa6dfce6b8a5deca921301805663d2d9fcc9af3970fd1e609d60aa", "routes": {} },
             "labels": { "custody": "cbaacec574367817e4ad7c1bc404082017c4b6682ef801a1260bba0cccddede1", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "42e4a17a63265593ad8443181b0004c71dcf420c25adbb999a6a236fef10fbbb", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
           "historical-c-322024d-2": {
             "direct": { "custody": "104a50dc2235050f36467d8302676f2f15cd24df2bee8ebe8bd655ef8a3999ee", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "2da189ce8841a398c1e7620fff858c774325ee25b6786c1088069405023eb88d", "routes": {} },
+            "downstream": { "custody": "89cb487d872ee2c3c11290e15585b1be067d5227577fbec1c16ebff3f0426015", "routes": {} },
             "labels": { "custody": "ef477cf90bef470beaa2d78cb1edf9cd20a8efb33a3aa1da34dddd5d6b59404c", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "120d3dc343a9568b8756aa66b55da553644f9974239ce39f514bed5b1a27632d", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
@@ -338,7 +338,7 @@
           "standard-mend-observed-fixed": {
             "direct": { "custody": "5323da4b8b1328706420f32d3f07c07cc00bf464f14fc3b4fb188a274dee05f4", "routes": { "ea55a64db6b66efa4b09754c735fdacb521205c8d361b1735d26682613c3bfa7": { "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844", "selector": "no-effect" } } },
             "downstream": {
-              "custody": "cba538e2fb6c76b352c6176a24c35e9c4eab52b45878f0e872ede26d296f693b",
+              "custody": "206ba80b76ec555516e090c8086339c79d2640c17b017cd2806a04387f60b9da",
               "routes": {
                 "1db3d40d97ce77172763c486d73df52c2b8f31094bb824e3551811a3f5b5d7f8": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -350,9 +350,9 @@
                 }
               }
             },
-            "labels": { "custody": "044a51ce7c1105c9531b0e7a79c9aab748539c62104819053d8e66cbe98cf59c", "routes": {} },
+            "labels": { "custody": "06468637717cd425f00a9b25ff8a2d249b2244e96b7a67bf72ff83cb3a6cd500", "routes": {} },
             "refs": {
-              "custody": "a2b1eab444147cd3a8016e32d9b2257b7b23b0b045c8c2c7ef761bea12f6ef76",
+              "custody": "3f0a6032dfcc01aa299d454574fc1b81da619b81e3b93bb125e8f17f104264f5",
               "routes": {
                 "ce6dc1867dfd17315bf19f9b70d38482349bf87a6127cb4f2bda00d69e5d08a9": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -375,7 +375,7 @@
         "scope": ["after-or-delayed", "2026-12-17T10:11:10Z"]
       },
       "history_evidence": "f443b7487da2adb13b102addb81f49916e827270dccba60a89e7a48927e407d9",
-      "review": "a75eeac675c5a6489cb02a1b9663141d1ba4dba523b726ac61e996514ff525e3"
+      "review": "bb66c72c26fce79dc5421ac37519bd1ee26bd6c0f3556e83be8e0234ec476fa0"
     },
     "prehistory:other-actor:1": {
       "aggregate": {
@@ -383,7 +383,7 @@
           "standard-mend-observed-fixed": {
             "direct": { "custody": "2ee6a48366b761ec6f59c5b4316e4593e82b0674823001dde753304005d0c0dd", "routes": { "ea55a64db6b66efa4b09754c735fdacb521205c8d361b1735d26682613c3bfa7": { "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844", "selector": "no-effect" } } },
             "downstream": {
-              "custody": "b5ca914e2b8538caa0f82f8d0555e96c1d7f114b691cfcc4eb7831088711e044",
+              "custody": "6c320a523fc589222982d095f0c9968220b940188f7ba461840465b5cc76d136",
               "routes": {
                 "1db3d40d97ce77172763c486d73df52c2b8f31094bb824e3551811a3f5b5d7f8": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -395,9 +395,9 @@
                 }
               }
             },
-            "labels": { "custody": "57c43d2707c01135ed472a03cfd8429119b39a03227d95842dfca30eb5630ba1", "routes": {} },
+            "labels": { "custody": "5bee5696e46af308ba2f6b6260ca174910b609e6254f527cad49edaa4330bc07", "routes": {} },
             "refs": {
-              "custody": "bf5d79871628d6f46d3379f5c68bb6a6d6c18e31a91f829b55cc4e7c1f8f5f68",
+              "custody": "6d4a939d2304e82e1e44ebe928ff7daa462088aef6063c16823db34247042731",
               "routes": {
                 "ce6dc1867dfd17315bf19f9b70d38482349bf87a6127cb4f2bda00d69e5d08a9": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -415,20 +415,20 @@
         "scope": ["renovate-app", 2740]
       },
       "history_evidence": "b5a11a62b2dfd0b949ae62b3a709b61ab5c9d55403fb5e3d3b377ba19a183665",
-      "review": "a3954dfa3d98fd568678ad7c2946476379f40278db4e9c01648692743bfa8e8f"
+      "review": "db08db033afe353d6dde30d3d01ababaa7984814b6b91dff2a61682928ae3d74"
     },
     "prehistory:other-actor:2": {
       "aggregate": {
         "effects": {
           "historical-c-322024d-1": {
             "direct": { "custody": "92b48715d89a5808ad5b7c0e03090868d9c64f5ec6cb610697c6908a65fa700f", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "ad764992c09abdfe81c7b76109fbdbc5596270e67f380ff00649325d7509271b", "routes": {} },
+            "downstream": { "custody": "ddedb0344ff574b86895fe140078062794013c1876fdfb943c5a027314afed45", "routes": {} },
             "labels": { "custody": "e443b1f2967dd86e06c2916c5f2e0e4a278f5fd9d42a4da32952dd9796c25b2b", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "c36d42171419c4f4b25480f30b9aadd5c431ab54f3ff8d225c7688144f0cd913", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
           "historical-c-322024d-2": {
             "direct": { "custody": "65bdc93d5330e6ee0776892712380fe4b48d148ab46baae297af59922b9e0d10", "routes": { "414d602c93dbd5fd4aeb55018369f3096794b6962cb21363a4a1c00f1fe08bd0": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "legacy-failed-job" } } },
-            "downstream": { "custody": "39e93feca8f05d5bf2d5c0b78c90a6338a63f040da1ab1735973660c37773433", "routes": {} },
+            "downstream": { "custody": "e9c33b3e515b6adf2b11a61c0f7d9975a1380a482559dc6f1017557823eacc60", "routes": {} },
             "labels": { "custody": "fdf0f13468bfc474328da15e84b7c9b1b0e8caef3d4f73b4138904bdda0e6e82", "routes": { "a9d5208dce283f26273048d4146182fcb947f7b57eb8e05b1a4a9afd9da1452e": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } },
             "refs": { "custody": "9061ec91fda2cbfdcc96e8d508e6cc0bab42baeb76c0b4d0f29e68fb73a7fe78", "routes": { "25e4b041e30a99ab85a1f77e51a7dc69111a60cf0dd78552efb3166bfaf8fd03": { "evidence": "a79d35c81d1e26cc1f5b3f4f540b37b1425d5ee0092566ecf7a4b948a449114e", "selector": "no-effect" } } }
           },
@@ -441,7 +441,7 @@
           "standard-mend-observed-fixed": {
             "direct": { "custody": "e85826c1a941f76c12e211e17d45149f5931964682da2ada79d7f1c8d6d3a7ce", "routes": { "ea55a64db6b66efa4b09754c735fdacb521205c8d361b1735d26682613c3bfa7": { "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844", "selector": "no-effect" } } },
             "downstream": {
-              "custody": "2fb03cd911426e4e3c4c8de92bea39c14d55f4f49923102829572c64d0a827b7",
+              "custody": "3a7365716bf3b887eb073a9074f5c689fc6b3353ea91d606c7eeaac7cfae9075",
               "routes": {
                 "1db3d40d97ce77172763c486d73df52c2b8f31094bb824e3551811a3f5b5d7f8": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -453,9 +453,9 @@
                 }
               }
             },
-            "labels": { "custody": "6247c3941937956ac87e528c84989080f1f36826729b1d9adc77ae23c1ac31a3", "routes": {} },
+            "labels": { "custody": "0499b9f216bfea6bea33264ff300d75f1c56d8821561e92d805b1db792731ac5", "routes": {} },
             "refs": {
-              "custody": "78a87b90eedf719e9294ddc7a8822fd71aaa32d581d59cb857b57694dc6330df",
+              "custody": "d44f339eea8e9835649fc98a1d1bc6d08a3e6499ac1b5a6da399b6a76da04924",
               "routes": {
                 "ce6dc1867dfd17315bf19f9b70d38482349bf87a6127cb4f2bda00d69e5d08a9": {
                   "evidence": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -478,7 +478,7 @@
         "scope": ["alternate-callers-and-credential-issuers"]
       },
       "history_evidence": "cf13d7a53cb0e40c5fff80b90f0833d56e5029749f3bb61d38f051d63c46b197",
-      "review": "8b357fa533d3b5d2f98a8b41dc9d990de8ae07fdccc8160a3efc641b6f7431f3"
+      "review": "43f5be0c0dd49a30ccf0218479ecaa3393d66c52a8f6f3e847afb0a004c57abd"
     },
     "prehistory:run:42414619543:1": { "history_evidence": "65f085e84a38494ccd57b788b764136bb5cd4a78a8d91fd3e8a75cb11fbd746f", "labels": { "cutoff": "2026-11-07T21:10:56Z", "evidence": "a9092eb72070aabc1c9834c5025c658e01466961664970a17fa4387e55a7ebcd", "selector": "numeric-pr-label-cutoff" }, "refs": { "evidence": "2391dabe32bd9a2cfe73e0b3c23df98777f39aebcc0e2a857a9a13c443fa6bcd", "issuer": "historical-c-445", "selector": "no-effect" }, "review": "2391dabe32bd9a2cfe73e0b3c23df98777f39aebcc0e2a857a9a13c443fa6bcd" },
     "prehistory:run:42482580493:1": { "history_evidence": "12f2695f68a9153a6e6a3b559624b2ae9640a0a678d64bac5d8720b40bc8b4e5", "labels": { "cutoff": "2026-11-08T12:56:41Z", "evidence": "ec8f27c58e3504f1572733e89cdae30f1bee36b08df23fdc9066ba6330903469", "selector": "numeric-pr-label-cutoff" }, "refs": { "evidence": "d2e0ec2db531b3242cb238a9f902fccf319b9a41cb586535c0a56568bfacff5a", "issuer": "historical-c-481", "selector": "no-effect" }, "review": "d2e0ec2db531b3242cb238a9f902fccf319b9a41cb586535c0a56568bfacff5a" },
@@ -521,7 +521,7 @@
     "historical-c-445": { "aliases": [], "callers": ["18e5a13e578e8e25b16bf516c431195770926684"], "enforcement": "2391dabe32bd9a2cfe73e0b3c23df98777f39aebcc0e2a857a9a13c443fa6bcd", "no_effects": { "refs": { "attempt": 1, "evidence": "2391dabe32bd9a2cfe73e0b3c23df98777f39aebcc0e2a857a9a13c443fa6bcd", "run": 42414619543 } }, "principal": 41898282, "selector": "no-rerun", "source": "da716b7df2706b7cf4b677bdcbec9ff12ebfd8e7", "workflow": 406525455 },
     "historical-c-481": { "aliases": [], "callers": ["a87b112d174f249bce12153eb2ae4d72cd531abf"], "enforcement": "d2e0ec2db531b3242cb238a9f902fccf319b9a41cb586535c0a56568bfacff5a", "no_effects": { "refs": { "attempt": 1, "evidence": "d2e0ec2db531b3242cb238a9f902fccf319b9a41cb586535c0a56568bfacff5a", "run": 42482580493 } }, "principal": 41898282, "selector": "no-rerun", "source": "da716b7df2706b7cf4b677bdcbec9ff12ebfd8e7", "workflow": 406525455 },
     "manual-fixed-817": { "callers": [], "enforcement": "344866cdbdb8cf088a0a021fd5cd2581ceebfda7383f569e638703e0eca50829", "principal": 1497405, "selector": "fixed-target", "source": "b4421dce07b4bcaa5aab96b7667407f425c0997c", "targets": [{ "attempt": 1, "base": "b4421dce07b4bcaa5aab96b7667407f425c0997c", "effect": "failed-jobs", "event": "pull_request", "evidence": "fa26fe26bb37cb5420dc9e33ed7c05f580b2d8c8a8d09b75975a94edefdd41eb", "head": "8cb909b4e55416583779941d8fc7b9d48df5f931", "live_tested": [], "node": "PR_kwDOTpJzZc8AAAABZXkfhQ", "pr": 817, "queues": [{ "base": "b4421dce07b4bcaa5aab96b7667407f425c0997c", "tested": "f687e16c133802cadcbf650707bd79c0db1b55d2" }], "ref": "renovate-missing-timestamp", "run": 51286521937, "tested": "b2cc456060768395edd77c819f3479b8abeb27a2" }], "workflow": null },
-    "protected-scheduled-c": { "aliases": [], "callers": [], "enforcement": "387960d4b04c81e86b57a627f17413c692ea0072fb276e9e78ec0eb6908439ba", "principal": 41898282, "selector": "scheduled-c", "source": "b50c4491d5190b8f047e91d6598095a0fcdc1dbc", "workflow": 406525455 },
+    "protected-scheduled-c": { "aliases": [], "callers": [], "enforcement": "6c4512f33215d82350dd6afbf8deecc1546023c9f677ab198fb456e59b59cff3", "principal": 41898282, "selector": "scheduled-c", "source": "b50c4491d5190b8f047e91d6598095a0fcdc1dbc", "workflow": 406525455 },
     "standard-mend-observed-fixed": {
       "callers": [],
       "enforcement": "5494174c42f31cb3a7a53621410f2fa9d8a06199346dbb89d3385c2e40cc3844",
@@ -535,11 +535,11 @@
       "workflow": null
     }
   },
-  "owner_evidence": "79cecfd1fce3c6bf74bacbe9b91ee31ffde5c447a480cf99e6ef790da5fa6348",
+  "owner_evidence": "79584b73981c682d335e0da8020b25cd261c0d1745550dcac4888bb612590df7",
   "preactivation": {
     "attempt_digest": "fae8bd9a0f6ce5bae28dee7a95e5a17f5fc1812f10eb4e84caf77f16ff3bb469",
     "bridge": {
-      "manifest_sha256": "a3fb34fb5aad789e80fdea71d22164deb629847359b3931f543f2b8d3094350e",
+      "manifest_sha256": "f218cf05d0d3f9802c34e75faef43c68bc535d664d9a043f36a020637a7a6ace",
       "rows": [
         [50630107065, 0, "schedule", "2026-12-20T13:16:53Z", "9a42241e36c7b3252a7cd643a14ac3efd8233912dda1b3d4c5ecb73022a407f5"],
         [50640660129, 0, "workflow_run", "2026-12-20T14:58:30Z", "6852491d75bedffabaf3795ba1cd36a068d477ccd60894411fb1e21595261d5c"],
@@ -703,7 +703,7 @@
     "callback": {
       "after": { "actor": 118344674, "completed_at": "2026-12-23T17:16:20Z", "created_at": "2026-12-23T17:14:57Z", "evidence": "07124fb635872202283c2c14a594b89eb470e24dadfa6c100fa74bf976e2d1ee", "executed_at": "2026-12-23T17:15:06.134271Z", "job": 158787952402, "ordinal": 1911, "run": 51391762073, "suite": 138859762581, "terminal_read_at": "2026-12-23T17:17:45.740290Z", "triggering_actor": 118344674 },
       "before": { "actor": 118344674, "completed_at": "2026-12-20T21:36:37Z", "created_at": "2026-12-20T21:34:49Z", "evidence": "819726562ab295c7a403b0f55820b3c9389b5335df81e0d078f8034cd1842cf6", "executed_at": "2026-12-20T21:34:57.090153Z", "job": 156392617208, "ordinal": 1796, "run": 50682999093, "suite": 136951248149, "terminal_read_at": "2026-12-22T10:14:38.384427Z", "triggering_actor": 118344674 },
-      "checkpoint": "5ad232cddf87e72010ecb32cd896c2edea9a408edcd9b2654e572fb2b6cec805",
+      "checkpoint": "e03fa9e84f8d4927895422a50dd00a75455b3609d553aa42ebcf8f6c06653c56",
       "group": "dependency-eligibility-strukturpiloten/boxferry",
       "job": 156617589613,
       "kind": "historical-pending-replacement-v1",
@@ -711,9 +711,9 @@
       "pending_evidence": "fccc473cd6c15e3adc45e47e47763912a1143604a023321b89fbc05cceae496c",
       "replaced_at": "2026-12-21T07:47:20.818304Z",
       "replacement": { "actor": 29139614, "created_at": "2026-12-21T07:46:48Z", "ordinal": 1805, "pulls": [], "run": 50754127996, "suite": 137134602873, "terminal_evidence": "8aab470ae5d06107702b4c9f0cc6a6bc488350d8e5a63e322cb88998d4d387d4", "triggering_actor": 29139614, "updated_at": "2026-12-21T07:47:23Z" },
-      "replacement_evidence": "ad17411ab9b7f5cc1441b7aefe2f3a41ae2e1a46655e9cdda48c89ad9de389d8",
+      "replacement_evidence": "b13afe945659dfe388ce908f48469fd8793b6ff4084ae045fc88aa85c45888e8",
       "scheduled_publisher": "3e80c0678e43ba26481898b4275836861bd609edbb61cf79aae2c3f05d0cc118",
-      "scope": "429068522b2d8eb5ff35900454d6248a0523df7aadcaaa2b59d303d5ccbf25ae",
+      "scope": "7a8fa8cc0b7d9b1ee84e1ee5505167920fc3e7b66decd4efc8a26c3679608174",
       "source_chain": [
         { "caller": "976404efc183bcc4bf43c029d8a7d2af2412b058", "caller_blob": "74ca7abbc021e2b0182be2708f491e25d8d6634d", "denial_evidence": "4cd5f81bf7c5b9d3cd81456ca5b9b0997181212d59cee13b33ac71c12976364e", "parent": "ef1554bedf673b56e395b88a4876c0437cf9d0d6", "reader": "ef1554bedf673b56e395b88a4876c0437cf9d0d6", "reader_tree": "3c13d719f24429ab053549ebc972c9318b34f8ab", "tree": "4c9308e4312c983816eaa3a55f86d9a7cd1f9ed4", "verification": "c56c437604226760a56c65aa1e2e71aaa82355ea5fa97aa10890873405a65854" },
         { "caller": "3ca74908206dc3d9218c058577a167d9dfaf31bc", "caller_blob": "74ca7abbc021e2b0182be2708f491e25d8d6634d", "denial_evidence": "0988fabe927d9d9b17150b190b622e928ec9132cdd5046054adb6a7adc3e8bca", "parent": "976404efc183bcc4bf43c029d8a7d2af2412b058", "reader": "ef1554bedf673b56e395b88a4876c0437cf9d0d6", "reader_tree": "3c13d719f24429ab053549ebc972c9318b34f8ab", "tree": "5b75bcc2cb166bea4e8f01cba249b84e1665a20f", "verification": "985ac545ff1ffcc9223ecad420f25fb62d74602c623d34815530154473fd4f50" },
@@ -741,11 +741,11 @@
   "protection": "eb9dfd895bf3ed73817c38124a99b56135a47fb0c14baab4bec3352cc8f49506",
   "reader": "b50c4491d5190b8f047e91d6598095a0fcdc1dbc",
   "repository_id": 1318220645,
-  "retained_admin_bypass_sha256": "ef8a1f2043886896811c0402acb6248911dd65f29e6bc30173bc6d6001868c6b",
+  "retained_admin_bypass_sha256": "a00d31324a10109f6afe6b02d8ffb3807a3abf301db3e94493c75867bfcc0c68",
   "route_baseline": "986bf6e27f8645c3169059040767fd9ebecd9952",
   "schema": "boxferry.native-retry-policy.v1",
   "source_inventory": "92e8451549704682f69d278ba6c213069292bc9e3bb8ac28ced0cbbc4d3555fe",
-  "starts": "2026-12-23T17:20:00Z",
+  "starts": "2026-12-25T10:50:00Z",
   "topic": "renovate/cargo-lock-file-maintenance",
-  "topic_controls": { "actor": 29139614, "app": 2740, "configuration": "eb6e228819709c43c0affb65b8cdbb86f72f74b3", "protocol": "cargo-openings-without-cross-pr-ref-effects-v1", "rebase_label": 12956174600, "reviews": { "pending_effects": "eaebfd45c569b724dfc26a9ede45d2cd5395d4e8d710e8d487fc090023b65d8f", "prior_lineage": "a474eb6ee415d1519d1d59877bc0e7dffa8083e67229d98b0f90c7e1e3efd0bc", "renovate_writer": "da214d7e9ee8b824c0badd60d26f4f29008017c69170048dade3489e0db64519" } }
+  "topic_controls": { "actor": 29139614, "app": 2740, "configuration": "eb6e228819709c43c0affb65b8cdbb86f72f74b3", "protocol": "cargo-openings-without-cross-pr-ref-effects-v1", "rebase_label": 12956174600, "reviews": { "pending_effects": "4864e78740d78292ebf60d58dac0633eef48616d6676c629d85638737747ee79", "prior_lineage": "ca9cd669eba68d8c0f6e5c9e7ce2c7c1668cde1d4a124df634e96b3bdfbaebb1", "renovate_writer": "c2d654039e8e785b1a0f6f624871a2eef3682f31aa35cb9dbdd203cfd33a8b15" } }
 }
