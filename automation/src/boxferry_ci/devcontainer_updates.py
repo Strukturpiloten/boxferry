@@ -24,6 +24,7 @@ from typing import IO, Any
 
 from boxferry_ci import runner
 from boxferry_ci.dependencies import fetch_metadata
+from boxferry_ci.renovate_runtime import RenovateRuntimeError, native_node
 
 REPOSITORIES = frozenset(
     f"Strukturpiloten/{name}"
@@ -719,6 +720,10 @@ def service(repository: str, automation: Path, runtime: Path, *, command: Run = 
     version = expected.split(":", 1)[1].split("@", 1)[0]
     if json.loads(_read(runtime / "package.json"))["version"] != version:
         raise UpdateError("Renovate package version differs from its image")
+    try:
+        renovate_node = native_node(runtime)
+    except RenovateRuntimeError as error:
+        raise UpdateError(str(error)) from error
     read_token = os.environ.get("BOXFERRY_FEATURE_READ_TOKEN", "")
     if not read_token or read_token == token:
         raise UpdateError("distinct workflow reader token unavailable")
@@ -749,7 +754,7 @@ def service(repository: str, automation: Path, runtime: Path, *, command: Run = 
             }
         )
         _execute(
-            (node, str(runtime / "dist/renovate.js")),
+            (str(renovate_node), str(runtime / "dist/renovate.js")),
             automation,
             "limited native Renovate feature update",
             env,

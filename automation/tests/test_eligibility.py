@@ -896,6 +896,46 @@ class EligibilityTests(unittest.TestCase):
         with self.assertRaises(subject.EligibilityError):
             subject.decode_artifact(raw.getvalue())
 
+    def test_prior_state_archive_enforces_the_same_object_and_array_depth(self) -> None:
+        value = state_payload()
+        self.install_artifact(value)
+        self.api.responses[
+            "actions/workflows/dependency-eligibility.yml/runs?per_page=30&status=success"
+        ] = {"workflow_runs": [{"id": 10}]}
+        prefix = json.dumps(value)[:-1] + ', "illustrative_metadata": '
+        leaf = json.dumps('文字 \\ " [ ] { }', ensure_ascii=False)
+        for opening, closing in [('{"entry":', "}"), ("[", "]")]:
+            for depth in (960, 961):
+                # Count the root state object as one of the nested containers.
+                with self.subTest(container=opening, depth=depth):
+                    body = prefix + opening * (depth - 1) + leaf + closing * (depth - 1) + "}"
+                    raw = io.BytesIO()
+                    with zipfile.ZipFile(raw, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                        archive.writestr(subject.STATE_FILE, body)
+                    self.api.archives[100] = raw.getvalue()
+                    if depth == 960:
+                        state = subject.previous_state(self.api, IMPLEMENTATION, "main", NOW)
+                        assert state is not None
+                        self.assertEqual(state["dependency_state"], value["dependency_state"])
+                    else:
+                        with self.assertRaisesRegex(
+                            subject.EligibilityError,
+                            "trusted artifact JSON exceeds supported nesting depth",
+                        ):
+                            subject.previous_run_state(
+                                self.api, 10, IMPLEMENTATION, "main", NOW, history=None
+                            )
+
+    def test_artifact_decoder_reports_a_native_recursion_error(self) -> None:
+        raw = zip_state(state_payload())
+        with (
+            patch.object(json.JSONDecoder, "raw_decode", side_effect=RecursionError),
+            self.assertRaisesRegex(
+                subject.EligibilityError, "trusted artifact JSON exceeds supported nesting depth"
+            ),
+        ):
+            subject.decode_artifact(raw)
+
     def test_pr_candidate_uses_authoritative_synthetic_merge_not_author_claim(self) -> None:
         candidate = subject.pr_candidate(self.api, 17)
         self.assertEqual(candidate.head, HEAD)
@@ -2071,13 +2111,12 @@ class EligibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(subject.EligibilityError, "transport failed"):
                 recovery.hint_artifact(api, ci_run())
             read.side_effect = None
-            # Nested objects also hit the decoder depth limit on interpreters
-            # whose JSON decoder handles simple array nesting iteratively.
-            depth = 100_000
-            read.return_value = b'{"entry":' * depth + b"null" + b"}" * depth
-            self.assertLess(len(read.return_value), subject.MAX_JSON_BYTES)
-            with self.assertRaisesRegex(subject.EligibilityError, "not valid JSON"):
-                recovery.hint_artifact(api, ci_run())
+            for depth in (1_500, 100_000):
+                with self.subTest(depth=depth):
+                    read.return_value = b'{"entry":' * depth + b"null" + b"}" * depth
+                    self.assertLess(len(read.return_value), subject.MAX_JSON_BYTES)
+                    with self.assertRaisesRegex(subject.EligibilityError, "not valid JSON"):
+                        recovery.hint_artifact(api, ci_run())
 
     def test_publication_budget_stop_requires_stale_archive_and_safe_tail(self) -> None:
         for case in (
@@ -3446,10 +3485,16 @@ jobs_extra:
         raw = zip_state(value)
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             member = archive.infolist()[0]
-        member.compress_type = 99
-        with patch.object(zipfile.ZipFile, "infolist", return_value=[member]):
-            with self.assertRaisesRegex(subject.EligibilityError, "unsupported compression"):
-                subject.decode_artifact(raw)
+        for method in (20, 93, 99):
+            with self.subTest(method=method):
+                member.compress_type = method
+                with (
+                    patch.object(zipfile.ZipFile, "infolist", return_value=[member]),
+                    patch.object(zipfile.ZipFile, "read") as read,
+                    self.assertRaisesRegex(subject.EligibilityError, "unsupported compression"),
+                ):
+                    subject.decode_artifact(raw)
+                read.assert_not_called()
 
     def wait_summary_result(self) -> dict[str, object]:
         return {

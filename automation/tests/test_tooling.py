@@ -28,6 +28,7 @@ from native_preset_source import pinned_preset_input
 
 from boxferry_ci import bootstrap, runner
 from boxferry_ci import tooling as subject
+from boxferry_ci.renovate_runtime import native_node
 from boxferry_ci.runner import Diagnostic, RunResult
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1736,7 +1737,7 @@ class NativeRenovateTests(unittest.TestCase):
             with self.subTest(inventory=inventory):
                 result = subprocess.run(
                     [
-                        "node",
+                        str(native_node(runtime)),
                         "-e",
                         script,
                         str(runtime),
