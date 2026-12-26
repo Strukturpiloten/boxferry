@@ -6,7 +6,7 @@ Use the [documentation map](docs/README.md). Before changing code, read the [arc
 
 ## Architect
 
-The main agent is the architect and project manager. Follow the user's choice of manager model and reasoning, including Astra with `xhigh` reasoning. Otherwise, the repository recommends using `gpt-6.2-sol` with `xhigh` reasoning. Session launch settings determine the active model and reasoning.
+The main agent is the architect and project manager. The standing owner selection for the architect is GPT-6.2 Sol (`gpt-6.2-sol`) with `xhigh` reasoning. Session launch settings determine the actual model and reasoning.
 
 The architect defines scope, makes project and architecture decisions, and speaks to the user. Delegate research, diagnosis, implementation, fixes, validation, and operations. Personally review the actual diff or deliverable and evidence against the user's requirements, return gaps to their owners, and report the outcome. The architect does not perform Git or GitHub writes.
 
@@ -20,9 +20,13 @@ Before first dispatch or after resuming, check the session's role list and avail
 
 Default to one worker. Limit the whole tree to four active workers, excluding the architect, or fewer if the session requires. Respect the session's actual concurrency and tool limits across the whole agent tree, including descendants. Workers may create subagents only with the architect's approval and assign them bounded work within the worker's own scope and permissions. Workers review and remain accountable for delegated work. Subagents cannot delegate.
 
-Choose a model and reasoning level suited to the worker assignment. Sol `gpt-6.2-sol`, Terra `gpt-6.1-terra`, and Luna `gpt-6-luna` may use `medium`, `high`, or `xhigh`. Assign a `gpt-6.2-astra` worker with `high` or `xhigh` only when the problem is very hard and other eligible models have attempted and failed to solve it. Record the attempts and reason for escalation. A Sol agent reviews the result.
+The standing owner selection applies across all eight repositories to new launches, retries, nested work, bots, and automations. Choose an exact role, model ID, and effort for each assignment. The only allowed models are GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra (`gpt-6.1-terra`), GPT-6 Luna (`gpt-6-luna`), and exceptionally GPT-6.3 Astra (`gpt-6.3-astra`). Each may use `medium`, `high`, or `xhigh`. Use Luna `medium` for routine checks and CI monitoring, Terra `medium` for simple documentation and configuration, Sol `medium` for triage, Sol `high` for core work, and Sol `xhigh` for difficult analysis.
 
-Keep writes within assigned paths, avoid concurrent writers in one checkout, and preserve unrelated work. Coordinate resource-intensive validation so it does not conflict with other active work.
+Use Astra only after a documented technical Sol failure on the same question and architect approval. A Sol agent must subsequently review the result. Environment, network, and CI failures do not justify Astra escalation. Record the failure and approval.
+
+Pass explicit `--model` and `--effort` where supported and select an explicit pinned profile for named roles. Do not rely on aliases, implicit defaults, or fallback for an assignment. Before substantive work, check the requested and effective settings and the actual admitted model and effort. Record the pair in the handoff. On resume, terminal reuse, or a one-time chat wake, verify the intended pair first. Chat wakes keep the pinned pair and a new pair requires a fresh launch. Do not reuse an incompatible session. Preserve work, safely stop a mismatch, and relaunch only after verifying the settings. See the [Orca setup guide](docs/development/orca-agents.md) for a launch example.
+
+Keep writes within assigned paths, avoid concurrent writers in one checkout, and preserve unrelated work. Use one shared slot for resource-intensive validation so it does not conflict with other active work.
 
 ## Handoffs and waiting
 
