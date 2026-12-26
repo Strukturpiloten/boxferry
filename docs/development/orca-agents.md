@@ -1,7 +1,8 @@
 # BoxFerry agents in Orca
 
-This local Orca team works only in the BoxFerry repository. [AGENTS.md](../../AGENTS.md) governs work,
-including role ownership, worker limits, validation, and cleanup.
+This local Orca team covers `boxferry`, `compose-lens`, `podman-lens`, `quadlet-lens`, `docker-lens`,
+`kubernetes-lens`, `boxferry-website`, and `containers` under `Strukturpiloten`. Use the BoxFerry
+`main` checkout for the team guide. [Repository and GitHub scope](../../AGENTS.md#repository-and-github-scope)
 
 | Bot                  | Model         | Provider ID     | Reasoning | Responsibility                         |
 | -------------------- | ------------- | --------------- | --------- | -------------------------------------- |
@@ -16,19 +17,21 @@ monitoring. The owner selects the architect model for the session.
 ## Set up the bots
 
 In Orca, create **BoxFerry Architect** as a local Codex bot with the model and reasoning above.
-Replace the placeholder with your trusted local BoxFerry checkout path and send this in Home Chat.
+Replace the placeholder with your trusted local BoxFerry `main` checkout path and send this in
+Home Chat.
 
 ```text
-Use my trusted BoxFerry checkout at <absolute checkout path>.
-I choose GPT-6.3 Astra (gpt-6.3-astra) with xhigh reasoning as the architect for BoxFerry.
+Use my trusted BoxFerry main checkout at <absolute checkout path> as the team guide.
+I choose GPT-6.3 Astra (gpt-6.3-astra) with xhigh reasoning as the architect for this team.
 Resolve the checkout root and follow docs/development/orca-agents.md and AGENTS.md from that root.
+Save the shared repository scope and remember that release and deployment actions need my explicit approval.
 Set up BoxFerry Architect and offer any missing BoxFerry peers. Leave all project work idle.
 ```
 
 The bot home can differ from the checkout. Resolve the Git root from the supplied path, for example
 with `git -C '<checkout path>' rev-parse --show-toplevel`. Read the guide and `AGENTS.md` from that
-root. Save only your standing role and the resolved guide path in your own `SOUL.md`, preserving
-existing instructions. Each peer records its own role and guide path, then stops setup and idles.
+root. Save your standing role, the shared repository scope, and the resolved guide path in your
+own `SOUL.md`, preserving existing instructions. Each peer does the same for its role, then idles.
 
 Only **BoxFerry Architect** offers peers. Load the version-matched Orca CLI skill and replace `ORCA`
 below with the executable it selects. Never use bare `orca` on Linux. Check
@@ -41,9 +44,10 @@ ORCA bot create --offer --agent codex --name '<peer name>' --model '<provider ID
 ```
 
 Use the name, provider ID, reasoning, and responsibility from the peer's row. For `--purpose`, use
-“Read `<absolute guide path>` on setup, remember the `<peer name>` role for on-demand work, and
-stay idle.” Replace both placeholders before offering and pass the purpose as one argument. Use
-the same resolved path to `docs/development/orca-agents.md` for all three peers.
+“Read `<absolute guide path>` on setup, remember the `<peer name>` role and shared repository scope,
+keep release and deployment actions under explicit owner approval, and stay idle.” Replace both
+placeholders before offering and pass the purpose as one argument. Use the same resolved path to
+`docs/development/orca-agents.md` for all three peers.
 
 Keep setup to role memory, offers, and any Planned Items the owner requests. Leave worktrees,
 connectors, project checks, and automations for separate requests. Orca's default **Look around**
@@ -56,10 +60,11 @@ in each bot's settings. [Orca bot documentation](https://orca.dev/docs/bots/)
 Keep one native Item and one owner per outcome. Check `ORCA bot item list --everyone --all --json`,
 including later pages, and reuse any Item that already covers the outcome. Use
 `bot item add --status planned` with a title, scope in the description, and a `--done-means`
-criterion. Leave it Planned until the owner starts it. Check active ownership, worker profiles,
-remaining capacity, and usable evidence before dispatch. Assign one dedicated `integration_worker`
-per task before any Git or GitHub writes. This Orca setup does not install a Codex profile or grant
-permissions.
+criterion. Leave it Planned until the owner starts it. Use the target repository’s own checkout
+and base new work on its default branch. Follow its instructions and check available worker
+profiles, active ownership, remaining capacity, and usable evidence before dispatch. Assign one dedicated
+`integration_worker` per task before any Git or GitHub writes. This Orca setup does not install a
+Codex profile or grant permissions.
 
 After the owner starts an Item, use its current version to assign it to a peer. Reassignment wakes
 the peer.
