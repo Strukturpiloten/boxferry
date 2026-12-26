@@ -10,6 +10,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -224,6 +225,18 @@ def _pin(path: Path) -> tuple[str, str]:
         raise RenovateRuntimeError("runtime pin is unavailable or malformed") from None
 
 
+def native_node(runtime: Path) -> Path:
+    """Use the executable shipped with the native addons in the stopped image."""
+    node = runtime.absolute() / "node"
+    try:
+        regular = not runtime.is_symlink() and stat.S_ISREG(node.lstat().st_mode)
+    except OSError:
+        regular = False
+    if not regular or not os.access(node, os.X_OK):
+        raise RenovateRuntimeError("extracted runtime Node must be a regular executable")
+    return node
+
+
 def _verify(path: Path, version: str, command: Command) -> None:
     package = path / "package.json"
     if package.is_symlink() or not package.is_file():
@@ -245,7 +258,10 @@ def _verify(path: Path, version: str, command: Command) -> None:
         "process.stdout.write('native-re2-available');"
     )
     result = _invoke(
-        _Operation.RE2, ["node", "--input-type=module", "-e", code, str(path)], 30, command
+        _Operation.RE2,
+        [str(native_node(path)), "--input-type=module", "-e", code, str(path)],
+        30,
+        command,
     )
     if result.strip() != "native-re2-available":
         raise RenovateRuntimeError("native RE2 verification did not return its expected evidence")

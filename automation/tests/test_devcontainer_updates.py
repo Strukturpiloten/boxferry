@@ -20,6 +20,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from boxferry_ci import devcontainer_updates as updates
+from boxferry_ci.renovate_runtime import native_node
 from boxferry_ci.runner import Diagnostic, RunResult
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -193,6 +194,8 @@ class ConfigTests(unittest.TestCase):
         config = self.config()
         self.assertEqual(config["requireConfig"], "ignored")
         self.assertFalse(config["onboarding"])
+        self.assertEqual(config["dependencyDashboard"], {"enabled": False})
+        self.assertIs(config["dependencyDashboardApproval"], False)
         self.assertEqual(config["enabledManagers"], ["devcontainer", "custom.regex"])
         self.assertEqual(config["minimumReleaseAge"], "3 days")
         self.assertEqual(config["internalChecksFilter"], "strict")
@@ -213,7 +216,7 @@ class ConfigTests(unittest.TestCase):
         self.assertRegex(command, config["allowedCommands"][0])
         self.assertEqual(config["lockFileMaintenance"], {"enabled": False})
         self.assertEqual(len(config["customManagers"]), 1)
-        self.assertFalse(config["allowCommandTemplating"])
+        self.assertNotIn("allowCommandTemplating", config)
         self.assertEqual(config["allowedEnv"], [])
         self.assertNotIn("token", config)
 
@@ -912,6 +915,7 @@ class ServiceCredentialTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.runtime = self.root / "runtime"
         self.runtime.mkdir()
+        (self.runtime / "node").touch(mode=0o700)
         pin = json.loads((ROOT / "automation/renovate-runtime.json").read_text())["image"]
         (self.runtime / "source-image.txt").write_text(pin)
         (self.runtime / "package.json").write_text(
@@ -940,6 +944,13 @@ class ServiceCredentialTests(unittest.TestCase):
                     updates.service("Strukturpiloten/boxferry", ROOT, self.runtime)
                 opener.assert_not_called()
 
+    def test_missing_bundled_node_refuses_before_native_or_api_calls(self) -> None:
+        (self.runtime / "node").unlink()
+        with patch.object(updates.urllib.request, "build_opener") as opener:
+            with self.assertRaisesRegex(updates.UpdateError, "runtime Node"):
+                updates.service("Strukturpiloten/boxferry", ROOT, self.runtime)
+            opener.assert_not_called()
+
     def test_private_native_config_cleanup_and_both_secret_diagnostics(self) -> None:
         for failure in (False, True):
             paths = []
@@ -952,6 +963,10 @@ class ServiceCredentialTests(unittest.TestCase):
                 **kwargs: object,
             ) -> RunResult:
                 env = cast(Mapping[str, str], kwargs["environment"])
+                self.assertEqual(
+                    argv, (str(self.runtime / "node"), str(self.runtime / "dist/renovate.js"))
+                )
+                self.assertEqual(env["PATH"], "/trusted/bin" + os.pathsep + os.defpath)
                 self.assertNotIn("BOXFERRY_FEATURE_READ_TOKEN", env)
                 self.assertEqual(env["RENOVATE_TOKEN"], "writer-sentinel")
                 self.assertEqual(kwargs["secrets"], ("reader-sentinel",))
@@ -961,6 +976,9 @@ class ServiceCredentialTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
                 config = json.loads(path.read_text())
                 self.assertFalse(config["automerge"])
+                self.assertTrue(
+                    config["allowedCommands"][0].endswith(r"\-\-node\ /trusted/bin/node$")
+                )
                 self.assertEqual(
                     config["hostRules"],
                     [updates._native_read_rule("Strukturpiloten/boxferry", "reader-sentinel")],
@@ -1008,7 +1026,7 @@ class NativeCredentialTests(unittest.TestCase):
         }
         run = subprocess.run(
             [
-                "node",
+                str(native_node(runtime)),
                 "--experimental-vm-modules",
                 str(ROOT / "automation/tests/devcontainer_updates_native.cjs"),
                 str(runtime),

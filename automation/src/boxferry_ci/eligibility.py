@@ -48,6 +48,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .contracts import BoundedJSONDecoder
 from .eligibility_state import (
     ADMISSION_RECEIPT_CONTEXT,
     BOXFERRY_REPOSITORY,
@@ -2284,9 +2285,11 @@ class GitHub:
             ):
                 from .recovery import unique_object
 
-                result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+                result = json.loads(
+                    raw.decode("utf-8"), cls=BoundedJSONDecoder, object_pairs_hook=unique_object
+                )
             else:
-                result = json.loads(raw)
+                result = json.loads(raw, cls=BoundedJSONDecoder)
         except (ValueError, RecursionError):
             if self._queue_reply_deadline is not None:
                 self._check_reply_deadline()
@@ -2767,6 +2770,11 @@ def trusted_run(
     return True
 
 
+class _StateArchiveJSONDecoder(BoundedJSONDecoder):
+    # Leave room for the archive reader's call stack on Python 3.13.
+    max_depth = 960
+
+
 def decode_artifact(raw: bytes) -> dict[str, Any]:
     """Read exactly one bounded JSON file without extracting archive paths."""
     try:
@@ -2777,6 +2785,15 @@ def decode_artifact(raw: bytes) -> dict[str, Any]:
             member = members[0]
             if member.file_size > MAX_STATE_BYTES or member.flag_bits & 1:
                 raise EligibilityError("trusted artifact is oversized or encrypted")
+            if member.compress_type not in (
+                zipfile.ZIP_STORED,
+                zipfile.ZIP_DEFLATED,
+                zipfile.ZIP_BZIP2,
+                zipfile.ZIP_LZMA,
+            ):
+                raise EligibilityError(
+                    "trusted artifact uses unsupported compression or ZIP features"
+                )
             content = archive.read(member)
     except NotImplementedError as error:
         raise EligibilityError(
@@ -2785,7 +2802,9 @@ def decode_artifact(raw: bytes) -> dict[str, Any]:
     except (OSError, zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError) as error:
         raise EligibilityError("trusted artifact cannot be decoded") from error
     try:
-        value = json.loads(content)
+        value = json.loads(content, cls=_StateArchiveJSONDecoder)
+    except RecursionError as error:
+        raise EligibilityError("trusted artifact JSON exceeds supported nesting depth") from error
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise EligibilityError("trusted artifact JSON cannot be decoded") from error
     if not isinstance(value, dict):

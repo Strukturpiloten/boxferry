@@ -8,6 +8,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from boxferry_ci.renovate_runtime import native_node
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -124,7 +126,7 @@ class NativeRecoveryPolicyTests(unittest.TestCase):
 """
         result = subprocess.run(
             [
-                "node",
+                str(native_node(runtime)),
                 "--experimental-vm-modules",
                 "--no-warnings",
                 "-e",
@@ -255,7 +257,14 @@ class NativeRecoveryPolicyTests(unittest.TestCase):
 })().catch(error=>{console.error(error);process.exit(1);});
 """
         result = subprocess.run(
-            ["node", "--experimental-vm-modules", "--no-warnings", "-e", script, str(runtime)],
+            [
+                str(native_node(runtime)),
+                "--experimental-vm-modules",
+                "--no-warnings",
+                "-e",
+                script,
+                str(runtime),
+            ],
             capture_output=True,
             text=True,
             check=False,

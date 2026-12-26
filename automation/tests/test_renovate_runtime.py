@@ -36,7 +36,7 @@ class FakeEngine:
         self.calls.append(parts)
         if not 0 < timeout <= 300:
             raise AssertionError("unbounded runtime command")
-        operation = "node" if parts[0] == "node" else parts[1]
+        operation = "node" if Path(parts[0]).name == "node" else parts[1]
         if operation == self.failure:
             raise RenovateRuntimeError("injected failure")
         if operation == "image":
@@ -46,7 +46,11 @@ class FakeEngine:
         if operation == "cp":
             destination = Path(parts[-1])
             (destination / "package.json").write_text(json.dumps({"version": self.version}))
+            node = destination / "node"
+            node.touch()
+            node.chmod(0o111)
         if operation == "node":
+            assert Path(parts[0]) == Path(parts[-1]) / "node"
             return "native-re2-available"
         return ""
 
@@ -83,7 +87,32 @@ class RenovateRuntimeTests(unittest.TestCase):
         second = FakeEngine()
         prepare_runtime(self.pin, self.destination, engine="podman", command=second)
         self.assertEqual(len(second.calls), 1)
-        self.assertEqual(second.calls[0][0], "node")
+        self.assertEqual(second.calls[0][0], str(self.destination / "node"))
+
+    def test_native_node_requires_the_literal_regular_executable(self) -> None:
+        self.destination.mkdir(parents=True)
+        node = self.destination / "node"
+        external = self.root / "external-node"
+        external.touch(mode=0o700)
+        with self.assertRaises(RenovateRuntimeError):
+            runtime.native_node(self.destination)
+        node.symlink_to(external)
+        with self.assertRaises(RenovateRuntimeError):
+            runtime.native_node(self.destination)
+        node.unlink()
+        node.mkdir()
+        with self.assertRaises(RenovateRuntimeError):
+            runtime.native_node(self.destination)
+        node.rmdir()
+        node.touch(mode=0o600)
+        with self.assertRaises(RenovateRuntimeError):
+            runtime.native_node(self.destination)
+        node.chmod(0o111)
+        self.assertEqual(runtime.native_node(self.destination), node)
+        alias = self.root / "runtime-alias"
+        alias.symlink_to(self.destination, target_is_directory=True)
+        with self.assertRaises(RenovateRuntimeError):
+            runtime.native_node(alias)
 
     def test_damaged_managed_cache_is_reacquired(self) -> None:
         prepare_runtime(self.pin, self.destination, engine="podman", command=FakeEngine())
@@ -91,6 +120,15 @@ class RenovateRuntimeTests(unittest.TestCase):
         fake = FakeEngine()
         prepare_runtime(self.pin, self.destination, engine="podman", command=fake)
         self.assertTrue(any(call[1] == "pull" for call in fake.calls))
+
+    def test_nonexecutable_node_in_managed_cache_is_reacquired(self) -> None:
+        prepare_runtime(self.pin, self.destination, engine="podman", command=FakeEngine())
+        node = self.destination / "node"
+        node.chmod(0o600)
+        fake = FakeEngine()
+        prepare_runtime(self.pin, self.destination, engine="podman", command=fake)
+        self.assertEqual(fake.calls[0][1], "pull")
+        self.assertEqual(runtime.native_node(self.destination), node)
 
     def test_failures_after_create_clean_up_stopped_container(self) -> None:
         for failure in ("cp", "node"):
@@ -249,7 +287,7 @@ class RenovateRuntimeTests(unittest.TestCase):
             def command(
                 argv: Sequence[str], timeout: float, failed: str = failed, fake: FakeEngine = fake
             ) -> str:
-                current = "node" if argv[0] == "node" else argv[1]
+                current = "node" if Path(argv[0]).name == "node" else argv[1]
                 if current == failed:
                     fake.calls.append(list(argv))
                     return run_command(
@@ -359,7 +397,7 @@ class RenovateRuntimeTests(unittest.TestCase):
         attempts = [0]
 
         def command(argv: Sequence[str], timeout: float) -> str:
-            if argv[0] != "node" and argv[1] == "rm":
+            if Path(argv[0]).name != "node" and argv[1] == "rm":
                 attempts[0] += 1
                 if attempts[0] == 1:
                     fake.calls.append(list(argv))

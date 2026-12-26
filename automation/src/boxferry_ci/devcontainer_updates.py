@@ -24,6 +24,7 @@ from typing import IO, Any
 
 from boxferry_ci import runner
 from boxferry_ci.dependencies import fetch_metadata
+from boxferry_ci.renovate_runtime import RenovateRuntimeError, native_node
 
 REPOSITORIES = frozenset(
     f"Strukturpiloten/{name}"
@@ -208,7 +209,7 @@ def limited_config(repository: str, automation: Path, python: Path) -> dict[str,
         "requireConfig": "ignored",
         "extends": [],
         "enabledManagers": ["devcontainer", "custom.regex"],
-        "dependencyDashboard": False,
+        "dependencyDashboard": {"enabled": False},
         "dependencyDashboardApproval": False,
         # Native metadata is advisory. Only the exact-head Python queue path
         # may authorize integration, after ordinary CI on a later pass.
@@ -238,7 +239,6 @@ def limited_config(repository: str, automation: Path, python: Path) -> dict[str,
         ),
         "username": BOT,
         "allowedCommands": ["^" + re.escape(helper) + "$"],
-        "allowCommandTemplating": False,
         "allowedEnv": [],
         "binarySource": "global",
         "postUpgradeTasks": {
@@ -719,6 +719,10 @@ def service(repository: str, automation: Path, runtime: Path, *, command: Run = 
     version = expected.split(":", 1)[1].split("@", 1)[0]
     if json.loads(_read(runtime / "package.json"))["version"] != version:
         raise UpdateError("Renovate package version differs from its image")
+    try:
+        renovate_node = native_node(runtime)
+    except RenovateRuntimeError as error:
+        raise UpdateError(str(error)) from error
     read_token = os.environ.get("BOXFERRY_FEATURE_READ_TOKEN", "")
     if not read_token or read_token == token:
         raise UpdateError("distinct workflow reader token unavailable")
@@ -749,7 +753,7 @@ def service(repository: str, automation: Path, runtime: Path, *, command: Run = 
             }
         )
         _execute(
-            (node, str(runtime / "dist/renovate.js")),
+            (str(renovate_node), str(runtime / "dist/renovate.js")),
             automation,
             "limited native Renovate feature update",
             env,

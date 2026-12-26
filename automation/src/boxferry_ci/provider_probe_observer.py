@@ -32,6 +32,8 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any, Never, cast
 
+from .contracts import BoundedJSONDecoder
+
 REPO = "Strukturpiloten/boxferry"
 WORKFLOW = ".github/workflows/recovery-cancellation-provider-probe.yml"
 SCHEMA = "boxferry.provider-probe.v1"
@@ -107,6 +109,7 @@ def decode(raw: bytes) -> dict[str, Any]:
     try:
         return json.loads(
             raw,
+            cls=BoundedJSONDecoder,
             object_pairs_hook=unique_object,
             parse_constant=invalid_json_constant,
             parse_float=finite_json_float,

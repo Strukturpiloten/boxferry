@@ -2,11 +2,48 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
 type Json = bool | int | float | str | list[Json] | dict[str, Json] | None
+
+# Keep the historical CPython default recursion ceiling when its JSON
+# scanner no longer applies that ceiling to both objects and arrays.
+MAX_JSON_DEPTH = 1000
+_JSON_TOKENS = re.compile(r'["{}\[\]\\]')
+
+
+class BoundedJSONDecoder(json.JSONDecoder):
+    """Bound nesting before parsing and keep the standard JSON rules and hooks."""
+
+    max_depth = MAX_JSON_DEPTH
+
+    def raw_decode(self, s: str, idx: int = 0) -> tuple[object, int]:
+        if s[idx : idx + 1] not in ("{", "["):
+            return super().raw_decode(s, idx)
+        depth = 0
+        in_string = False
+        escaped = -1
+        for match in _JSON_TOKENS.finditer(s, idx):
+            if match.start() == escaped:
+                continue
+            token = match[0]
+            if token == '"':
+                in_string = not in_string
+            elif in_string:
+                if token == "\\":
+                    escaped = match.start() + 1
+            elif token in "{[":
+                depth += 1
+                if depth > self.max_depth:
+                    raise RecursionError("JSON exceeds supported nesting depth")
+            else:
+                depth -= 1
+                if depth == 0:
+                    break
+        return super().raw_decode(s, idx)
 
 
 class ContractError(ValueError):

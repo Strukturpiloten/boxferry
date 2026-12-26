@@ -25,6 +25,7 @@ from typing import Any
 from unittest.mock import patch
 
 from boxferry_ci.devcontainer_updates import limited_config
+from boxferry_ci.renovate_runtime import native_node
 
 ROOT = Path(__file__).resolve().parents[2]
 PRESETS = ROOT / "renovate-presets"
@@ -872,7 +873,14 @@ class NativePresetTests(unittest.TestCase):
 })().catch(error => {console.error(error); process.exit(1);});
 """
         completed = subprocess.run(
-            ["node", "--experimental-vm-modules", "-e", script, str(runtime), str(ROOT)],
+            [
+                str(native_node(runtime)),
+                "--experimental-vm-modules",
+                "-e",
+                script,
+                str(runtime),
+                str(ROOT),
+            ],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -2523,7 +2531,7 @@ validationWiring: (() => {
             )
         completed = subprocess.run(
             [
-                "node",
+                str(native_node(runtime)),
                 "--experimental-vm-modules",
                 "-e",
                 script,
@@ -2638,8 +2646,11 @@ validationWiring: (() => {
             module.parent.mkdir(parents=True)
             module.write_text("throw new Error('synthetic corrupt SDK module');")
             _validate_native_runtime(runtime)
+            verified = Path(
+                os.environ.get("BOXFERRY_RENOVATE_PACKAGE", ROOT / "target/tools/renovate")
+            )
             failed = subprocess.run(
-                ["node", "-e", "require(process.argv[1])", str(module)],
+                [str(native_node(verified)), "-e", "require(process.argv[1])", str(module)],
                 capture_output=True,
                 text=True,
                 timeout=10,
