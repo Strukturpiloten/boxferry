@@ -1656,7 +1656,12 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
             "automation/tool-artifacts.json",
         )
         if script == "scripts/test-shared-automation-policy.cjs":
-            files = (*files, "automation/pyproject.toml", "automation/uv.lock")
+            files = (
+                *files,
+                ".github/workflows/reviewed-docker-consumer-worker.yml",
+                "automation/pyproject.toml",
+                "automation/uv.lock",
+            )
         if (ROOT / PREPARATION_PATH).exists():
             files = (*files, PREPARATION_PATH)
         pin = json.loads((ROOT / ".github/automation.json").read_text())["revision"]
