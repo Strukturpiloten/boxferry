@@ -1,8 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "github>Strukturpiloten/boxferry//renovate-presets/common#b50c4491d5190b8f047e91d6598095a0fcdc1dbc",
-    "github>Strukturpiloten/boxferry//renovate-presets/rust#b50c4491d5190b8f047e91d6598095a0fcdc1dbc"
+    "github>Strukturpiloten/boxferry//renovate-presets/common#7afdf124c5fea4d6d7437887573981d0e8322aa8",
+    "github>Strukturpiloten/boxferry//renovate-presets/rust#7afdf124c5fea4d6d7437887573981d0e8322aa8"
   ],
   "dependencyDashboard": true,
   "ignorePaths": [
