@@ -324,6 +324,14 @@
       "enabled": false
     },
     {
+      "description": "Hold the reviewed Docker consumer worker on its qualified Ubuntu 24.04 host",
+      "matchManagers": ["custom.regex", "github-actions"],
+      "matchDatasources": ["github-runners"],
+      "matchPackageNames": ["ubuntu"],
+      "matchFileNames": [".github/workflows/reviewed-docker-consumer-worker.yml"],
+      "enabled": false
+    },
+    {
       "description": "Keep shared Dev Container qualification visible in update notes",
       "matchManagers": ["custom.regex"],
       "matchFileNames": [".devcontainer/Dockerfile"],

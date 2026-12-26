@@ -7455,7 +7455,7 @@ fn release_metadata_and_changelog_validation_is_shared() -> Result<(), String> {
         ),
         (
             ".github/workflows/ci.yml",
-            "  release-metadata:\n    name: Release metadata and changelog\n    needs: validation-plan\n    if: needs.validation-plan.outputs.select_release_metadata == 'true'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n      - name: Check out repository with release history",
+            "  release-metadata:\n    name: Release metadata and changelog\n    needs: validation-plan\n    if: needs.validation-plan.outputs.select_release_metadata == 'true'\n    runs-on: ubuntu-26.04\n    timeout-minutes: 5\n    steps:\n      - name: Check out repository with release history",
         ),
         (
             ".github/workflows/release.yml",
@@ -10827,12 +10827,12 @@ fn validate_release_binary_build(binary: &str) -> Result<(), String> {
         return Err("binary matrix must contain exactly six reviewed targets".to_owned());
     }
     for (target, runner) in targets.iter().zip([
-        "ubuntu-24.04",
-        "ubuntu-24.04-arm",
-        "ubuntu-24.04",
-        "ubuntu-24.04",
-        "macos-15-intel",
-        "macos-15",
+        "ubuntu-26.04",
+        "ubuntu-26.04-arm",
+        "ubuntu-26.04",
+        "ubuntu-26.04",
+        "macos-26-intel",
+        "macos-26",
     ]) {
         if !binary.contains(&format!("- target: {target}\n            runs-on: {runner}")) {
             return Err(format!("missing native runner contract for {target}"));
@@ -11062,7 +11062,8 @@ fn release_binary_delivery_and_renovate_contracts_reject_counterfactuals() -> Re
     validate_release_binary_delivery(&binary, &ci, &release, &helper, &renovate)?;
     for (old, new) in [
         ("armv7-unknown-linux-musleabihf", "unsupported-target"),
-        ("runs-on: macos-15-intel", "runs-on: macos-15"),
+        ("runs-on: macos-26-intel", "runs-on: macos-26"),
+        ("runs-on: ubuntu-26.04-arm", "runs-on: ubuntu-26.04"),
         ("fail-fast: false", "fail-fast: true"),
         ("merge-multiple: false", "merge-multiple: true"),
         ("cargo build --locked", "cargo build"),

@@ -2216,8 +2216,8 @@ class ProducerTests(unittest.TestCase):
 
     def test_workflow_has_two_literal_native_lanes_and_fail_closed_aggregate(self) -> None:
         source = (ROOT / ".github/workflows/shared-devcontainer-validation.yml").read_text()
-        self.assertIn("runs-on: ubuntu-24.04\n", source)
-        self.assertIn("runs-on: ubuntu-24.04-arm\n", source)
+        self.assertIn("runs-on: ubuntu-26.04\n", source)
+        self.assertIn("runs-on: ubuntu-26.04-arm\n", source)
         self.assertIn("needs: [sources, x64, arm64]", source)
         self.assertIn('test "${X64_RESULT}" = success', source)
         self.assertIn('test "${ARM64_RESULT}" = success', source)

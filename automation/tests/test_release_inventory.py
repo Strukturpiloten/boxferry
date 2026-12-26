@@ -262,7 +262,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(guard["env"]["WORKFLOW_SHA"], "${{ job.workflow_sha }}")
         self.assertEqual(steps[1]["with"]["ref"], "${{ job.workflow_sha }}")
         self.assertNotIn("uses", guard)
-        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(job["runs-on"], "ubuntu-26.04")
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertEqual(job["timeout-minutes"], 10)
         self.assertNotIn("secrets", call)
