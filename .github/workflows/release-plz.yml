@@ -31,10 +31,10 @@ jobs:
     permissions:
       contents: read
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-release-prepare.yml@7afdf124c5fea4d6d7437887573981d0e8322aa8 # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-release-prepare.yml@e91904a5cfe2638aeefa3b5238d316fe8a68e7a8 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: 7afdf124c5fea4d6d7437887573981d0e8322aa8
+      automation_sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
       policy_sha: ${{ github.sha }}
       config_path: scripts/shared-validation-policy.json
       app_client_id: ${{ vars.RELEASE_PLZ_APP_CLIENT_ID }}
