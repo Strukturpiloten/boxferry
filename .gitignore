@@ -480,6 +480,9 @@ rustc-ice-*.txt
 ##############################
 # Project specific additions
 
+# Agent scratch data stays local to this checkout.
+/tmp/
+
 temp*/
 !/templates/
 /templates/*
