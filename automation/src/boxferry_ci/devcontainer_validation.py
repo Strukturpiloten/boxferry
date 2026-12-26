@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from . import bootstrap, git_worktree_validation
-from .contracts import ContractError, exact_sha
+from .contracts import BoundedJSONDecoder, ContractError, exact_sha
 from .operational import _json
 from .runner import (
     RunCancelled,
@@ -711,7 +711,7 @@ def markdownlint_versions(candidate: Path) -> dict[str, str]:
             if len(data) > 2 * 1024**2:
                 raise ValidationError("markdownlint metadata exceeded its byte bound while reading")
             try:
-                document = json.loads(data, object_pairs_hook=unique)
+                document = json.loads(data, cls=BoundedJSONDecoder, object_pairs_hook=unique)
             except RecursionError as error:
                 raise ValidationError(
                     "candidate markdownlint package/lock JSON exceeds supported nesting depth"

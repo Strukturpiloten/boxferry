@@ -16,6 +16,7 @@ PACKAGE = tuple(
     "automation/src/boxferry_ci/" + name + ".py"
     for name in (
         "__init__",
+        "contracts",
         "provider_probe",
         "provider_probe_source",
         "provider_probe_controller",

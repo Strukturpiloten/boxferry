@@ -20,6 +20,7 @@ from native_preset_source import pinned_preset_input
 
 from boxferry_ci import cargo_tools
 from boxferry_ci.contracts import ContractError
+from boxferry_ci.renovate_runtime import native_node
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -379,7 +380,7 @@ class NativeCoverageOwnership(unittest.TestCase):
 """
         result = subprocess.run(
             [
-                "node",
+                str(native_node(runtime)),
                 "--experimental-vm-modules",
                 "-e",
                 textwrap.dedent(script),

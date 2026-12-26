@@ -773,12 +773,11 @@ class LiveQueueReadinessTests(unittest.TestCase):
                     witness: list[int] = []
 
                     def finish_decode(
-                        raw: bytes,
+                        value: object,
                         outcome: str = outcome,
                         api: TransportModel = api,
                         witness: list[int] = witness,
                     ) -> object:
-                        value = loads(raw)
                         if api.reads != 2 or not isinstance(value, dict) or "title" not in value:
                             return value
                         self.assertEqual(api.clock.now, 11)
@@ -796,7 +795,13 @@ class LiveQueueReadinessTests(unittest.TestCase):
                     self.output.unlink(missing_ok=True)
                     with (
                         patch.object(core, "build_opener", return_value=api),
-                        patch.object(core.json, "loads", side_effect=finish_decode),
+                        patch.object(
+                            core.json,
+                            "loads",
+                            side_effect=lambda *args, finish=finish_decode, **options: finish(
+                                loads(*args, **options)
+                            ),
+                        ),
                     ):
                         if classifier:
                             status, error, outputs = api.classify()
