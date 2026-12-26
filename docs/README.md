@@ -30,6 +30,7 @@ routes stable and register every displayed `boxferry` command in
 | Inspect Dev Container source-resolution failures | [Bounded source reports](development/devcontainer-source-reports.md)                               |
 | Prepare or publish a release                     | [Releases](releasing.md)                                                                           |
 | Set up a checkout or submit a pull request       | [Development environment](development-environment.md)                                              |
+| Set up BoxFerry agents in Orca                   | [Orca agent setup](development/orca-agents.md)                                                     |
 | Change platform behavior                         | [Platform support](platform-support.md)                                                            |
 
 Repository-wide agent and Git rules live in [`AGENTS.md`](../AGENTS.md); the [automation guide](automation.md#daily-checks-and-agent-repairs) indexes scoped additions.
