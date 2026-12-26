@@ -209,7 +209,7 @@ def limited_config(repository: str, automation: Path, python: Path) -> dict[str,
         "requireConfig": "ignored",
         "extends": [],
         "enabledManagers": ["devcontainer", "custom.regex"],
-        "dependencyDashboard": False,
+        "dependencyDashboard": {"enabled": False},
         "dependencyDashboardApproval": False,
         # Native metadata is advisory. Only the exact-head Python queue path
         # may authorize integration, after ordinary CI on a later pass.
@@ -239,7 +239,6 @@ def limited_config(repository: str, automation: Path, python: Path) -> dict[str,
         ),
         "username": BOT,
         "allowedCommands": ["^" + re.escape(helper) + "$"],
-        "allowCommandTemplating": False,
         "allowedEnv": [],
         "binarySource": "global",
         "postUpgradeTasks": {

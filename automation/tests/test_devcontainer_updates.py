@@ -194,6 +194,8 @@ class ConfigTests(unittest.TestCase):
         config = self.config()
         self.assertEqual(config["requireConfig"], "ignored")
         self.assertFalse(config["onboarding"])
+        self.assertEqual(config["dependencyDashboard"], {"enabled": False})
+        self.assertIs(config["dependencyDashboardApproval"], False)
         self.assertEqual(config["enabledManagers"], ["devcontainer", "custom.regex"])
         self.assertEqual(config["minimumReleaseAge"], "3 days")
         self.assertEqual(config["internalChecksFilter"], "strict")
@@ -214,7 +216,7 @@ class ConfigTests(unittest.TestCase):
         self.assertRegex(command, config["allowedCommands"][0])
         self.assertEqual(config["lockFileMaintenance"], {"enabled": False})
         self.assertEqual(len(config["customManagers"]), 1)
-        self.assertFalse(config["allowCommandTemplating"])
+        self.assertNotIn("allowCommandTemplating", config)
         self.assertEqual(config["allowedEnv"], [])
         self.assertNotIn("token", config)
 
