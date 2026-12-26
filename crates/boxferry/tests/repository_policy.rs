@@ -6592,6 +6592,7 @@ fn issue_to_pr_workflow_requires_review_and_validation_before_integration() -> R
             "docs/development-environment.md",
             &[
                 "## Issue-to-PR contribution workflow",
+                "The architect assigns routine checks",
                 "The architect reviews the diff and evidence",
                 "The integration worker verifies the exact content and checks before committing or pushing",
                 "The fail-closed `Required CI` check must pass on the reviewed candidate before merge",
@@ -10675,58 +10676,230 @@ fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn check_codex_agent_config(contents: &str) -> Result<(), String> {
+    let config: toml::Table = toml::from_str(contents).map_err(|error| format!("invalid Codex config: {error}"))?;
+    if config.contains_key("model") || config.contains_key("model_reasoning_effort") {
+        return Err("the primary model and reasoning must come from the session".to_owned());
+    }
+    let agents = config
+        .get("agents")
+        .and_then(toml::Value::as_table)
+        .ok_or("Codex config must have an [agents] table")?;
+    let expected = toml::Table::from_iter([
+        ("enabled".to_owned(), toml::Value::Boolean(true)),
+        ("max_concurrent_threads_per_session".to_owned(), toml::Value::Integer(4)),
+        (
+            "default_subagent_model".to_owned(),
+            toml::Value::String("gpt-6.2-sol".to_owned()),
+        ),
+        (
+            "default_subagent_reasoning_effort".to_owned(),
+            toml::Value::String("medium".to_owned()),
+        ),
+    ]);
+    if agents != &expected {
+        return Err(format!("expected [agents] settings {expected:?}, found {agents:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn agent_config_rejects_misplaced_and_ignored_settings() -> Result<(), String> {
+    let valid = r#"
+[agents]
+enabled=true
+max_concurrent_threads_per_session=4
+default_subagent_model="gpt-6.2-sol"
+default_subagent_reasoning_effort="medium"
+"#;
+    check_codex_agent_config(&format!("# model = \"gpt-6-sol\"\n{valid}"))?;
+    for (field, invalid) in [
+        ("primary model", format!("model = \"gpt-6-sol\"\n{valid}")),
+        ("primary effort", format!("model_reasoning_effort = \"high\"\n{valid}")),
+        ("commented enablement", valid.replace("enabled=true", "# enabled=true")),
+        ("disabled workers", valid.replace("enabled=true", "enabled=false")),
+        ("string concurrency", valid.replace("=4", "=\"4\"")),
+        ("extra worker threads", valid.replace("=4", "=8")),
+        (
+            "misspelled concurrency",
+            valid.replace("threads_per_session", "threads"),
+        ),
+        ("V1-only depth", format!("{valid}max_depth=2\n")),
+    ] {
+        assert!(check_codex_agent_config(&invalid).is_err(), "accepted {field}");
+    }
+    Ok(())
+}
+
+struct ExpectedCodexAgent {
+    file: &'static str,
+    name: &'static str,
+    model: &'static str,
+    effort: &'static str,
+    sandbox: &'static str,
+    required_instructions: &'static [&'static str],
+}
+
+const CODEX_AGENTS: &[ExpectedCodexAgent] = &[
+    ExpectedCodexAgent {
+        file: "implementation-worker.toml",
+        name: "implementation_worker",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        sandbox: "workspace-write",
+        required_instructions: &[
+            "Get architect approval before changing cross-repository APIs",
+            "Own corrections and request fresh checks after edits",
+        ],
+    },
+    ExpectedCodexAgent {
+        file: "specification-researcher.toml",
+        name: "specification_researcher",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        sandbox: "read-only",
+        required_instructions: &["Use primary and official sources", "Do not edit repository files"],
+    },
+    ExpectedCodexAgent {
+        file: "reviewer.toml",
+        name: "reviewer",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        sandbox: "read-only",
+        required_instructions: &[
+            "original user requirements",
+            "independent expected results",
+            "Do not edit files or run formatters",
+            "Leave check execution to its assigned owner",
+        ],
+    },
+    ExpectedCodexAgent {
+        file: "presentation-worker.toml",
+        name: "presentation_worker",
+        model: "gpt-6.1-terra",
+        effort: "medium",
+        sandbox: "workspace-write",
+        required_instructions: &[
+            "explicit file ownership",
+            "Escalate architecture, native-format semantics, security, migrations",
+            "Browser and application inspection is read-only",
+            "A Sol reviewer independently checks the original requirements",
+        ],
+    },
+    ExpectedCodexAgent {
+        file: "verifier.toml",
+        name: "verifier",
+        model: "gpt-6-luna",
+        effort: "medium",
+        sandbox: "workspace-write",
+        required_instructions: &[
+            "Run only assigned checks, including those selected by the planner when required",
+            "./scripts/check-all.sh --check when the complete gate is required",
+            "Do not edit repository files",
+            "never run the default formatting gate",
+            "Be the single monitor",
+            "Escalate complex failure diagnosis to a Sol agent",
+        ],
+    },
+    ExpectedCodexAgent {
+        file: "integration-worker.toml",
+        name: "integration_worker",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        sandbox: "workspace-write",
+        required_instructions: &[
+            "The implementation owner authors changes",
+            "Independent reviewers and verifiers own their checks",
+            "Before removing a worktree, check that it is inactive and clean",
+            "preserve local commits and needed untracked or ignored data",
+            "Verify remaining worktree registrations after removal",
+            "verify that the exact content matches the architect's reviewed diff and validation evidence",
+            "Before every commit, verify final-content formatting and linting",
+            "The writer uses ./scripts/format-lint.sh --fix for corrections",
+            "./scripts/format-lint.sh --check on the final content",
+            "the local validation planner's selected checks, including the complete gate when required",
+            "Require fresh checks after edits",
+            "Merge only on explicit architect direction after review of the diff and evidence",
+            "reviewed head is current, Required CI and other required checks passed, and branch protections are satisfied",
+            "normal protected merge process with an exact-head safeguard",
+            "Publishing a release, deploying, and merging a release or deployment pull request require an explicit user request",
+        ],
+    },
+];
+
 #[test]
 fn agent_roles_are_explicit() -> Result<(), Box<dyn std::error::Error>> {
     let root = repository_root();
-    let config = fs::read_to_string(root.join(".codex/config.toml"))?;
-    for required in [
-        "model = \"gpt-6-sol\"",
-        "model_reasoning_effort = \"xhigh\"",
-        "max_concurrent_threads_per_session = 8",
-        "default_subagent_model = \"gpt-6.1-sol\"",
-        "default_subagent_reasoning_effort = \"medium\"",
-    ] {
-        assert!(config.contains(required), "missing agent default: {required}");
-    }
-    for (role, model, effort, sandbox) in [
-        ("implementation-worker", "gpt-6.1-sol", "high", "workspace-write"),
-        ("specification-researcher", "gpt-6.1-sol", "high", "read-only"),
-        ("reviewer", "gpt-6.1-sol", "high", "read-only"),
-        ("presentation-worker", "gpt-6.1-terra", "medium", "workspace-write"),
-        ("verifier", "gpt-6-luna", "high", "workspace-write"),
-    ] {
-        let text = fs::read_to_string(root.join(format!(".codex/agents/{role}.toml")))?;
+    check_codex_agent_config(&fs::read_to_string(root.join(".codex/config.toml"))?)?;
+    let directory = root.join(".codex/agents");
+    let expected_files = CODEX_AGENTS
+        .iter()
+        .map(|expected| expected.file.to_owned())
+        .collect::<BTreeSet<_>>();
+    for expected in CODEX_AGENTS {
+        let file = expected.file;
+        let role = expected.name;
+        let text = fs::read_to_string(directory.join(file))?;
+        let profile: toml::Table = toml::from_str(&text).map_err(|error| format!("invalid {file}: {error}"))?;
         for (key, value) in [
-            ("model", model),
-            ("model_reasoning_effort", effort),
-            ("sandbox_mode", sandbox),
+            ("name", role),
+            ("model", expected.model),
+            ("model_reasoning_effort", expected.effort),
+            ("sandbox_mode", expected.sandbox),
         ] {
-            assert!(
-                text.contains(&format!("{key} = \"{value}\"")),
-                "{role}: incorrect {key}"
+            assert_eq!(
+                profile.get(key).and_then(toml::Value::as_str),
+                Some(value),
+                "{role}: {key}"
             );
         }
-    }
-    let presentation = fs::read_to_string(root.join(".codex/agents/presentation-worker.toml"))?;
-    for required in [
-        "explicit file ownership",
-        "Escalate architecture, native-format semantics, security, migrations",
-        "Browser and application inspection is read-only",
-        "Git or GitHub writes",
-        "A Sol reviewer independently checks the original requirements",
-    ] {
         assert!(
-            presentation.contains(required),
-            "missing presentation boundary: {required}"
+            profile
+                .get("description")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty()),
+            "{role}: missing description"
+        );
+        let instructions = profile
+            .get("developer_instructions")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| format!("{role}: missing developer instructions"))?;
+        let instructions = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
+        for boundary in [
+            "Read and follow the repository AGENTS.md",
+            "Stay within the assigned repository, checkout, and scope. Preserve unrelated work",
+            "Delegate only with architect approval and within the approved worker cap",
+            "one concise handoff with the result, checks or evidence, gaps, and cleanup",
+        ]
+        .into_iter()
+        .chain(expected.required_instructions.iter().copied())
+        {
+            assert!(instructions.contains(boundary), "{role}: missing {boundary}");
+        }
+        let owns_writes = role == "integration_worker";
+        assert_eq!(
+            instructions.contains("Own the assigned Git, GitHub, and worktree operations"),
+            owns_writes,
+            "{role}: incorrect Git integration ownership"
+        );
+        assert_eq!(
+            instructions.contains("Leave Git and GitHub writes to the assigned integration worker"),
+            !owns_writes,
+            "{role}: incorrect Git delegation"
+        );
+        assert!(
+            !instructions.to_ascii_lowercase().contains("primary agent owns"),
+            "{role}: stale primary-agent ownership"
         );
     }
-    let reviewer = fs::read_to_string(root.join(".codex/agents/reviewer.toml"))?;
-    assert!(reviewer.contains("original user requirements"));
-    assert!(reviewer.contains("independent expected results"));
-    let verifier = fs::read_to_string(root.join(".codex/agents/verifier.toml"))?;
-    assert!(verifier.contains("./scripts/check-all.sh --check"));
-    assert!(verifier.contains("never run the default formatting gate"));
-    assert!(verifier.contains("Escalate complex failure diagnosis to a Sol agent"));
+    let mut actual_files = BTreeSet::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|extension| extension == "toml") {
+            actual_files.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    assert_eq!(actual_files, expected_files, "standalone Codex profile inventory");
     Ok(())
 }
 
@@ -10760,11 +10933,29 @@ fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<
     let flattened = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
         "using `gpt-6.2-sol` with `xhigh` reasoning",
+        "each user-visible outcome one owner",
+        "compare the assignment with active owners and existing evidence",
+        "Keep overlapping work with its current owner",
+        "check the session's role list and available worker capacity",
+        "Record role, owner, scope, and completion criterion before spawning",
+        "For a missing or stale profile, reload a trusted session from the checkout and recheck before dispatch",
+        "Role ownership applies regardless of sandbox permissions",
+        "four active workers, excluding the architect",
         "assign them bounded work within the worker's own scope and permissions",
         "only when the problem is very hard and other eligible models have attempted and failed to solve it",
         "Respect the session's actual concurrency and tool limits across the whole agent tree, including descendants",
         "avoid concurrent writers in one checkout",
         "Coordinate resource-intensive validation so it does not conflict with other active work",
+        "Skip routine status, acknowledgments, relays, and heartbeat requests",
+        "Interrupt only for a material blocker, decision, changed risk, or handoff that unblocks work",
+        "one worker to monitor each CI run",
+        "Skip timers and polling by default",
+        "Propagate pauses and stops to affected descendants, cancel pending waits",
+        "verify who stopped, and preserve the last safe state",
+        "one verifier per snapshot and test suite",
+        "one independent review per distinct question",
+        "Honor required independent gates and revalidation",
+        "inputs and scope match and evidence meets freshness requirements",
         "Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment",
         "within this scope when those operations are part of the user's requested outcome",
         "A user may authorize work in another repository for a task",
@@ -10783,6 +10974,40 @@ fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<
     ] {
         assert!(flattened.contains(required), "missing workspace boundary: {required}");
     }
+    Ok(())
+}
+
+#[test]
+fn agent_cleanup_preserves_checkout_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    let root = repository_root();
+    let ignore = fs::read_to_string(root.join(".gitignore"))?;
+    assert!(
+        ignore.lines().any(|line| line == "/tmp/"),
+        "ignore the checkout-root tmp directory"
+    );
+    let instructions = fs::read_to_string(root.join("AGENTS.md"))?;
+    let cleanup = instructions
+        .split_once("\n## Temporary data and worktree cleanup\n")
+        .ok_or("missing agent cleanup section")?
+        .1;
+    let cleanup = cleanup.split_whitespace().collect::<Vec<_>>().join(" ");
+    for boundary in [
+        "`tmp/<task-id>/<worker-id>/` at the checkout root",
+        "Record paths at creation and keep scratch data out of commits",
+        "command-scoped absolute `TMPDIR`, plus `TMP` or `TEMP` where supported",
+        "record its path and reason and apply the same cleanup rules there",
+        "as soon as they are unneeded and before the assignment ends",
+        "Include failed and cancelled operations",
+        "Preserve shared caches and user data",
+        "For each retained resource give its path, size, owner, reason, and removal condition",
+        "Never delete solely by age or name or clear all of shared `tmp/`",
+        "Inspect untracked and ignored files",
+    ] {
+        assert!(cleanup.contains(boundary), "missing cleanup boundary: {boundary}");
+    }
+    let guide = fs::read_to_string(root.join("docs/development/orca-agents.md"))?;
+    assert!(guide.contains("`tmp/<task-id>/<worker-id>/`"));
+    assert!(guide.contains("../../AGENTS.md#temporary-data-and-worktree-cleanup"));
     Ok(())
 }
 

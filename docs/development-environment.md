@@ -117,17 +117,18 @@ supersedes the earlier local private-store/PID controls. Historical failed store
 
 ## Issue-to-PR contribution workflow
 
-The implementation worker delegates routine checks, including check-mode formatting and linting,
-to a [check-only verifier](../AGENTS.md#check-only-verification), defaulting to `gpt-6-luna` with
-`medium` reasoning. The verifier returns evidence to the assigning worker and architect. The
-implementation worker owns fixes and requests fresh checks after edits. The architect reviews
-the diff and evidence. The integration worker verifies the exact content and checks before
+The architect assigns routine checks, including check-mode formatting and linting, to the
+[check-only verifier](../AGENTS.md#check-only-verification). The verifier shares evidence with
+the implementation worker and architect. The implementation worker owns fixes and requests
+fresh checks after edits. The architect reviews the diff and evidence.
+The integration worker verifies the exact content and checks before
 committing or pushing and follows the repository's merge safeguards for authorized merges.
 The fail-closed `Required CI` check must pass on the reviewed candidate before merge.
 
 ## GitHub authentication and agents
 
-Use the persistent Dev Container `gh` volume and workspace authentication task; never put
-tokens into issues, command arguments or Git configuration. Role definitions live in
-[`.codex/`](../.codex/); reload a trusted session after configuration changes. Ordinary
-shell-runner tests require Linux; model configuration checks remain platform-independent.
+Use the persistent Dev Container `gh` volume and workspace authentication task. Keep tokens out
+of issues, command arguments, and Git configuration. Start a trusted Codex session from the
+checkout with the chosen architect model and reasoning. Reload after [`.codex/`](../.codex/)
+changes so the session can discover the profiles. Verify roles and available slots before
+dispatch. Shell-runner tests require Linux. Model configuration checks are platform-independent.

@@ -1,10 +1,6 @@
-# Workspace defaults; keep primary-session overrides aligned with Sol/xhigh.
-model = "gpt-6-sol"
-model_reasoning_effort = "xhigh"
-
 [agents]
 enabled = true
-# This limit excludes the primary: eight subagents, nine agents in total.
-max_concurrent_threads_per_session = 8
-default_subagent_model = "gpt-6.1-sol"
+# Counts worker threads, excluding the primary session.
+max_concurrent_threads_per_session = 4
+default_subagent_model = "gpt-6.2-sol"
 default_subagent_reasoning_effort = "medium"
