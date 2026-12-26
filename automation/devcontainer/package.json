@@ -7,6 +7,6 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "@devcontainers/cli": "0.89.0"
+    "@devcontainers/cli": "0.93.0"
   }
 }
