@@ -4,7 +4,9 @@
     "github>Strukturpiloten/boxferry//renovate-presets/common#e91904a5cfe2638aeefa3b5238d316fe8a68e7a8",
     "github>Strukturpiloten/boxferry//renovate-presets/rust#e91904a5cfe2638aeefa3b5238d316fe8a68e7a8"
   ],
-  "dependencyDashboard": true,
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "ignorePaths": [
     "**/node_modules/**",
     "**/bower_components/**",
