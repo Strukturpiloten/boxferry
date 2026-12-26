@@ -20,8 +20,8 @@
       "filenameTemplate": "tombi-cli-{version}-x86_64-unknown-linux-musl.tar.gz",
       "memberTemplate": "tombi-cli-{version}-x86_64-unknown-linux-musl/tombi",
       "archive": "tar.gz",
-      "currentVersion": "v1.12.0",
-      "sha256": "54dc0e8041b5e0cf4e8ad51687789a88c251cc478f299899bf0d2a2a7dc9b474"
+      "currentVersion": "v1.12.3",
+      "sha256": "19a25116c0fd414c612a323c6dfe86dd74c2e860e1a9bd8d161466cb12a21dcd"
     },
     {
       "tool": "tombi",
@@ -30,8 +30,8 @@
       "filenameTemplate": "tombi-cli-{version}-aarch64-unknown-linux-musl.tar.gz",
       "memberTemplate": "tombi-cli-{version}-aarch64-unknown-linux-musl/tombi",
       "archive": "tar.gz",
-      "currentVersion": "v1.12.0",
-      "sha256": "cddbe3a4cf0ca32e1ad92041d5db28f27feb4403c784aca53e25bae5245179b3"
+      "currentVersion": "v1.12.3",
+      "sha256": "84511e831f222da3e750cd00f9b09c435cd08985513f2aca67123ad863fa3321"
     },
     {
       "tool": "shfmt",
@@ -80,8 +80,8 @@
       "filenameTemplate": "hadolint-linux-x86_64",
       "memberTemplate": null,
       "archive": "binary",
-      "currentVersion": "v2.16.1",
-      "sha256": "a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244"
+      "currentVersion": "v2.17.0",
+      "sha256": "f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3"
     },
     {
       "tool": "hadolint",
@@ -90,8 +90,8 @@
       "filenameTemplate": "hadolint-linux-arm64",
       "memberTemplate": null,
       "archive": "binary",
-      "currentVersion": "v2.16.1",
-      "sha256": "1456de767eff1cdd566a4a2f73d600f98d9f7af7e010212de98b40a02e02802e"
+      "currentVersion": "v2.17.0",
+      "sha256": "10253e832d05a2a0abeae267260d2b046517b7e6249340f55672b6eb300f6ecf"
     },
     {
       "tool": "actionlint",
@@ -138,10 +138,10 @@
     {
       "tool": "git",
       "provider": "kernel.org",
-      "currentVersion": "2.56.1",
-      "filename": "git-2.56.1.tar.xz",
-      "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz",
-      "sha256": "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
+      "currentVersion": "2.98.0",
+      "filename": "git-2.98.0.tar.xz",
+      "url": "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.xz",
+      "sha256": "e47d8a27b093a7f1c3bb7dd0b11af9a9f187b14b62349033f45e7e3c7ad15725"
     }
   ]
 }
