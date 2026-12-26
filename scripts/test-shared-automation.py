@@ -86,11 +86,18 @@ class ConsumerContracts(unittest.TestCase):
         for name, text in callers.items():
             filename = ".github/workflows/" + name + ".yml"
             if name == PREPARATION:
-                template = (
-                    ROOT / "automation/tests/fixtures/native-immutable/prepare.yml.txt"
-                ).read_text()
-                self.assertEqual(template.count("__SIGNED_DISTRIBUTED_PRODUCER_SHA__"), 1)
-                self.assertEqual(text, template.replace("__SIGNED_DISTRIBUTED_PRODUCER_SHA__", pin))
+                templates = (
+                    "prepare.yml.txt",
+                    "prepare-ubuntu26.yml.txt",
+                )
+                exact = []
+                for template_name in templates:
+                    template = (
+                        ROOT / "automation/tests/fixtures/native-immutable" / template_name
+                    ).read_text()
+                    self.assertEqual(template.count("__SIGNED_DISTRIBUTED_PRODUCER_SHA__"), 1)
+                    exact.append(template.replace("__SIGNED_DISTRIBUTED_PRODUCER_SHA__", pin))
+                self.assertIn(text, exact)
                 continue
             jobs = re.findall(r"(?ms)^  [\w-]+:\n.*?(?=^  [\w-]+:\n|\Z)", text)
             producer = next((block for block in jobs if block.startswith("  automation:\n")), "")
@@ -372,10 +379,14 @@ class ConsumerContracts(unittest.TestCase):
         )
         self.assertIn("command: check\n", source)
         self.assertNotIn("command-arguments:", source)
-        self.assertIn(
-            "cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1",
-            source,
+        action = (
+            r"(?m)^ +uses: (EmbarkStudios/cargo-deny-action@[a-f0-9]{40} # v"
+            r"[0-9]+\.[0-9]+\.[0-9]+)$"
         )
+        shared = (ROOT / ".github/workflows/shared-rust-dependencies.yml").read_text()
+        fixture_pins = re.findall(action, source)
+        self.assertEqual(len(fixture_pins), 1)
+        self.assertEqual(fixture_pins, re.findall(action, shared))
         self.assertNotIn("cargo-deny-action@", job("dependencies"))
 
     def test_reporter_runs_once_and_native_parser_has_separate_lane(self) -> None:
@@ -1645,7 +1656,12 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
             "automation/tool-artifacts.json",
         )
         if script == "scripts/test-shared-automation-policy.cjs":
-            files = (*files, "automation/pyproject.toml", "automation/uv.lock")
+            files = (
+                *files,
+                ".github/workflows/reviewed-docker-consumer-worker.yml",
+                "automation/pyproject.toml",
+                "automation/uv.lock",
+            )
         if (ROOT / PREPARATION_PATH).exists():
             files = (*files, PREPARATION_PATH)
         pin = json.loads((ROOT / ".github/automation.json").read_text())["revision"]

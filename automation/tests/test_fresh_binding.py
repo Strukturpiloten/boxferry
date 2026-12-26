@@ -765,14 +765,40 @@ class FreshBinding(unittest.TestCase):
         self.assertEqual(self.api.reads, [])
 
     def test_historical_plan_contract_admits_distinct_authority_with_reviewed_emitter(self) -> None:
+        path = ".github/workflows/shared-validation-plan.yml"
+        workflow = (ROOT / path).read_bytes()
+        runner = b"    runs-on: ubuntu-26.04\n"
+        self.assertEqual(workflow.count(runner), 1)
+        predecessor = workflow.replace(runner, b"    runs-on: ubuntu-24.04\n", 1)
+        self.assertEqual(
+            hashlib.sha256(predecessor).hexdigest(),
+            "8f23dc80e9fcfbd22e38e8a77a9572e663e2d014b4b18c84996dba71909dc32d",
+        )
+        self.assertEqual(
+            hashlib.sha256(workflow).hexdigest(),
+            "23306e28f1a33606dcf6cfe8066dcfdc01cd6ed8e04a9b02b3858600d508a9e5",
+        )
         canonical = API()
-        workflow = (ROOT / ".github/workflows/shared-validation-plan.yml").read_bytes()
-        canonical.files(OLD_AUTHORITY, {".github/workflows/shared-validation-plan.yml": workflow})
+        canonical.files(OLD_AUTHORITY, {path: predecessor})
+        canonical.files(C, {path: workflow})
         with patch.object(core, "GitHub", return_value=canonical):
             subject.historical_plan_contract(self.api, OLD_AUTHORITY)
-            canonical.files(C, {".github/workflows/shared-validation-plan.yml": workflow + b"\n"})
-            with self.assertRaisesRegex(core.EligibilityError, "emitter contract is unsupported"):
-                subject.historical_plan_contract(self.api, C)
+            subject.historical_plan_contract(self.api, C)
+            for label, changed in (
+                ("one-byte difference", workflow + b"\n"),
+                ("unreviewed runner", workflow.replace(runner, b"    runs-on: ubuntu-22.04\n")),
+                (
+                    "different emitter",
+                    workflow.replace(subject.PLAN_EMITTER.encode(), b"Unreviewed source plan"),
+                ),
+            ):
+                with self.subTest(label=label):
+                    self.assertNotEqual(changed, workflow)
+                    canonical.files(B, {path: changed})
+                    with self.assertRaisesRegex(
+                        core.EligibilityError, "emitter contract is unsupported"
+                    ):
+                        subject.historical_plan_contract(self.api, B)
 
     def test_service_evaluates_x_and_persists_exact_new_descriptor_without_retry(self) -> None:
         self.api.pr["merge_commit_sha"] = X

@@ -203,7 +203,7 @@ class NativeOrdinaryEvidenceTests(unittest.TestCase):
         self.trace_start = len(self.provider.requests_seen)
 
     def install_catalog(self) -> None:
-        templates = admission.checkout_files()
+        templates = admission.historical_checkout_files()
         distributed, _ = admission.admission.parse_manifest(
             templates[admission.admission.MANIFEST_PATH]
         )

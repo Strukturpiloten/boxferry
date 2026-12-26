@@ -1,8 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "github>Strukturpiloten/boxferry//renovate-presets/common#b50c4491d5190b8f047e91d6598095a0fcdc1dbc",
-    "github>Strukturpiloten/boxferry//renovate-presets/rust#b50c4491d5190b8f047e91d6598095a0fcdc1dbc"
+    "github>Strukturpiloten/boxferry//renovate-presets/common#e91904a5cfe2638aeefa3b5238d316fe8a68e7a8",
+    "github>Strukturpiloten/boxferry//renovate-presets/rust#e91904a5cfe2638aeefa3b5238d316fe8a68e7a8"
   ],
   "dependencyDashboard": {
     "enabled": true
@@ -323,6 +323,14 @@
       "matchManagers": ["custom.regex"],
       "matchDatasources": ["github-runners"],
       "matchFileNames": [".github/workflows/shared-release-inventory.yml"],
+      "enabled": false
+    },
+    {
+      "description": "Hold the reviewed Docker consumer worker on its qualified Ubuntu 24.04 host",
+      "matchManagers": ["custom.regex", "github-actions"],
+      "matchDatasources": ["github-runners"],
+      "matchPackageNames": ["ubuntu"],
+      "matchFileNames": [".github/workflows/reviewed-docker-consumer-worker.yml"],
       "enabled": false
     },
     {

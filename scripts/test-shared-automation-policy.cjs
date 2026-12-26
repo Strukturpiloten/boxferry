@@ -198,7 +198,7 @@
       assert.equal(active.length, 1, "inventory has one enabled runner updater");
       assert.equal(active[0].manager, "github-actions", "inventory native runner owner");
       assert.equal(active[0].depName, "ubuntu");
-      assert.equal(active[0].currentValue, "24.04");
+      assert.equal(active[0].currentValue, "26.04");
       assert.equal(active[0].groupName, "GitHub-hosted runners");
       assert.equal(active[0].minimumReleaseAge, "3 days");
       assert.equal(active[0].minimumReleaseAgeBehaviour, "timestamp-optional");
@@ -219,6 +219,44 @@
       assert.equal(effectiveCheckout.pinDigests, true);
       assert.equal(effectiveCheckout.groupName, "GitHub Actions");
       assert.equal(effectiveCheckout.minimumReleaseAge, "3 days");
+      const dockerWorker = ".github/workflows/reviewed-docker-consumer-worker.yml";
+      const workerSource = fs.readFileSync(path.join(root, dockerWorker), "utf8");
+      const actualWorker = await require(
+        base + "modules/manager/github-actions/index.js",
+      ).extractPackageFile(workerSource, dockerWorker, {});
+      const workerRunner = actualWorker.deps.filter((dep) => dep.datasource === "github-runners");
+      assert.equal(workerRunner.length, 1, "reviewed Docker has one qualified host runner");
+      assert.equal(workerRunner[0].currentValue, "24.04");
+      for (const manager of ["github-actions", "custom.regex"]) {
+        const held = await applyPackageRules({
+          ...config,
+          ...workerRunner[0],
+          manager,
+          packageName: workerRunner[0].depName,
+          packageFile: dockerWorker,
+          updateType: "major",
+        });
+        assert.equal(held.enabled, false, "both runner extractors preserve reviewed Docker");
+        const unrelatedRunner = await applyPackageRules({
+          ...config,
+          ...workerRunner[0],
+          manager,
+          packageName: workerRunner[0].depName,
+          packageFile: ".github/workflows/ci.yml",
+          updateType: "major",
+        });
+        assert.notEqual(unrelatedRunner.enabled, false, "other Ubuntu runners stay tracked");
+      }
+      const workerCheckout = actualWorker.deps.find((dep) => dep.depName === "actions/checkout");
+      const unrelatedPin = await applyPackageRules({
+        ...config,
+        ...workerCheckout,
+        manager: "github-actions",
+        packageName: workerCheckout.depName,
+        packageFile: dockerWorker,
+        updateType: "major",
+      });
+      assert.notEqual(unrelatedPin.enabled, false, "Docker worker Action pins stay tracked");
 
       for (const [label, ...fields] of ordinary) {
         const actual = await applyPackageRules({ ...config, ...dependency(...fields) });

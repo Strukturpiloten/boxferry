@@ -68,6 +68,12 @@ REVIEWED_CATALOGS = {
     (CALLER_SHA256, False): CATALOG_SHA256,
     (NATIVE_CALLER_SHA256, False): NATIVE_CATALOG_SHA256,
     (NATIVE_CALLER_SHA256, True): PREPARATION_CATALOG_SHA256,
+    # Exact successor catalogs for ordinary PR and queue receipts. The
+    # native retry route keeps its separately qualified caller.
+    (
+        "d35d1043c09569ba575120963886216b3b85c0704227d6b4ae41bce85b4489c0",
+        True,
+    ): "86b80f2f05a5905cb45341de5bef749a199c5023ef778931ea7afe92d35f8365",
 }
 POLICY = "scripts/shared-validation-policy.json"
 POLICY_BLOB = "d8ebb92d4e71ce9b73cf063decf995eac293ee73"
@@ -176,8 +182,15 @@ def enrolled_receipt_base(api: core.GitHub, base: str, implementation: str) -> b
             b"boxferry dependency admission",
         )
     ):
-        if not reviewed_caller(caller, implementation):
+        pin = core.revision(implementation).encode()
+        caller_digest = hashlib.sha256(caller.replace(pin, NORMALIZED_REVISION)).hexdigest()
+        if NORMALIZED_REVISION in caller or not (
+            (caller_digest, False) in REVIEWED_CATALOGS
+            or (caller_digest, True) in REVIEWED_CATALOGS
+        ):
             raise core.EligibilityError("BoxFerry admission enrollment is not the reviewed caller")
+        # Presence of the preparation workflow is established by the full catalog
+        # proof below. This prefilter never authorizes a caller in isolation.
         fresh_binding.repository_identity(api)
         tip = core.target_revision(api, "main")
         if tip != base:

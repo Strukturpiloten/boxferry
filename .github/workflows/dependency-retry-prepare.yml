@@ -24,11 +24,11 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.ref_protected &&
       github.run_attempt == '1'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     env:
       # Disabled until replaced by the reviewed, signed producer revision also pinned by C.
-      PREFIX_IMPLEMENTATION: "b50c4491d5190b8f047e91d6598095a0fcdc1dbc"
+      PREFIX_IMPLEMENTATION: "e91904a5cfe2638aeefa3b5238d316fe8a68e7a8"
     steps:
       - name: Require an immutable producer pin
         shell: bash

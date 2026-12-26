@@ -35,7 +35,7 @@ jobs:
   release-metadata:
     name: Validate release metadata
     if: github.repository == 'Strukturpiloten/boxferry'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -81,7 +81,7 @@ jobs:
       always() && github.repository == 'Strukturpiloten/boxferry' &&
       needs.deterministic.result == 'success' && needs.release-metadata.result == 'success' &&
       needs.migration-readiness.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       actions: read
@@ -129,7 +129,7 @@ jobs:
     if: >-
       always() && github.repository == 'Strukturpiloten/boxferry' &&
       needs.deterministic.result == 'success' && needs.release-metadata.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       actions: read
@@ -174,10 +174,10 @@ jobs:
     permissions:
       contents: read
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-release-validation.yml@b50c4491d5190b8f047e91d6598095a0fcdc1dbc # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-release-validation.yml@e91904a5cfe2638aeefa3b5238d316fe8a68e7a8 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+      automation_sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
       policy_sha: ${{ github.sha }}
       config_path: scripts/shared-release-policy.json
       needs_json: ${{ toJSON(needs) }}
@@ -192,10 +192,10 @@ jobs:
     permissions:
       contents: read
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-release-inventory.yml@b50c4491d5190b8f047e91d6598095a0fcdc1dbc # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-release-inventory.yml@e91904a5cfe2638aeefa3b5238d316fe8a68e7a8 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+      automation_sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
       policy_sha: ${{ github.sha }}
       config_path: scripts/shared-release-policy.json
       validation_sha: ${{ needs.release-validation.outputs.candidate_sha }}
@@ -222,7 +222,7 @@ jobs:
       needs.release-validation.outputs.published_api_candidate_sha == github.sha &&
       needs.release-prepare.outputs.published_api_candidate_sha == github.sha
     environment: release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
       RELEASE_GITHUB_API_VERSION: "2026-03-10"
@@ -243,7 +243,7 @@ jobs:
         with:
           repository: Strukturpiloten/boxferry
           # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
-          ref: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+          ref: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
           path: _automation
           persist-credentials: false
       - name: Check out the held exact release candidate for crate preparation
@@ -418,7 +418,7 @@ jobs:
         uses: ./_automation/.github/actions/shared-crate-publish
         with:
           candidate-sha: ${{ needs.release-validation.outputs.candidate_sha }}
-          automation-sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+          automation-sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
           release-config: ${{ github.workspace }}/source/scripts/shared-release-policy.json
           package: boxferry-model
           validation-sha: ${{ needs.release-validation.outputs.candidate_sha }}
@@ -429,7 +429,7 @@ jobs:
         uses: ./_automation/.github/actions/shared-crate-publish
         with:
           candidate-sha: ${{ needs.release-validation.outputs.candidate_sha }}
-          automation-sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+          automation-sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
           release-config: ${{ github.workspace }}/source/scripts/shared-release-policy.json
           package: boxferry-engine
           validation-sha: ${{ needs.release-validation.outputs.candidate_sha }}
@@ -440,7 +440,7 @@ jobs:
         uses: ./_automation/.github/actions/shared-crate-publish
         with:
           candidate-sha: ${{ needs.release-validation.outputs.candidate_sha }}
-          automation-sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+          automation-sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
           release-config: ${{ github.workspace }}/source/scripts/shared-release-policy.json
           package: boxferry-compose
           validation-sha: ${{ needs.release-validation.outputs.candidate_sha }}
@@ -451,7 +451,7 @@ jobs:
         uses: ./_automation/.github/actions/shared-crate-publish
         with:
           candidate-sha: ${{ needs.release-validation.outputs.candidate_sha }}
-          automation-sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+          automation-sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
           release-config: ${{ github.workspace }}/source/scripts/shared-release-policy.json
           package: boxferry-podman
           validation-sha: ${{ needs.release-validation.outputs.candidate_sha }}
@@ -462,7 +462,7 @@ jobs:
         uses: ./_automation/.github/actions/shared-crate-publish
         with:
           candidate-sha: ${{ needs.release-validation.outputs.candidate_sha }}
-          automation-sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+          automation-sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
           release-config: ${{ github.workspace }}/source/scripts/shared-release-policy.json
           package: boxferry-quadlet
           validation-sha: ${{ needs.release-validation.outputs.candidate_sha }}
@@ -473,7 +473,7 @@ jobs:
         uses: ./_automation/.github/actions/shared-crate-publish
         with:
           candidate-sha: ${{ needs.release-validation.outputs.candidate_sha }}
-          automation-sha: b50c4491d5190b8f047e91d6598095a0fcdc1dbc
+          automation-sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
           release-config: ${{ github.workspace }}/source/scripts/shared-release-policy.json
           package: boxferry
           validation-sha: ${{ needs.release-validation.outputs.candidate_sha }}

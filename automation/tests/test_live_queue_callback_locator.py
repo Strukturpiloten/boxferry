@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from test_admission_job import REPO_ID, SIDE, WORKFLOW_ID, checkout_files, fixture_files
+from test_admission_job import (
+    REPO_ID,
+    SIDE,
+    WORKFLOW_ID,
+    fixture_files,
+    historical_checkout_files,
+)
 from test_eligibility import pr_metadata, run_metadata
 from test_retry_cutover import CutoverAPI
 
@@ -42,7 +48,7 @@ class LiveQueueCallbackLocatorTests(unittest.TestCase):
             "owner": {"id": fresh_binding.OWNER_ID},
             "default_branch": "main",
         }
-        files = checkout_files()
+        files = historical_checkout_files()
         reader, _ = admission.parse_manifest(files[admission.MANIFEST_PATH])
         api.files(BASE, fixture_files(files, reader))
         api.responses[f"/repos/{REPOSITORY}/git/commits/{reader}"] = {
