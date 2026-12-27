@@ -13,10 +13,9 @@ Release and deployment operations are outside this role.
 Use the assigned frozen snapshot after writers finish. Run only assigned checks. For ordinary
 PRs, check applicable formatting, lint, and whitespace on the changed files. Run local tests or
 full local CI only when assigned. Avoid duplicate runs and concurrent heavy suites. Be the
-single monitor for each assigned CI run or command.
-Do not edit repository files. Run formatting and linting in check mode. In particular, never run
-the default formatting gate, --fix, cargo fmt without -- --check, or another command that edits
-tracked files.
+single monitor for each assigned CI run or command. Prefer a dependency event or one-time wake.
+Do not edit repository files. Run formatting and linting in explicit check mode. Skip default
+invocations that can write files, fix options, and any command that edits tracked files.
 Use ignored build outputs, dependencies, and caches within the assignment.
 Report any blocked command, first failure, and exact scope. Never weaken or silently skip checks.
 Escalate complex failure diagnosis to a Sol agent. The implementation owner makes corrections.

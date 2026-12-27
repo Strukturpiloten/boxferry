@@ -6570,6 +6570,7 @@ fn issue_to_pr_workflow_requires_review_and_validation_before_integration() -> R
                 "The integration worker may commit only after the applicable checks pass on the final content",
                 "Before opening or updating an ordinary PR, follow the [changed-file checks]",
                 "Local tests and full local CI are optional for ordinary PRs",
+                "Apply task-specific validation and the hosted `Required CI` and release qualification",
                 "Before committing or pushing, the integration worker verifies that the exact content matches the reviewed changes and validation evidence",
                 "Default routine check and monitoring assignments to `gpt-6-luna` with `medium` reasoning",
                 "The verifier runs the assigned commands without editing tracked files",
@@ -10804,7 +10805,7 @@ const CODEX_AGENTS: &[ExpectedCodexAgent] = &[
         sandbox: "workspace-write",
         required_instructions: &[
             "explicit file ownership",
-            "Escalate architecture, native-format semantics, security, migrations",
+            "Escalate architecture, specification semantics, security, migrations",
             "Browser and application inspection is read-only",
             "A Sol reviewer independently checks the original requirements",
         ],
@@ -10820,7 +10821,8 @@ const CODEX_AGENTS: &[ExpectedCodexAgent] = &[
             "check applicable formatting, lint, and whitespace on the changed files",
             "full local CI only when assigned",
             "Do not edit repository files",
-            "never run the default formatting gate",
+            "explicit check mode",
+            "Skip default invocations that can write files, fix options",
             "Be the single monitor",
             "Escalate complex failure diagnosis to a Sol agent",
         ],
@@ -10843,8 +10845,8 @@ const CODEX_AGENTS: &[ExpectedCodexAgent] = &[
             "Local tests and full local CI are optional for ordinary PRs",
             "Require fresh checks after edits",
             "Merge only on explicit architect direction after review of the diff and evidence",
-            "reviewed head is current, Required CI and other required checks passed, and required approvals and branch and \
-                environment protections are satisfied",
+            "reviewed head is current, all required checks passed, and required approvals and branch and environment \
+                protections are satisfied",
             "normal protected merge process with an exact-head safeguard",
             "Act as the sole integration writer for the task",
             "cease writing before the successor takes over",
@@ -11045,9 +11047,22 @@ fn agent_model_policy_verifies_actual_session_settings() -> Result<(), Box<dyn s
     let guide = fs::read_to_string(root.join("docs/development/orca-agents.md"))?;
     let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
-        "The launch receipt's `launch.requested` and `launch.effective` fields provide selection evidence",
-        "`result.worker.startOptions.runtime` has source `admitted` and matching model and effort before substantive work",
+        "Pin the checked-in profile for a named role where supported",
+        "Verify the admitted role and checkout against the assignment",
+        "Verify the actual admitted model and effort of the active chat against the requested and effective settings \
+            before substantive work",
         "Hold the assignment if that evidence is missing or mismatched",
+        "Recheck it on resume, terminal reuse, or one-time chat wake",
+        "orca orchestration worker-show --dispatch <id> --json --full",
+        "Compare the requested and effective model and effort at `result.worker.startOptions.launch.requested` and \
+            `result.worker.startOptions.launch.effective` with the model and effort at `result.worker.startOptions.runtime`",
+        "Require matching settings and `runtime.source == \"admitted\"`",
+        "Treat the request alone as intent. Admission requires evidence from the running worker",
+        "For a supported managed terminal launch, use the worker's own thread ID and active turn ID to find its current \
+            persisted session and turn records. Verify the actual pair against the requested and effective settings",
+        "verify the exact named role and scoped runtime where required",
+        "Match the repository and checkout, approval policy, filesystem permissions, and network restrictions to the assignment",
+        "compare the loaded developer instructions with the pinned profile",
     ] {
         assert!(
             guide.contains(required),
@@ -11077,10 +11092,15 @@ fn orca_guide_matches_architect_and_specialist_model_policy() -> Result<(), Box<
 
     let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
-        "I choose GPT-6.3 Astra (gpt-6.3-astra) with xhigh reasoning as the architect for this team.",
-        "honor any newer explicit owner selection that complies with the model policy",
+        "The owner selects the team and its repository scope",
+        "Honor any newer explicit owner selection that complies with the model policy",
         "A saved default applies to future chats. Verify the actual admitted model and effort of the active chat",
-        "explicit team selection and four-worker cap apply to Orca work across all eight projects",
+        "The team has a total of four worker slots across all eight projects, including nested workers and reservations. The \
+            architect is outside that cap",
+        "BoxFerry owns this guide, `.codex/config.toml`, and the six `.codex/agents/` profiles. Copy those eight files from \
+            BoxFerry unchanged to the other seven projects",
+        "BoxFerry and the five Lens projects share one engineering workflow with project-specific tests. Containers and \
+            Website keep their distinct workflows",
         "Only the architect defaults to `gpt-6.3-astra` with `xhigh` reasoning",
         "Workers may use Astra only after a documented technical Sol failure on the same problem and explicit \
             architect approval, followed by Sol review. Environment, network, and CI failures do not qualify.",
@@ -11096,7 +11116,7 @@ fn orca_guide_preserves_standing_authorization_boundaries() -> Result<(), Box<dy
     let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
         "An owner assignment for implementation or maintenance authorizes routine engineering and use of the tools needed for \
-            that work across these eight repositories",
+            that work in the authorized repositories",
         "the relevant issue and PR lifecycle, commits and pushes, safe default-branch synchronization, scoped worktrees, \
             verified disposable cleanup, conflict resolution that preserves existing work, fixes and CI recovery, eligible ordinary \
             protected merges, and ordinary release preparation",
@@ -11104,21 +11124,28 @@ fn orca_guide_preserves_standing_authorization_boundaries() -> Result<(), Box<dy
             authorized ordinary protected merge. This includes website lockfile updates",
         "Honor existing approval checks and environment protections",
         "Explicit owner approval is required for new or changed deployment paths or behavior, deliberate product or container \
-            image releases, opening or merging release or deployment PRs, direct or manual production deployments, bypassing \
-            safeguards, changes to security, privileges, administration, or protections, consequential architecture or business \
+            image releases, opening or merging release or deployment PRs, deliberate deployments (including direct or manual \
+            production deployments), bypassing safeguards, changes to security, privileges, administration, or protections, consequential architecture or business \
             decisions outside the assignment, major out-of-scope commitments, irreversible loss of unique work, or access only the \
             owner can provide",
         "Workers escalate blockers to their specialist, who brings unresolved decisions to the architect",
         "Before asking the owner, the architect checks prior grants and permitted alternatives and advances independent work",
         "The architect alone brings reserved decisions or owner-only access to the owner",
-        "Group outstanding decisions in one request with the blocker, the decision needed, the recommendation, and its consequences",
+        "Group outstanding decisions in one request with the blocker, decision needed, recommendation, and consequences",
         "Do not use model aliases, implicit defaults, or implicit fallback for model or effort",
-        "If it remains unavailable or cannot perform the assigned operation, follow the [named substitute \
-            procedure](../../AGENTS.md#repository-and-github-scope)",
+        "If it remains unavailable or cannot perform the operation, the architect may explicitly name one Sol `high` worker \
+            with verified admission and existing permissions as a substitute",
+        "the transferred scope and work state, and that any outgoing writer has stopped",
         "Only the assigned integration writer performs Git, GitHub, and worktree writes",
         "Development, Maintenance, and Integration hand off routine work directly to one another on that same Item",
         "A status update alone provides no wake",
-        "Before acting, the assigned writer refreshes those facts and verifies current eligibility, the architect's review and direction",
+        "The architect reviews the exact diff and evidence before directing a protected merge",
+        "the writer confirms the live checkout identity, assigned ownership, and current write scope",
+        "the writer refreshes the head and base, current eligibility, and architect direction",
+        "If the owner reserves the merge, the writer gives the exact PR, head, base, and protection evidence to the \
+            architect for owner action",
+        "the reviewed head is current, required checks and approvals have passed, and branch and environment protections \
+            are satisfied",
     ] {
         assert!(guide.contains(required), "missing Orca guide boundary: {required}");
     }
@@ -11155,7 +11182,9 @@ fn agent_cleanup_preserves_checkout_boundaries() -> Result<(), Box<dyn std::erro
     }
     let guide = fs::read_to_string(root.join("docs/development/orca-agents.md"))?;
     assert!(guide.contains("`tmp/<task-id>/<worker-id>/`"));
-    assert!(guide.contains("../../AGENTS.md#temporary-data-and-worktree-cleanup"));
+    assert!(guide.contains("[AGENTS.md](../../AGENTS.md)"));
+    assert!(guide.contains("command-scoped absolute `TMPDIR`"));
+    assert!(guide.contains("Only the integration writer removes worktrees"));
     Ok(())
 }
 
