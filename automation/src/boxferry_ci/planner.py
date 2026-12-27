@@ -11,12 +11,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from boxferry_ci.contracts import ContractError, exact_sha, relative_path
-from boxferry_ci.markdown import unchanged_code
+from boxferry_ci.markdown import guidance_reflow, unchanged_code
 from boxferry_ci.policy import Policy
 from boxferry_ci.runner import MAX_OUTPUT_BYTES, run
 
 PLAN_SCHEMA = 3
 MAX_PATHS = 5_000
+FOCUSED_PATHS = {".gitignore": "root-gitignore", "AGENTS.md": "agent-guidance"}
+FOCUSED_JOBS = {"documentation", "lockfile-release-age"}
+FOCUSED_REPOSITORY = "Strukturpiloten/boxferry"
 _CODE = re.compile(
     rb"(?m)^[ \t]*(?:```|~~~)|^(?: {4,}| {0,3}\t)[ \t]*\S|`[^`\r\n]+`|<(?:code|pre)\b",
     re.IGNORECASE,
@@ -33,7 +36,15 @@ class Comparison:
 
 def git(root: Path, *args: str, optional: bool = False) -> bytes | None:
     result = run(
-        ("git", "-c", "diff.external=", "-c", "core.fsmonitor=false", *args),
+        (
+            "git",
+            "--no-replace-objects",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.fsmonitor=false",
+            *args,
+        ),
         cwd=root,
         stage="Git comparison",
         timeout_seconds=30,
@@ -130,6 +141,94 @@ def _example_pages(policy: Policy) -> set[str]:
     return pages
 
 
+def _root_entries(root: Path, commit: str) -> dict[bytes, tuple[bytes, bytes, bytes]]:
+    raw = git(root, "ls-tree", "--full-tree", "-z", commit)
+    if not raw or len(raw) >= MAX_OUTPUT_BYTES or not raw.endswith(b"\0"):
+        raise ContractError("incomplete root tree inventory")
+    entries = {}
+    for row in raw[:-1].split(b"\0"):
+        match = re.fullmatch(
+            rb"(040000|100644|100755|120000|160000) (tree|blob|commit) ([a-f0-9]{40})\t([^/\0]+)",
+            row,
+        )
+        if match is None or match[4] in entries:
+            raise ContractError("ambiguous root tree inventory")
+        entries[match[4]] = match[1], match[2], match[3]
+    return entries
+
+
+def focused_profile(
+    root: Path,
+    comparison: Comparison,
+    policy: Policy,
+    records: list[tuple[str, tuple[str, ...]]],
+    observed_path: str | None,
+) -> str:
+    if (
+        comparison.event not in {"pull_request", "merge_group"}
+        or policy.repository != FOCUSED_REPOSITORY
+        or len(records) != 1
+    ):
+        return "full"
+    kind, names = records[0]
+    if kind != "M" or len(names) != 1 or names[0] not in FOCUSED_PATHS:
+        return "full"
+    path = names[0]
+    if observed_path != path and (observed_path is not None or comparison.event == "merge_group"):
+        return "full"
+    profile = FOCUSED_PATHS[path]
+    if set(policy.profile_jobs.get(profile, ())) != FOCUSED_JOBS:
+        return "full"
+
+    base, head, tested = comparison.base_sha, comparison.head_sha, comparison.tested_sha
+    if git_text(root, "rev-parse", "HEAD") != tested:
+        return "full"
+    if git_text(root, "rev-parse", "--is-shallow-repository") != "false":
+        return "full"
+    parents = [base, head] if comparison.event == "pull_request" else [base]
+    if comparison.event == "merge_group" and head != tested:
+        return "full"
+    if git_text(root, "rev-list", "--parents", "-n", "1", tested).split() != [tested, *parents]:
+        return "full"
+
+    # Compare complete root inventories. Identical subtree IDs prove that all
+    # descendants are unchanged, independently of diff and submodule settings.
+    before, after = _root_entries(root, base), _root_entries(root, tested)
+    old, new = before.pop(path.encode(), None), after.pop(path.encode(), None)
+    if (
+        before != after
+        or old is None
+        or new is None
+        or old[:2] != (b"100644", b"blob")
+        or new[:2] != old[:2]
+        or old == new
+    ):
+        return "full"
+
+    # An existing path can be overwritten with a copy. Reject exact reuse of
+    # any base blob even when Git reports the overwrite as a modification.
+    inventory = git(root, "ls-tree", "--full-tree", "-r", "-z", "--format=%(objectname)", base)
+    if not inventory or not inventory.endswith(b"\0") or new[2] in inventory.split(b"\0"):
+        return "full"
+
+    old_text = git(root, "cat-file", "blob", old[2].decode())
+    new_text = git(root, "cat-file", "blob", new[2].decode())
+    if not old_text or not new_text or old_text == new_text:
+        return "full"
+    if path == "AGENTS.md":
+        if not guidance_reflow(old_text, new_text):
+            return "full"
+    else:
+        for value in (old_text, new_text):
+            value.decode("utf-8")
+            if any(byte < 32 and byte not in {9, 10} for byte in value):
+                return "full"
+
+    from boxferry_ci.focused_origin import ordinary_origin
+
+    return profile if comparison.event == "merge_group" or ordinary_origin(comparison) else "full"
+
+
 def path_profiles(
     path: str,
     contents: tuple[bytes, ...],
@@ -177,6 +276,7 @@ def classify(
     policy: Policy,
     *,
     local: bool = False,
+    observed_path: str | None = None,
 ) -> tuple[tuple[str, ...], list[str], str | None]:
     records = changes_between(root, comparison.base_sha, comparison.tested_sha)
     fingerprint: str | None = None
@@ -204,6 +304,28 @@ def classify(
             fingerprint,
         )
     pages = _example_pages(policy)
+    if policy.repository == FOCUSED_REPOSITORY and any(
+        path == ".gitignore" or path.endswith(("/.gitignore", "/AGENTS.md")) or path == "AGENTS.md"
+        for _, names in records
+        for path in names
+    ):
+        profile = focused_profile(root, comparison, policy, records, observed_path)
+        if profile == "full":
+            return (profile,), ["focused comparison was not proven"], fingerprint
+        path = records[0][1][0]
+        if (
+            path in pages
+            or path in policy.executable_documentation_paths
+            or any(
+                path.startswith(prefix)
+                for prefix in (
+                    *policy.full_documentation_roots,
+                    *policy.executable_documentation_roots,
+                )
+            )
+        ):
+            return ("full",), ["focused path owns executable documentation"], fingerprint
+        return (profile,), ["complete Git tree comparison proved a focused change"], fingerprint
     profiles: set[str] = set()
     for kind, names in records:
         if kind == "T":
@@ -254,7 +376,11 @@ def classify(
             )
     if local:
         fingerprint = digest.hexdigest()
-    if "full" in profiles or not profiles <= policy.profile_jobs.keys():
+    if (
+        "full" in profiles
+        or profiles.intersection(FOCUSED_PATHS.values())
+        or not profiles <= policy.profile_jobs.keys()
+    ):
         return (
             ("full",),
             ["source, dependency, policy, or unknown scope requires complete validation"],
@@ -296,6 +422,7 @@ def make_plan(
     policy_sha: str = "",
     base_ref: str = "origin/main",
     force_full: bool = False,
+    observed_path: str | None = None,
 ) -> dict[str, object]:
     root = root.resolve()
     tested = exact_sha(tested_sha or git_text(root, "rev-parse", "HEAD"), "tested SHA")
@@ -343,7 +470,7 @@ def make_plan(
                 ):
                     raise ContractError("tested revision does not contain the exact candidate head")
             profiles, reasons, fingerprint = classify(
-                root, comparison, policy, local=event == "local"
+                root, comparison, policy, local=event == "local", observed_path=observed_path
             )
         except (OSError, UnicodeError, ValueError) as error:
             profiles, reasons = ("full",), [f"classification unavailable: {error}"]

@@ -1,0 +1,101 @@
+---
+name: BoxFerry focused CI origin
+
+on:
+  workflow_call:
+    inputs:
+      operation:
+        required: true
+        type: string
+      automation_sha:
+        required: true
+        type: string
+    outputs:
+      observation:
+        value: ${{ jobs.observe.outputs.observation }}
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    name: Bind focused origin
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    outputs:
+      observation: ${{ steps.observe.outputs.observation }}
+    steps:
+      - name: Complete main CI without observing a focused source
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: ":"
+      - name: Admit this operation from public registration and protected objects
+        id: admission
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          FOCUSED_OPERATION: ${{ inputs.operation }}
+          FOCUSED_IMPLEMENTATION: ${{ inputs.automation_sha }}
+        run: |
+          /usr/bin/env -i PATH=/usr/bin:/bin \
+            GITHUB_SHA="${GITHUB_SHA}" GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME}" \
+            GITHUB_REF="${GITHUB_REF}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH}" \
+            GITHUB_REPOSITORY="${GITHUB_REPOSITORY}" GITHUB_WORKFLOW_REF="${GITHUB_WORKFLOW_REF}" \
+            GITHUB_WORKFLOW_SHA="${GITHUB_WORKFLOW_SHA}" GITHUB_RUN_ID="${GITHUB_RUN_ID}" \
+            GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT}" GITHUB_JOB="${GITHUB_JOB}" \
+            RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT}" RUNNER_TEMP="${RUNNER_TEMP}" \
+            FOCUSED_OPERATION="${FOCUSED_OPERATION}" FOCUSED_IMPLEMENTATION="${FOCUSED_IMPLEMENTATION}" \
+            GITHUB_OUTPUT="${GITHUB_OUTPUT}" /usr/bin/python3 -I -S - <<'PY_FOCUSED_ADMISSION'
+@@FOCUSED_ADMISSION@@
+          PY_FOCUSED_ADMISSION
+      - name: Check out only the admitted immutable implementation
+        if: steps.admission.outputs.admitted == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Strukturpiloten/boxferry
+          ref: ${{ inputs.automation_sha }}
+          path: _focused_automation
+          persist-credentials: false
+      - name: Verify the isolated immutable package before credential delivery
+        id: source
+        if: steps.admission.outputs.admitted == 'true'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          FOCUSED_IMPLEMENTATION: ${{ inputs.automation_sha }}
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          root="${GITHUB_WORKSPACE}/_focused_automation"
+          test "$(/usr/bin/realpath "${root}/automation/src")" = "${root}/automation/src"
+          test "$(/usr/bin/git --no-replace-objects -C "${root}" rev-parse --show-toplevel)" = "${root}"
+          test "$(/usr/bin/git --no-replace-objects -C "${root}" rev-parse HEAD)" = "${FOCUSED_IMPLEMENTATION}"
+          test -z "$(/usr/bin/git --no-replace-objects -C "${root}" status --porcelain --untracked-files=all --ignored)"
+          printf 'verified=true\n' >> "${GITHUB_OUTPUT}"
+      - name: Observe the live source independently for this operation
+        id: observe
+        if: steps.source.outputs.verified == 'true'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          FOCUSED_OPERATION: ${{ inputs.operation }}
+          FOCUSED_IMPLEMENTATION: ${{ inputs.automation_sha }}
+          BOXFERRY_QUEUE_READ: ${{ github.event_name == 'merge_group' && github.token || '' }}
+        run: |
+          exec /usr/bin/python3 -I -S - "${GITHUB_WORKSPACE}/_focused_automation/automation/src" <<'PY_FOCUSED_OBSERVE'
+          import os
+          import sys
+
+          allowed = {
+              "BOXFERRY_QUEUE_READ", "FOCUSED_IMPLEMENTATION", "FOCUSED_OPERATION",
+              "GITHUB_EVENT_NAME", "GITHUB_OUTPUT", "GITHUB_REF", "GITHUB_RUN_ATTEMPT",
+              "GITHUB_RUN_ID", "GITHUB_SHA", "RUNNER_TEMP",
+          }
+          for name in set(os.environ) - allowed:
+              del os.environ[name]
+          sys.path.insert(0, sys.argv[1])
+          from boxferry_ci.focused_observation import hosted
+
+          hosted()
+          PY_FOCUSED_OBSERVE

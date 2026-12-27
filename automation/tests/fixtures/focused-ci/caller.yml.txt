@@ -1,0 +1,51 @@
+---
+name: CI fixture
+permissions:
+  contents: read
+jobs:
+  validation-plan:
+    name: Validation plan
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Select validation from trusted policy
+        env:
+          AUTOMATION_SHA: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
+        run: ./.venv/bin/python -I -m boxferry_ci plan
+
+  documentation:
+    name: Repository files and documentation
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_documentation == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check the proven focused change
+        env:
+          AUTOMATION_SHA: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
+        run: ./.venv/bin/python -I -m boxferry_ci check-focused
+
+  lockfile-release-age:
+    needs: validation-plan
+    if: needs.validation-plan.outputs.select_lockfile_release_age == 'true'
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-wait.yml@e91904a5cfe2638aeefa3b5238d316fe8a68e7a8 # automation-v1 interface v1
+    with:
+      candidate_sha: ${{ github.sha }}
+      automation_sha: e91904a5cfe2638aeefa3b5238d316fe8a68e7a8
+      policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+      boxferry_admission_v2: true
+
+  pr-gate:
+    name: Required CI
+    if: always()
+    needs:
+      [
+        validation-plan,
+        documentation,
+        lockfile-release-age,
+      ]
+    runs-on: ubuntu-26.04
+    steps:
+      - run: ./.venv/bin/python -I -m boxferry_ci gate --devcontainer-validation

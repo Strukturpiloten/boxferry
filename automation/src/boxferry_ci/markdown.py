@@ -188,3 +188,44 @@ def unchanged_code(contents: tuple[bytes, ...]) -> bool:
         return False
     projections = [code_projection(content) for content in contents]
     return projections[0] is not None and all(value == projections[0] for value in projections)
+
+
+# Allow soft wrapping of existing plain paragraphs only. Other blocks must
+# remain byte-identical and fit the root guidance's bounded Markdown structure.
+_PLAIN_LINE = re.compile(rb"[A-Za-z](?:[A-Za-z0-9 ,.'()/-]*[A-Za-z0-9.,')])?")
+_GUIDANCE_BLOCK_START = re.compile(rb"(?:[A-Za-z]|#{1,6} |- )")
+
+
+def guidance_reflow(before: bytes, after: bytes) -> bool:
+    if before == after:
+        return False
+    blocks = []
+    for data in (before, after):
+        if (
+            len(data) > MAX_MARKDOWN_BYTES
+            or not data.endswith(b"\n")
+            or any(byte < 32 and byte != 10 for byte in data)
+        ):
+            return False
+        data.decode("utf-8")
+        if b"<" in re.sub(rb"`[^`\n]+`", b"", data):
+            return False
+        if any(line and not _GUIDANCE_BLOCK_START.match(line) for line in data.split(b"\n")):
+            return False
+        blocks.append(data.split(b"\n\n"))
+    if len(blocks[0]) != len(blocks[1]):
+        return False
+    for old, new in zip(*blocks, strict=True):
+        if old == new:
+            continue
+        old_lines, new_lines = (
+            old.removesuffix(b"\n").split(b"\n"),
+            new.removesuffix(b"\n").split(b"\n"),
+        )
+        if not all(_PLAIN_LINE.fullmatch(line) for line in (*old_lines, *new_lines)):
+            return False
+        # Preserve text, punctuation, and spaces within the paragraph. Only
+        # replacing single inter-word spaces with soft line breaks is allowed.
+        if b" ".join(old_lines) != b" ".join(new_lines):
+            return False
+    return True

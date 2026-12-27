@@ -41,7 +41,7 @@ from boxferry_ci.runner import (
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "gate", "run", "run-local", "check-task"):
+    for name in ("plan", "gate", "run", "run-local", "check-task", "check-focused"):
         command = sub.add_parser(name)
         command.add_argument("--repository-root", type=Path, required=True)
         location = command.add_mutually_exclusive_group(required=True)
@@ -69,6 +69,7 @@ def _parser() -> argparse.ArgumentParser:
         elif name == "gate":
             command.add_argument("--plan-json", required=True)
             command.add_argument("--needs-json", required=True)
+            command.add_argument("--require-focused-observation", action="store_true")
             command.add_argument(
                 "--devcontainer-validation",
                 action="store_true",
@@ -78,8 +79,12 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--task", required=True)
             if name == "run":
                 command.add_argument("--require-configured-task", action="store_true")
-        else:
+        elif name == "run-local":
             command.add_argument("--docs-only", action="store_true")
+        else:
+            command.add_argument("--profile", required=True)
+        if name in {"plan", "check-focused"}:
+            command.add_argument("--focused-observation")
     dependencies = sub.add_parser("dependencies")
     dependencies.add_argument("--base", type=Path, required=True)
     dependencies.add_argument("--head", type=Path, required=True)
@@ -93,7 +98,9 @@ def _parser() -> argparse.ArgumentParser:
 def _policy(args: argparse.Namespace) -> Policy:
     config = args.config or args.policy_root / "scripts/validation-policy.json"
     policy = load_policy(config)
-    strict = args.command == "check-task" or getattr(args, "require_configured_task", False)
+    strict = args.command in {"check-task", "check-focused"} or getattr(
+        args, "require_configured_task", False
+    )
     if strict or args.automation_sha:
         from boxferry_ci.bootstrap import automation_identity
 
@@ -224,7 +231,24 @@ def _snapshot(root: Path, revision: str, target: Path) -> None:
         destination.write_bytes(content)
 
 
-def _plan(args: argparse.Namespace, policy: Policy) -> dict[str, object]:
+def _plan(
+    args: argparse.Namespace, policy: Policy, *, gate_observation: str | None = None
+) -> dict[str, object]:
+    observation = (
+        gate_observation if args.command == "gate" else getattr(args, "focused_observation", None)
+    )
+    observed_path = None
+    if observation is not None:
+        from boxferry_ci.focused_observation import verified_path
+
+        observed_path = verified_path(
+            args.repository_root,
+            policy,
+            Comparison(args.event, args.base_sha, args.head_sha, args.tested_sha),
+            args.automation_sha,
+            "check" if args.command == "check-focused" else args.command,
+            observation,
+        )
     return make_plan(
         args.repository_root,
         policy,
@@ -235,6 +259,7 @@ def _plan(args: argparse.Namespace, policy: Policy) -> dict[str, object]:
         policy_sha=args.policy_sha,
         base_ref=getattr(args, "base_ref", "origin/main"),
         force_full=getattr(args, "force_full", False),
+        observed_path=observed_path,
     )
 
 
@@ -470,6 +495,23 @@ def main(argv: list[str] | None = None) -> int:
             if native_selected is not None:
                 plan_report["native_conformance_selected"] = native_selected
             _write_report(args, plan_report)
+        elif args.command == "check-focused":
+            from boxferry_ci.focused import validate_focused
+
+            plan = _plan(args, policy)
+            if plan["profile"] != args.profile:
+                raise ContractError("focused validation differs from the exact tested-tree plan")
+            validate_focused(
+                args.repository_root,
+                Comparison(
+                    args.event,
+                    exact_sha(plan["base_sha"], "base SHA"),
+                    exact_sha(plan["head_sha"], "head SHA"),
+                    exact_sha(plan["tested_sha"], "tested SHA"),
+                ),
+                args.profile,
+            )
+            print(f"Focused {args.profile} validation passed for {plan['tested_sha']}")
         elif args.command == "gate":
             comparison = Comparison(
                 args.event,
@@ -479,9 +521,20 @@ def main(argv: list[str] | None = None) -> int:
             )
             gate_comparison, gate_repository = comparison, policy.repository
             verifier = verify_devcontainer_gate if args.devcontainer_validation else verify_gate
-            expected_plan = _plan(args, policy)
-            native_selected = _native_selection(args, policy, expected_plan)
             delivered_needs = json.loads(args.needs_json)
+            gate_observation = None
+            if args.require_focused_observation:
+                from boxferry_ci.focused_launch import SLOTS
+
+                delivered_needs = dict(object_value(delivered_needs, "aggregate job dependencies"))
+                slot = SLOTS["gate"]
+                if slot not in delivered_needs:
+                    raise ContractError(
+                        "Required CI lacks its independent focused observation dependency"
+                    )
+                gate_observation = json.dumps(delivered_needs.pop(slot))
+            expected_plan = _plan(args, policy, gate_observation=gate_observation)
+            native_selected = _native_selection(args, policy, expected_plan)
             needs = delivered_needs
             supplemental_diagnostics = partial(
                 supplemental_gate_diagnostics,
@@ -507,6 +560,24 @@ def main(argv: list[str] | None = None) -> int:
                     comparison,
                     expected_plan=expected_plan,
                 )
+                if args.require_focused_observation and expected_plan["profile"] in {
+                    "root-gitignore",
+                    "agent-guidance",
+                }:
+                    waiter = object_value(needs["lockfile-release-age"], "dependency admission")
+                    receipt = object_value(waiter.get("outputs"), "dependency admission outputs")
+                    if (
+                        receipt.get("candidate_sha"),
+                        receipt.get("admission_implementation_sha"),
+                        receipt.get("admission_status"),
+                        receipt.get("admission_evidence_kind"),
+                    ) != (
+                        comparison.tested_sha,
+                        args.automation_sha,
+                        "eligible",
+                        "exact-A-service-receipt",
+                    ):
+                        raise ContractError("Required CI lacks exact dependency receipt evidence")
             except GateFailure as error:
                 if (
                     args.devcontainer_validation
