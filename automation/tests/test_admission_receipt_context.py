@@ -31,6 +31,7 @@ from test_admission_job import (
     N,
     complete_enrolled_publisher,
     enrolled_files,
+    focused_enrollment_catalogs,
     held_files,
 )
 from test_dependencies import cargo_metadata, cargo_record
@@ -96,7 +97,7 @@ class AdmissionReceiptContextTests(unittest.TestCase):
             "workflow_runs": [],
         }
 
-    def visit(self, seq: int, role: str, decision: str = "pass") -> dict[str, Any]:
+    def visit(self, seq: int, role: str, decision: str | None = "pass") -> dict[str, Any]:
         candidate = core.Candidate(B, N, 17, H, "renovate[bot]", "Bot", role)
         page = [("Y3Vyc29y", {"number": 17, "head": {"sha": H}})]
 
@@ -126,7 +127,7 @@ class AdmissionReceiptContextTests(unittest.TestCase):
             patch.object(core, "still_current", return_value=True),
             patch.object(fresh_binding, "scheduled", return_value=None),
             patch.object(recovery, "probe_retained", return_value=None),
-            patch.object(core, "evaluate", side_effect=evaluate),
+            patch.object(core, "evaluate", side_effect=evaluate) if decision else nullcontext(),
             patch.object(core, "rerun_ready") as rerun,
         ):
             result = self.lane.visit(seq)
@@ -529,6 +530,63 @@ class AdmissionReceiptContextTests(unittest.TestCase):
         assert prior is not None
         self.assertEqual(prior.run_id, 2003)
         self.assertTrue(core.live_candidate_receipts(self.api, prior))
+
+    def test_exact_focused_enrollment_ordinary_receipt_transitions(self) -> None:
+        candidate_pin = "9" * 40
+        current, path_only, paired = focused_enrollment_catalogs(C, C, candidate_pin)
+        _, moved_path, _ = focused_enrollment_catalogs(C, candidate_pin, C)
+        for role in ("pull_request", "merge_group"):
+            for label, base, candidate in (
+                ("current", current, current),
+                ("current-to-path-only", current, moved_path),
+                ("path-only", path_only, path_only),
+                ("path-only-to-paired", path_only, paired),
+            ):
+                with self.subTest(role=role, rollout=label):
+                    self.setUp()
+                    if base == candidate:
+                        candidate = {
+                            **candidate,
+                            "docs/guide.md": b"Ordinary documentation change.\n",
+                        }
+                    self.api.files(B, base)
+                    self.api.files(N, candidate)
+                    self.api.responses[f"compare/{B}...{N}?per_page=100"] = {
+                        "merge_base_commit": {"sha": B},
+                        "files": [
+                            {"filename": path}
+                            for path in sorted(base.keys() | candidate.keys())
+                            if base.get(path) != candidate.get(path)
+                        ],
+                    }
+                    with patch.object(core, "registry_fetch") as registry:
+                        state = self.visit(1, role, decision=None)
+                    registry.assert_not_called()
+                    published = state["reports"][N]
+                    self.assertEqual(state["implementation_revision"], C)
+                    self.assertEqual(published["status"], "pass", published)
+                    self.assertEqual(published[core.ADMISSION_RECEIPT_CONTEXT], self.context(role))
+                    self.assertEqual(published["base_sha"], B)
+                    self.assertEqual(published["source_head_sha"], H)
+                    self.assertEqual((published["candidate_sha"], published["scope"]), (N, role))
+                    self.assertEqual(len(self.api.posts), 1)
+                    self.hosted_read(role, "pass", preparation_catalog=True)
+
+    def test_paired_protected_base_cannot_publish_or_read_under_fixture_authority(self) -> None:
+        _, _, paired = focused_enrollment_catalogs("9" * 40, "9" * 40, C)
+        self.api.files(B, paired)
+        with self.assertRaisesRegex(core.EligibilityError, "enrollment is not the reviewed caller"):
+            admission_job.enrolled_receipt_base(self.api, B, C)
+        self.assertEqual(self.visit(1, "pull_request")["reports"], {})
+        self.assertEqual(self.api.posts, [])
+        for role in ("pull_request", "merge_group"):
+            with self.subTest(role=role):
+                self.hosted_read(
+                    role,
+                    "infrastructure",
+                    denial="enrollment is not the reviewed caller",
+                    queue_reads=0,
+                )
 
     def test_pr_statuses_hosted_wait_and_completed_receipt_reuse(self) -> None:
         self.writer_waiter_reuse("pull_request")

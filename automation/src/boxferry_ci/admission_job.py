@@ -64,30 +64,46 @@ NATIVE_CALLER_SHA256 = "7af49052e59df5a00e13254cc3fc150f841975dc81cafec190db14a1
 NATIVE_CATALOG_SHA256 = "e6f4a696478c1b8f96d31f839306656c95453ae7ce2b9c0cb20e61df74d353d6"
 PREPARATION_WORKFLOW = ".github/workflows/dependency-retry-prepare.yml"
 PREPARATION_CATALOG_SHA256 = "d7c065666d66d4ff3847e26218ab5833f9f234c86596c01bb9aa4d4fc79048a2"
+POLICY = "scripts/shared-validation-policy.json"
+POLICY_BLOB = "d8ebb92d4e71ce9b73cf063decf995eac293ee73"
 REVIEWED_CATALOGS = {
-    (CALLER_SHA256, False): CATALOG_SHA256,
-    (NATIVE_CALLER_SHA256, False): NATIVE_CATALOG_SHA256,
-    (NATIVE_CALLER_SHA256, True): PREPARATION_CATALOG_SHA256,
+    (CALLER_SHA256, False): frozenset({(CATALOG_SHA256, POLICY_BLOB)}),
+    (NATIVE_CALLER_SHA256, False): frozenset({(NATIVE_CATALOG_SHA256, POLICY_BLOB)}),
+    (NATIVE_CALLER_SHA256, True): frozenset({(PREPARATION_CATALOG_SHA256, POLICY_BLOB)}),
     # Exact successor catalogs for ordinary PR and queue receipts. The
-    # native retry route keeps its separately qualified caller.
+    # second catalog adds only the reviewed dormant focused workflow path.
+    # A focused caller and policy require separate enrollment.
     (
         "d35d1043c09569ba575120963886216b3b85c0704227d6b4ae41bce85b4489c0",
         True,
-    ): "86b80f2f05a5905cb45341de5bef749a199c5023ef778931ea7afe92d35f8365",
+    ): frozenset(
+        {
+            ("86b80f2f05a5905cb45341de5bef749a199c5023ef778931ea7afe92d35f8365", POLICY_BLOB),
+            ("0a71bd309dfb1e44fc61b812b23ac76789eddea47f45f36caf711e212340ca89", POLICY_BLOB),
+        }
+    ),
 }
-POLICY = "scripts/shared-validation-policy.json"
-POLICY_BLOB = "d8ebb92d4e71ce9b73cf063decf995eac293ee73"
 NORMALIZED_REVISION = b"<reviewed-automation-sha>"
+# Only pin fields are parameterized. The complete digest fixes their locations.
+PIN_SLOT = (
+    rb"(?m)^([ ]+(?:uses: Strukturpiloten/boxferry/\.github/workflows/[^@ \n]+@"
+    rb"|ref: |AUTOMATION_SHA: |automation_sha: |automation-sha: ))"
+)
+
+
+def _pinned_workflow_digest(raw: bytes, pin: bytes) -> str | None:
+    if NORMALIZED_REVISION in raw:
+        return None
+    normalized, count = re.subn(
+        PIN_SLOT + pin + rb"(?= |\n|$)", rb"\g<1>" + NORMALIZED_REVISION, raw
+    )
+    return hashlib.sha256(normalized).hexdigest() if count else None
 
 
 def reviewed_caller(raw: bytes, implementation: str) -> bool:
     """Recognize the complete reviewed caller, parameterized only by the pin."""
     pin = core.revision(implementation).encode()
-    return (
-        NORMALIZED_REVISION not in raw
-        and (hashlib.sha256(raw.replace(pin, NORMALIZED_REVISION)).hexdigest(), False)
-        in REVIEWED_CATALOGS
-    )
+    return (_pinned_workflow_digest(raw, pin), False) in REVIEWED_CATALOGS
 
 
 def workflow_catalog(
@@ -108,14 +124,14 @@ def workflow_catalog(
         after = recovery.inventory(api, candidate, modes=candidate_modes)
     protected = {path: oid for path, oid in before.items() if path.startswith(".github/workflows/")}
     tested = {path: oid for path, oid in after.items() if path.startswith(".github/workflows/")}
+    policy_blob = before.get(POLICY)
     if (
         protected != tested
         or not PINNED_WORKFLOWS <= protected.keys()
         or any(
             base_modes[path] != "100644" or candidate_modes[path] != "100644" for path in protected
         )
-        or before.get(POLICY) != POLICY_BLOB
-        or after.get(POLICY) != POLICY_BLOB
+        or policy_blob != after.get(POLICY)
         or base_modes.get(POLICY) != "100644"
         or candidate_modes.get(POLICY) != "100644"
         or base_modes.get(recovery.MANIFEST_PATH) != "100644"
@@ -138,9 +154,10 @@ def workflow_catalog(
         raw = recovery.required_file(api, path, base, before)
         if path == CALLER:
             caller = raw
-        if NORMALIZED_REVISION in raw or pin not in raw:
+        workflow_digest = _pinned_workflow_digest(raw, pin)
+        if workflow_digest is None:
             raise core.EligibilityError("BoxFerry admission workflow pin is ambiguous")
-        normalized[path] = hashlib.sha256(raw.replace(pin, NORMALIZED_REVISION)).hexdigest()
+        normalized[path] = workflow_digest
     preparation = PREPARATION_WORKFLOW in protected
     if preparation:
         raw = recovery.required_file(api, PREPARATION_WORKFLOW, base, before)
@@ -151,7 +168,8 @@ def workflow_catalog(
             raw.replace(slot, slot.replace(pin, NORMALIZED_REVISION), 1)
         ).hexdigest()
     digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode())
-    if digest.hexdigest() != REVIEWED_CATALOGS.get((normalized[CALLER], preparation)):
+    identities = REVIEWED_CATALOGS.get((normalized[CALLER], preparation), frozenset())
+    if (digest.hexdigest(), policy_blob) not in identities:
         raise core.EligibilityError("BoxFerry admission catalog has no exact reviewed identity")
     if require_native_caller and normalized[CALLER] != NATIVE_CALLER_SHA256:
         raise core.EligibilityError("BoxFerry native opening requires the protected marker caller")
@@ -183,8 +201,8 @@ def enrolled_receipt_base(api: core.GitHub, base: str, implementation: str) -> b
         )
     ):
         pin = core.revision(implementation).encode()
-        caller_digest = hashlib.sha256(caller.replace(pin, NORMALIZED_REVISION)).hexdigest()
-        if NORMALIZED_REVISION in caller or not (
+        caller_digest = _pinned_workflow_digest(caller, pin)
+        if not (
             (caller_digest, False) in REVIEWED_CATALOGS
             or (caller_digest, True) in REVIEWED_CATALOGS
         ):
