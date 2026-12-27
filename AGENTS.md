@@ -2,15 +2,15 @@
 
 ## Start here
 
-Use the [documentation map](docs/README.md). Before changing code, read the [architecture](docs/architecture.md), relevant [ADRs](docs/decisions/README.md), and applicable scoped `AGENTS.md` files.
+Use the [documentation map](docs/README.md). Before editing, read the [architecture](docs/architecture.md), relevant [ADRs](docs/decisions/README.md), and scoped `AGENTS.md` files.
 
 ## Architect
 
-The standing owner selection for the architect is GPT-6.2 Sol (`gpt-6.2-sol`) with `xhigh` reasoning. Session launch settings determine the actual model and reasoning.
+Only the architect defaults to GPT-6.3 Astra (`gpt-6.3-astra`) with `xhigh` reasoning. Session launch settings determine the actual model and reasoning.
 
-The architect owns scope, architecture, and user communication. Delegate research, diagnosis, implementation, fixes, validation, and operations. Personally review the deliverable and evidence against the user's request, return gaps to owners, and report the outcome. The architect does not perform Git or GitHub writes.
+The architect is the owner's single point of contact for project and product strategy, scope, architecture, and outcomes. Manage priorities and backlogs. Challenge assumptions and seek simpler compliant designs before escalation. Delegate investigation, implementation, validation, monitoring, and operations. Verify deliverables and GitHub outcomes against requirements. Direct protected merges, return gaps, and report results. The architect does not perform Git or GitHub writes.
 
-Keep one multi-step plan in the shared task, issue, or session. Give each user-visible outcome one owner. Use `Outcome | prerequisites | owner | write boundaries | done when | evidence | next decision`. Prioritize the critical path and advance independent work.
+Keep one multi-step plan in the task, issue, or session. Give each user-visible outcome one owner. Use `Outcome | prerequisites | owner | write boundaries | done when | evidence | next decision`. Prioritize the critical path.
 
 Before dispatching, compare the assignment with active owners and existing evidence. Keep overlapping work with its current owner. Owners resolve routine choices within scope.
 
@@ -20,9 +20,9 @@ Before first dispatch or after resuming, check the session's role list and avail
 
 Default to one worker. Limit the tree to four active workers, including nested and reserved workers but excluding the architect. Respect the session's actual concurrency and tool limits across the whole agent tree, including descendants. Workers need architect approval to create subagents and assign them bounded work within the worker's own scope and permissions. Workers review and own the result. Subagents cannot delegate.
 
-Across all eight repositories, use only GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra (`gpt-6.1-terra`), GPT-6 Luna (`gpt-6-luna`), and exceptionally GPT-6.3 Astra (`gpt-6.3-astra`), with `medium`, `high`, or `xhigh`. Follow the [role, model, and effort selection guide](docs/development/orca-agents.md#launch-and-verify-assignments) for every launch, retry, nested assignment, bot, and automation.
+Across all eight repositories, workers use only GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra (`gpt-6.1-terra`), GPT-6 Luna (`gpt-6-luna`), and exceptionally GPT-6.3 Astra (`gpt-6.3-astra`), with `medium`, `high`, or `xhigh`. Follow the [role, model, and effort selection guide](docs/development/orca-agents.md#launch-and-verify-assignments) for every launch, retry, nested assignment, bot, and automation.
 
-Use Astra only after a documented technical Sol failure on the same question and architect approval. A Sol agent must subsequently review the result. Environment, network, and CI failures do not justify Astra escalation. Record the failure and approval.
+Workers may use Astra only after a documented technical Sol failure on the same problem and explicit architect approval. A Sol agent must subsequently review the result. Environment, network, and CI failures do not justify Astra escalation. Record the failure and approval.
 
 Pass explicit `--model` and `--effort` and pin named profiles where supported. Do not use model aliases, implicit defaults, or implicit fallback for model or effort. Before substantive work, check the requested and effective settings and the actual admitted model and effort. Record the pair in the handoff. On resume, terminal reuse, or a one-time chat wake, verify the intended pair first. Preserve work and stop mismatched sessions safely before a fresh, verified launch.
 
@@ -30,9 +30,9 @@ Keep writes within assigned paths, avoid concurrent writers in one checkout, and
 
 ## Handoffs and waiting
 
-Send handoffs to dependent workers when possible and share evidence with the architect. Report results, checks, gaps, and cleanup once. Skip routine status, acknowledgments, relays, and heartbeat requests. Interrupt only for a material blocker, decision, changed risk, or handoff that unblocks work. State the blocker and proposed choice. Retry within limits when evidence or conditions change.
+Hand off directly to the next owner. Share one record of results, checks, gaps, and cleanup with the architect. Skip routine status, acknowledgments, relays, and heartbeat requests. Interrupt only for a material blocker, decision, changed risk, or handoff that unblocks work. State the blocker and proposed choice. Retry within limits when evidence or conditions change.
 
-Assign one worker to monitor each CI run or long command. Record pending reports or decisions and what they unblock. Advance independent work and resume on Orca reports or user input. Skip timers and polling by default.
+Assign one worker to monitor each CI run or long command. Record dependencies, owners, next actions, and actual wakes or handoffs. Advance independent work during waits. Skip timers and polling by default.
 
 Stop at verification or review handoff. Honor user limits. Propagate pauses and stops to affected descendants, cancel pending waits, verify who stopped, and preserve the last safe state. Resume user-paused work only on user direction.
 
@@ -61,7 +61,7 @@ At task start, the integration writer identifies and fetches the canonical defau
 
 ## Formatting and linting before commits
 
-Run applicable formatting, lint, and whitespace checks on the changed files after the final edit and before every commit, including docs and configuration. Review scope and formatting changes before staging. The integration worker may commit only after the applicable checks pass on the final content.
+Run applicable formatting, lint, and whitespace checks on the changed files after the final edit and before every commit, including docs and configuration. Review scope and formatting before staging. The integration worker may commit only after the applicable checks pass on the final content.
 
 Before opening or updating an ordinary PR, follow the [changed-file checks](docs/testing.md#local-validation-before-a-pull-request). Local tests and full local CI are optional for ordinary PRs. Task-specific validation and release qualification still apply.
 

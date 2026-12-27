@@ -10963,7 +10963,9 @@ fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<
     );
     let flattened = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
-        "standing owner selection for the architect is GPT-6.2 Sol (`gpt-6.2-sol`) with `xhigh` reasoning",
+        "Only the architect defaults to GPT-6.3 Astra (`gpt-6.3-astra`) with `xhigh` reasoning",
+        "the owner's single point of contact for project and product strategy",
+        "The architect does not perform Git or GitHub writes",
         "each user-visible outcome one owner",
         "compare the assignment with active owners and existing evidence",
         "Keep overlapping work with its current owner",
@@ -10973,8 +10975,9 @@ fn workspace_git_authorization_and_agent_limits_are_bounded() -> Result<(), Box<
         "Role ownership applies regardless of sandbox permissions",
         "four active workers, including nested and reserved workers but excluding the architect",
         "assign them bounded work within the worker's own scope and permissions",
-        "exceptionally GPT-6.3 Astra (`gpt-6.3-astra`)",
-        "Use Astra only after a documented technical Sol failure on the same question and architect approval",
+        "Across all eight repositories, workers use only GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra (`gpt-6.1-terra`), \
+            GPT-6 Luna (`gpt-6-luna`), and exceptionally GPT-6.3 Astra (`gpt-6.3-astra`)",
+        "Workers may use Astra only after a documented technical Sol failure on the same problem and explicit architect approval",
         "A Sol agent must subsequently review the result",
         "Environment, network, and CI failures do not justify Astra escalation",
         "Do not use model aliases, implicit defaults, or implicit fallback for model or effort",
@@ -11055,6 +11058,39 @@ fn agent_model_policy_verifies_actual_session_settings() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn orca_guide_matches_architect_and_specialist_model_policy() -> Result<(), Box<dyn std::error::Error>> {
+    let guide = fs::read_to_string(repository_root().join("docs/development/orca-agents.md"))?;
+    let roles = guide
+        .lines()
+        .filter(|line| line.starts_with("| BoxFerry "))
+        .map(|line| line.split('|').skip(1).take(4).map(str::trim).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        roles,
+        [
+            ["BoxFerry Architect", "GPT-6.3 Astra", "`gpt-6.3-astra`", "`xhigh`"],
+            ["BoxFerry Development", "GPT-6.2 Sol", "`gpt-6.2-sol`", "`high`"],
+            ["BoxFerry Maintenance", "GPT-6.2 Sol", "`gpt-6.2-sol`", "`medium`"],
+            ["BoxFerry Integration", "GPT-6.2 Sol", "`gpt-6.2-sol`", "`high`"],
+        ]
+    );
+
+    let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+    for required in [
+        "I choose GPT-6.3 Astra (gpt-6.3-astra) with xhigh reasoning as the architect for this team.",
+        "honor any newer explicit owner selection that complies with the model policy",
+        "A saved default applies to future chats. Verify the actual admitted model and effort of the active chat",
+        "explicit team selection and four-worker cap apply to Orca work across all eight projects",
+        "Only the architect defaults to `gpt-6.3-astra` with `xhigh` reasoning",
+        "Workers may use Astra only after a documented technical Sol failure on the same problem and explicit \
+            architect approval, followed by Sol review. Environment, network, and CI failures do not qualify.",
+    ] {
+        assert!(guide.contains(required), "missing Orca model policy: {required}");
+    }
+    Ok(())
+}
+
+#[test]
 fn orca_guide_preserves_standing_authorization_boundaries() -> Result<(), Box<dyn std::error::Error>> {
     let guide = fs::read_to_string(repository_root().join("docs/development/orca-agents.md"))?;
     let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -11074,12 +11110,15 @@ fn orca_guide_preserves_standing_authorization_boundaries() -> Result<(), Box<dy
             owner can provide",
         "Workers escalate blockers to their specialist, who brings unresolved decisions to the architect",
         "Before asking the owner, the architect checks prior grants and permitted alternatives and advances independent work",
-        "Normally only the architect asks the owner",
+        "The architect alone brings reserved decisions or owner-only access to the owner",
         "Group outstanding decisions in one request with the blocker, the decision needed, the recommendation, and its consequences",
         "Do not use model aliases, implicit defaults, or implicit fallback for model or effort",
         "If it remains unavailable or cannot perform the assigned operation, follow the [named substitute \
             procedure](../../AGENTS.md#repository-and-github-scope)",
         "Only the assigned integration writer performs Git, GitHub, and worktree writes",
+        "Development, Maintenance, and Integration hand off routine work directly to one another on that same Item",
+        "A status update alone provides no wake",
+        "Before acting, the assigned writer refreshes those facts and verifies current eligibility, the architect's review and direction",
     ] {
         assert!(guide.contains(required), "missing Orca guide boundary: {required}");
     }

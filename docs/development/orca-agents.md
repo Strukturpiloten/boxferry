@@ -4,17 +4,17 @@ This local Orca team covers `boxferry`, `compose-lens`, `podman-lens`, `quadlet-
 `kubernetes-lens`, `boxferry-website`, and `containers` under `Strukturpiloten`. Use the BoxFerry
 `main` checkout for the team guide. [Repository and GitHub scope](../../AGENTS.md#repository-and-github-scope)
 
-| Bot                  | Model       | Provider ID   | Reasoning | Responsibility                     |
-| -------------------- | ----------- | ------------- | --------- | ---------------------------------- |
-| BoxFerry Architect   | GPT-6.2 Sol | `gpt-6.2-sol` | `xhigh`   | Set priorities and review outcomes |
-| BoxFerry Development | GPT-6.2 Sol | `gpt-6.2-sol` | `high`    | Own engineering                    |
-| BoxFerry Maintenance | GPT-6.2 Sol | `gpt-6.2-sol` | `medium`  | Own Renovate maintenance           |
-| BoxFerry Integration | GPT-6.2 Sol | `gpt-6.2-sol` | `high`    | Own integration operations         |
+| Bot                  | Model         | Provider ID     | Reasoning | Responsibility                    |
+| -------------------- | ------------- | --------------- | --------- | --------------------------------- |
+| BoxFerry Architect   | GPT-6.3 Astra | `gpt-6.3-astra` | `xhigh`   | Own product strategy and outcomes |
+| BoxFerry Development | GPT-6.2 Sol   | `gpt-6.2-sol`   | `high`    | Own engineering                   |
+| BoxFerry Maintenance | GPT-6.2 Sol   | `gpt-6.2-sol`   | `medium`  | Own Renovate maintenance          |
+| BoxFerry Integration | GPT-6.2 Sol   | `gpt-6.2-sol`   | `high`    | Own integration operations        |
 
 Use GPT-6 Luna (`gpt-6-luna`) with `medium` reasoning for routine check-only verification and
-monitoring. This table records the standing owner selection. Follow the
-[model selection policy](../../AGENTS.md#workers-and-subagents) for every assignment across the
-eight projects.
+monitoring. The owner's explicit team selection and four-worker cap apply to Orca work across all
+eight projects, including checkouts with different standalone defaults. Preserve each repository's
+technical constraints. Follow the [model selection policy](../../AGENTS.md#workers-and-subagents).
 
 ## Standing authorization and escalation
 
@@ -29,14 +29,15 @@ Existing automatic website and documentation publication, including Pages, is au
 triggered by an otherwise authorized ordinary protected merge. This includes website lockfile updates.
 Honor existing approval checks and environment protections.
 
-The architect sets priorities, makes technical decisions, and reviews the actual result and evidence.
-Development owns engineering, including DockerLens 0.2.0 and its verifier blocker. Maintenance owns
-Renovate diagnosis and recovery across all eight repositories. A blocked PR never suspends the
-Renovate portfolio. Integration owns Git operations, integration verification, protected merges,
-and explicitly approved release or deployment execution. Give the assigned integration worker
-the target repository, intended writes, and expected head and base as applicable. Include evidence
-for that revision covering the architect’s review, required checks and approvals, and eligibility
-for the protected merge process or queue.
+The architect is the owner's single point of contact for project and product strategy, architectural
+decisions, and outcomes. The architect manages priorities and backlogs, delegates investigation,
+execution, and monitoring, verifies actual GitHub outcomes, reviews exact changes and evidence, and
+directs protected merges. Development owns engineering, including DockerLens 0.2.0 and its verifier
+blocker. Maintenance owns Renovate diagnosis and recovery across all eight repositories. Integration
+owns Git operations, integration verification, protected merges, and explicitly approved release or
+deployment execution. Give the assigned integration worker the target repository, intended writes,
+and expected head and base as applicable. Include evidence for that revision covering the architect’s
+review, required checks and approvals, and eligibility for the protected merge process or queue.
 
 Explicit owner approval is required for new or changed deployment paths or behavior, deliberate
 product or container image releases, opening or merging release or deployment PRs, direct or manual
@@ -45,10 +46,11 @@ protections, consequential architecture or business decisions outside the assign
 out-of-scope commitments, irreversible loss of unique work, or access only the owner can provide.
 
 Workers escalate blockers to their specialist, who brings unresolved decisions to the architect.
-Before asking the owner, the architect checks prior grants and permitted alternatives and advances
-independent work. Normally only the architect asks the owner. Group outstanding decisions in one
-request with the blocker, the decision needed, the recommendation, and its consequences. Keep
-the Item current and advance independent work during CI, age, service, and owner waits.
+The architect challenges design assumptions behind blockers, identifies the actual requirement, and
+proposes a simpler approach that meets it. Before asking the owner, the architect checks prior grants
+and permitted alternatives and advances independent work. The architect alone brings reserved decisions
+or owner-only access to the owner. Group outstanding decisions in one request with the blocker, the
+decision needed, the recommendation, and its consequences. Mark the Item Needs You for those decisions.
 
 Limit active workers to four across the tree, including nested and reserved workers. Use approved
 roles and models, independent review, and one verification per unchanged suite and revision. Reuse
@@ -64,7 +66,7 @@ Home Chat.
 
 ```text
 Use my trusted BoxFerry main checkout at <absolute checkout path> as the team guide.
-I choose GPT-6.2 Sol (gpt-6.2-sol) with xhigh reasoning as the architect for this team.
+I choose GPT-6.3 Astra (gpt-6.3-astra) with xhigh reasoning as the architect for this team.
 Resolve the checkout root and follow docs/development/orca-agents.md and AGENTS.md from that root.
 Save your standing model selection, shared repository scope, and model policy reference.
 Follow the standing authorization and escalation rules in the team guide.
@@ -78,9 +80,11 @@ model selection policy reference in your own `SOUL.md`, preserving existing inst
 peer does the same for its role and selection, then idles.
 
 Load the version-matched Orca CLI skill and replace `ORCA` below with the executable it selects.
-Never use bare `orca` on Linux. Compare every existing bot's saved and active model and effort with the table. Correct stale
-defaults with the command below, then verify the actual chat before proceeding and use a fresh chat
-if needed. Do not duplicate existing bots.
+Never use bare `orca` on Linux. Use the table as the standing selection and honor any newer explicit
+owner selection that complies with the model policy. Check the saved default for each existing bot
+and correct a stale default with the command below. A saved default applies to future chats. Verify
+the actual admitted model and effort of the active chat before proceeding, and use a fresh chat if
+the pair differs. Do not duplicate existing bots.
 
 ```text
 ORCA bot set --environment local --bot '<name>' --agent codex --model '<provider ID>' --effort '<reasoning>' --json
@@ -133,12 +137,13 @@ Do not use model aliases, implicit defaults, or implicit fallback for model or e
 configuration provides a Sol `medium` fallback, but does not replace explicit selection. These are
 operating rules for the team.
 
-Use Sol `medium` for triage, Sol `high` for core implementation and integration, Sol `xhigh` for
-difficult analysis, Terra `medium` for simple documentation or configuration, and Luna `medium`
-for checks or CI monitoring. Astra requires the documented technical failure, approval, and review
-described in the repository policy. Keep one owner per outcome and one verifier per snapshot and
-suite. Reuse matching evidence, send minimal messages, and reserve the shared slot only for actual
-resource contention as described above.
+Only the architect defaults to `gpt-6.3-astra` with `xhigh` reasoning. Use Sol `medium` for triage,
+Sol `high` for core implementation and integration, Sol `xhigh` for difficult analysis, Terra
+`medium` for simple documentation or configuration, and Luna `medium` for checks or CI monitoring.
+Workers may use Astra only after a documented technical Sol failure on the same problem and explicit
+architect approval, followed by Sol review. Environment, network, and CI failures do not qualify.
+Keep one owner per outcome and one verifier per snapshot and suite. Reuse matching evidence and
+reserve the shared slot only for actual resource contention as described above.
 
 ## Assign work on demand
 
@@ -154,24 +159,45 @@ checkout and recheck before dispatch. If it remains unavailable or cannot perfor
 operation, follow the [named substitute procedure](../../AGENTS.md#repository-and-github-scope).
 Bot setup and role assignment confer no additional permissions.
 
-After the owner starts an Item, use its current version to assign it to a peer. Reassignment wakes
-the peer.
+After the owner starts an Item, assign it to the specialist who owns the next action. Development,
+Maintenance, and Integration hand off routine work directly to one another on that same Item. Use
+its current version when ownership changes. Reassignment wakes the receiving bot.
 
 ```text
 ORCA bot item reassign <id> --to 'bot:BoxFerry Maintenance' --expected-version <version> --note '<scope and next decision>' --json
 ```
 
 Use the assigned peer's name in the command. Mark the Item In progress when work starts. Link
-workers to that Item and keep checks and monitoring under one owner per scope. The specialist
-records evidence, gaps, and cleanup on the Item and returns it once with
-`--to 'bot:BoxFerry Architect'` for review. Avoid duplicate messages and automatic wakes. Apply the
-repository's pause and stop rules to linked work.
+workers and evidence to the Item. Record the outcome, PR, changes, checks, next action, gaps, and
+cleanup once as applicable. A handoff names the next action and its owner. Reply directly to a
+question or when a result unblocks the recipient. Record status on the Item. Skip routine status
+messages, acknowledgments, and relays. Send the Item to the architect when a decision or review is
+due. The architect handles team coordination and reports meaningful results to the owner in the
+requesting chat.
+
+For an external dependency, mark the Item Waiting and record the blocker, next action, responsible
+owner, and actual wake or handoff. Use an existing CI monitor, age wake, reply, or one-time wake tied
+to the dependency. A status update alone provides no wake. Release idle capacity, advance independent
+work, and refresh the Item when the dependency resolves. Keep Look around and Memory upkeep off and
+skip recurring automations. Apply the repository's pause and stop rules to linked work.
 
 Only the assigned integration writer performs Git, GitHub, and worktree writes. The architect
 reviews the diff and evidence before directing a merge of the named head. The writer verifies that
 head, required checks and approvals, and branch and environment protections before using the
 normal protected merge process with an exact-head safeguard. Follow the
 [standing authorization and escalation rules](#standing-authorization-and-escalation).
+
+## Handle idle Renovate PRs
+
+On an assigned Renovate pass, group identical failures, hand engineering fixes directly to Development,
+and advance unaffected PRs during waits. If a green, eligible PR stays idle, Maintenance checks the
+live head and base, repository automation and queue, current ownership, and competing actions. Honor
+Renovate-only requirements, explicit holds, and release-base coordination. If the protected route is
+available and no conflicting action is underway, hand the exact repository, PR, head, base, intended
+operation, authorization, and evidence directly to Integration on the same Item. Before acting, the
+assigned writer refreshes those facts and verifies current eligibility, the architect's review and
+direction, and all required checks, approvals, and protections. If eligibility or revisions changed,
+record the dependency or obtain fresh review and checks before proceeding.
 
 ## Cleanup
 
