@@ -61,11 +61,11 @@ Fast-forward the local default branch when its checkout is clean and its history
 
 ## Formatting and linting before commits
 
-Run formatting and linting after the final edit and before every commit, including documentation and configuration changes. In BoxFerry, use `./scripts/format-lint.sh --fix` to apply corrections and `./scripts/format-lint.sh --check` to verify the final result.
+Run applicable formatting, lint, and whitespace checks on the changed files after the final edit and before every commit, including documentation and configuration changes.
 
-Review formatting changes before staging and keep the staged diff within scope. The integration worker may commit only after formatting and linting pass on the final content. Any edit requires a fresh check.
+Review formatting changes before staging and keep the staged diff within scope. The integration worker may commit only after the applicable checks pass on the final content. Any edit requires a fresh check.
 
-Before opening or updating a PR, follow the [local validation selection policy](docs/testing.md#local-validation-before-a-pull-request).
+Before opening or updating an ordinary PR, follow the [changed-file checks](docs/testing.md#local-validation-before-a-pull-request). Local tests and full local CI are optional for ordinary PRs. Explicit task-specific validation and release qualification still apply.
 
 ## Validation and completion
 

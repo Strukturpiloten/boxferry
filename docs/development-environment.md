@@ -71,29 +71,30 @@ Ordinary shared-tooling adoption enables no image updater or schedule.
 
 ## Local verification
 
-Follow [Podman-only runtime policy](decisions/0079-native-test-runtime-selection.md).
-For cleanup without tests:
+Run the applicable [changed-file checks](testing.md#local-validation-before-a-pull-request) after
+the final edit, before each commit, and before opening or updating an ordinary PR.
+Documentation-only changes can be checked with file-format tools and Git alone.
+
+For optional repository-wide cleanup, use the matching VS Code task or run:
 
 ```console
 ./scripts/format-lint.sh --fix
 ```
 
-The matching VS Code task performs no validation. Clippy defaults to two jobs;
-`BOXFERRY_LINT_JOBS=1` reduces contention. `--check` avoids source formatting.
+The command runs no tests. Clippy defaults to two jobs. Set `BOXFERRY_LINT_JOBS=1` to reduce
+contention. Use `--check` to avoid source formatting.
 
-Run formatting and linting after the final edit and before each commit. Before opening or
-updating a PR, follow the [local validation selection policy](testing.md#local-validation-before-a-pull-request).
-[Rollout #549](https://github.com/Strukturpiloten/boxferry/issues/549) still requires per-repository
-acceptance. When the policy selects the complete gate, use:
+To run the optional complete local check, use:
 
 ```console
 ./scripts/check-all.sh --check
 ```
 
-The default gate formats. Check mode runs without source formatting. Any edit invalidates
-the result for the prior content. For a complete run, preserve
-[API baseline evidence](decisions/0096-development-and-published-api-baselines.md)
-and `target/api-baseline-local.json`.
+For a complete run, preserve [API baseline evidence](decisions/0096-development-and-published-api-baselines.md)
+and `target/api-baseline-local.json`. Follow the
+[Podman-only runtime policy](decisions/0079-native-test-runtime-selection.md) when running local
+container checks. [Rollout #549](https://github.com/Strukturpiloten/boxferry/issues/549) still
+requires per-repository acceptance.
 
 ## CI image qualification
 

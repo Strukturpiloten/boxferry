@@ -33,7 +33,7 @@ source, so conflating those commits could execute or attest the wrong scripts.
    trusted base policy and compares that base with the actual tested candidate,
    rather than assuming a PR head describes its tested merge. The original head
    remains separately recorded evidence. Main/manual/release validation and the
-   complete local pre-publication gate remain complete.
+   complete local pre-publication gate remain complete. The [local PR policy](0056-change-aware-development-validation.md#amendment-to-local-pre-pr-validation) governs ordinary PR creation and updates.
 3. Common Rust mechanics use bounded typed inputs and validated argv task data.
    Repository-specific feature boundaries, package tests, thresholds, native
    suites, binaries, budgets, cleanup, and evidence remain with their product.

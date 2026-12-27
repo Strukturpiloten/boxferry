@@ -19,7 +19,7 @@ when a new listener can carry forward the finite allowances and resume ordinary 
 
 For PRs/merge queues, the planner compares trusted base and tested candidate; known unions select their checks, unknown/unsafe changes select the complete plan. `Required CI` requires successful selected jobs and only planned skips; missing, failed, cancelled or unexpected skips fail closed. BoxFerry’s [policy](../scripts/shared-validation-policy.json) retains all fifteen prior policy jobs; the [automation package](../automation/src/boxferry_ci/) owns selection and aggregation.
 
-Main, manual, and release hosted gates and the local [pre-publication gate](../scripts/check-all.sh) remain complete. Before opening or updating a PR, use the [local validation selection policy](testing.md#local-validation-before-a-pull-request), which keeps full plans complete. Legacy defaults remain; `require_configured_task: true` rejects missing or malformed tasks before Rust setup. The [Dev Container seed adapter](../automation/src/boxferry_ci/devcontainer_seed.py) stays opt-in with reviewed approvals. Image qualification and updater activation remain separate under #563; ordinary adoption enables no image job or schedule.
+Main, manual, and release hosted gates and the local [pre-publication gate](../scripts/check-all.sh) remain complete. Ordinary PRs require the applicable [changed-file checks](testing.md#local-validation-before-a-pull-request). The local planner and full local CI remain available for optional development feedback. Legacy defaults remain; `require_configured_task: true` rejects missing or malformed tasks before Rust setup. The [Dev Container seed adapter](../automation/src/boxferry_ci/devcontainer_seed.py) stays opt-in with reviewed approvals. Image qualification and updater activation remain separate under #563; ordinary adoption enables no image job or schedule.
 
 See [PodmanLens Fedora qualification and caller adoption](decisions/0092-shared-development-automation.md#conditional-podmanlens-native-qualification).
 The [Fedora 45 digest exception](decisions/0103-fedora45-same-tag-admission.md)
@@ -34,7 +34,7 @@ and live recovery evidence remain separate.
 
 ## Daily checks and agent repairs
 
-Use locked Python, [local verification](development-environment.md#local-verification) and the [agent contract](../AGENTS.md); complete gates and independent review remain mandatory.
+Use locked Python for Python tasks and follow [local verification](development-environment.md#local-verification) and the [agent contract](../AGENTS.md). Follow applicable independent review and explicit task-specific validation requirements.
 
 ## Manifest-selected formatters
 
