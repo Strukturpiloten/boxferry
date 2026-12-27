@@ -127,6 +127,8 @@ class Repository(unittest.TestCase):
 
     def test_actual_root_readme_prose_change_preserves_all_existing_code(self) -> None:
         source = (Path(__file__).resolve().parents[2] / "README.md").read_bytes()
+        # Keep the contribution link and command spans on separate source lines.
+        source = source.replace(b"ordinary pull request. ", b"ordinary pull request.\n", 1)
         prose = next(
             line
             for line in source.splitlines(keepends=True)
@@ -134,7 +136,9 @@ class Repository(unittest.TestCase):
         )
         modified = source.replace(prose, b"The BoxFerry project " + prose[len(b"BoxFerry ") :], 1)
         self.assertNotEqual(source, modified)
-        self.assertIsNotNone(code_projection(source))
+        projection = code_projection(source)
+        self.assertIsNotNone(projection)
+        self.assertEqual(code_projection(modified), projection)
         self.maintainer_policy(source.decode("utf-8"))
         self.write("README.md", modified.decode("utf-8"))
         self.commit()

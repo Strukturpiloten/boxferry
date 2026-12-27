@@ -48,6 +48,6 @@ The `boxferry` crate is the supported Rust facade.
 
 Have a question, found a bug, or have a migration story to share? We'd love to hear from you in the [issue tracker](https://github.com/Strukturpiloten/boxferry/issues). To contribute a change, start with the [development environment guide](docs/development-environment.md).
 
-Run the applicable [changed-file checks](docs/testing.md#local-validation-before-a-pull-request) before opening or updating an ordinary pull request. The repository-wide `./scripts/format-lint.sh --fix` remains available for optional cleanup.
+Run the applicable [changed-file checks](docs/testing.md#local-validation-before-a-pull-request) before opening or updating an ordinary pull request. For optional repository-wide formatting and linting without tests, run `./scripts/format-lint.sh --check` to verify or `./scripts/format-lint.sh --fix` to apply formatting fixes and lint.
 
 BoxFerry is maintained by [Martin “Becks” Beckert](https://github.com/TheRealBecks) through [Strukturpiloten OHG](https://www.strukturpiloten.de/?utm_source=github.com&utm_medium=referral&utm_campaign=boxferry&utm_content=boxferry_readme_company) and released under the [Mozilla Public License 2.0](LICENSE).
