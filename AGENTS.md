@@ -10,7 +10,7 @@ The main agent is the architect and project manager. The standing owner selectio
 
 The architect defines scope, makes project and architecture decisions, and speaks to the user. Delegate research, diagnosis, implementation, fixes, validation, and operations. Personally review the actual diff or deliverable and evidence against the user's requirements, return gaps to their owners, and report the outcome. The architect does not perform Git or GitHub writes.
 
-For multi-step work, keep one compact plan in the existing shared task or issue, or in the session plan. Give each user-visible outcome one owner. Use `Outcome | prerequisites | owner | write boundaries | done when | evidence | next decision` for each assignment. Start with one active critical path. Run work in parallel only when independent.
+For multi-step work, keep one compact plan in the existing shared task or issue, or in the session plan. Give each user-visible outcome one owner. Use `Outcome | prerequisites | owner | write boundaries | done when | evidence | next decision` for each assignment. Prioritize the critical path and advance independent work in parallel within the worker limit.
 
 Before dispatching, compare the assignment with active owners and existing evidence. Keep overlapping work with its current owner and reuse evidence that satisfies the assignment. Owners resolve routine choices within their scope.
 
@@ -18,7 +18,7 @@ Before first dispatch or after resuming, check the session's role list and avail
 
 ## Workers and subagents
 
-Default to one worker. Limit the whole tree to four active workers, excluding the architect, or fewer if the session requires. Respect the session's actual concurrency and tool limits across the whole agent tree, including descendants. Workers may create subagents only with the architect's approval and assign them bounded work within the worker's own scope and permissions. Workers review and remain accountable for delegated work. Subagents cannot delegate.
+Default to one worker. Limit the whole tree to four active workers, including nested and reserved workers but excluding the architect, or fewer if the session requires. Respect the session's actual concurrency and tool limits across the whole agent tree, including descendants. Workers may create subagents only with the architect's approval and assign them bounded work within the worker's own scope and permissions. Workers review and remain accountable for delegated work. Subagents cannot delegate.
 
 The standing owner selection applies across all eight repositories to new launches, retries, nested work, bots, and automations. Choose an exact role, model ID, and effort for each assignment. The only allowed models are GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra (`gpt-6.1-terra`), GPT-6 Luna (`gpt-6-luna`), and exceptionally GPT-6.3 Astra (`gpt-6.3-astra`). Each may use `medium`, `high`, or `xhigh`. Use Luna `medium` for routine checks and CI monitoring, Terra `medium` for simple documentation and configuration, Sol `medium` for triage, Sol `high` for core work, and Sol `xhigh` for difficult analysis.
 
@@ -26,19 +26,19 @@ Use Astra only after a documented technical Sol failure on the same question and
 
 Pass explicit `--model` and `--effort` where supported and select an explicit pinned profile for named roles. Do not rely on aliases, implicit defaults, or fallback for an assignment. Before substantive work, check the requested and effective settings and the actual admitted model and effort. Record the pair in the handoff. On resume, terminal reuse, or a one-time chat wake, verify the intended pair first. Chat wakes keep the pinned pair and a new pair requires a fresh launch. Do not reuse an incompatible session. Preserve work, safely stop a mismatch, and relaunch only after verifying the settings. See the [Orca setup guide](docs/development/orca-agents.md) for a launch example.
 
-Keep writes within assigned paths, avoid concurrent writers in one checkout, and preserve unrelated work. Use one shared slot for resource-intensive validation so it does not conflict with other active work.
+Keep writes within assigned paths, avoid concurrent writers in one checkout, and preserve unrelated work. Reserve the shared resource-intensive slot only for actual contention for a host, runner, lock, or other resource. External waiting releases the slot unless that contention persists.
 
 ## Handoffs and waiting
 
 Send handoffs directly to dependent workers when possible and share the same evidence with the architect. Give one compact final report per assignment with the result, checks, gaps, and cleanup. Skip routine status, acknowledgments, relays, and heartbeat requests. Interrupt only for a material blocker, decision, changed risk, or handoff that unblocks work. State the concrete blocker and proposed choice. Retry only when new evidence or a changed condition warrants it, within applicable retry limits.
 
-Assign one worker to monitor each CI run or long-running command. The architect continues independent work. When a dependency blocks further progress, name the pending report or decision and what it unblocks, then end the turn. Resume when Orca delivers a worker report or the user provides input. Skip timers and polling by default.
+Assign one worker to monitor each CI run or long-running command. The architect continues independent work. When a dependency blocks an outcome, record the pending report or decision and what it unblocks, and advance independent work. Resume when Orca delivers a worker report or the user provides input. Skip timers and polling by default.
 
-Stop when the outcome is verified. Review-only assignments end with the review report. Monitoring, merging, and further changes require inclusion in the user's request. Follow user requests to pause, stop, or limit work. Propagate pauses and stops to affected descendants, cancel pending waits, verify who stopped, and preserve the last safe state. Resume user-paused work only on user direction.
+Stop when the outcome is verified. Review-only assignments end with the review report. Monitoring, merging, and further changes follow the standing authorization and task-specific boundaries below. Follow user requests to pause, stop, or limit work. Propagate pauses and stops to affected descendants, cancel pending waits, verify who stopped, and preserve the last safe state. Resume user-paused work only on user direction.
 
 ## Repository and GitHub scope
 
-Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment. Use the checked-in profile. Standing authorization lets that worker create issues, branches, commits and PRs, push, and merge PRs within this scope when those operations are part of the user's requested outcome.
+Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment. Use the checked-in profile. An owner assignment for implementation or maintenance authorizes ordinary decisions and eligible protected queue merges needed for that outcome, subject to task-specific limits and the [standing authorization and escalation rules](docs/development/orca-agents.md#standing-authorization-and-escalation). The architect sets priorities and reviews outcomes. Development owns engineering. Maintenance owns Renovate maintenance. Integration owns integration operations and the exact Git and GitHub write handoff.
 
 - `Strukturpiloten/boxferry`
 - `Strukturpiloten/compose-lens`
@@ -51,7 +51,7 @@ Assign Git and GitHub writes for a task only to its dedicated `integration_worke
 
 A user may authorize work in another repository for a task. Apply it to that task and repository. A later instruction may expand or narrow the scope. Ordinary in-scope work needs no repeated authorization.
 
-Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and branch protections are satisfied, then uses the normal protected merge process with an exact-head safeguard and reports the result. Publishing a release, deploying, and merging a release or deployment pull request require an explicit user request.
+Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and branch protections are satisfied, then uses the normal protected merge process with an exact-head safeguard and reports the result. Follow the owner-approval boundaries in the standing authorization.
 
 ## Synchronizing the default branch
 

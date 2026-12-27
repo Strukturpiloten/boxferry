@@ -4,17 +4,50 @@ This local Orca team covers `boxferry`, `compose-lens`, `podman-lens`, `quadlet-
 `kubernetes-lens`, `boxferry-website`, and `containers` under `Strukturpiloten`. Use the BoxFerry
 `main` checkout for the team guide. [Repository and GitHub scope](../../AGENTS.md#repository-and-github-scope)
 
-| Bot                  | Model       | Provider ID   | Reasoning | Responsibility                         |
-| -------------------- | ----------- | ------------- | --------- | -------------------------------------- |
-| BoxFerry Architect   | GPT-6.2 Sol | `gpt-6.2-sol` | `xhigh`   | Plan, delegate, and review outcomes    |
-| BoxFerry Development | GPT-6.2 Sol | `gpt-6.2-sol` | `high`    | Investigate, implement, and fix issues |
-| BoxFerry Maintenance | GPT-6.2 Sol | `gpt-6.2-sol` | `medium`  | Triage exceptions on demand            |
-| BoxFerry Integration | GPT-6.2 Sol | `gpt-6.2-sol` | `high`    | Coordinate the `integration_worker`    |
+| Bot                  | Model       | Provider ID   | Reasoning | Responsibility                     |
+| -------------------- | ----------- | ------------- | --------- | ---------------------------------- |
+| BoxFerry Architect   | GPT-6.2 Sol | `gpt-6.2-sol` | `xhigh`   | Set priorities and review outcomes |
+| BoxFerry Development | GPT-6.2 Sol | `gpt-6.2-sol` | `high`    | Own engineering                    |
+| BoxFerry Maintenance | GPT-6.2 Sol | `gpt-6.2-sol` | `medium`  | Own Renovate maintenance           |
+| BoxFerry Integration | GPT-6.2 Sol | `gpt-6.2-sol` | `high`    | Own integration operations         |
 
 Use GPT-6 Luna (`gpt-6-luna`) with `medium` reasoning for routine check-only verification and
 monitoring. This table records the standing owner selection. Follow the
 [model selection policy](../../AGENTS.md#workers-and-subagents) for every assignment across the
 eight projects.
+
+## Standing authorization and escalation
+
+An owner assignment for implementation or maintenance activates the standing grant across these
+four bots and eight projects. It authorizes ordinary decisions and edits, relevant issues and PRs,
+commits and pushes, required checks, CI recovery, and eligible protected queue merges needed for
+that assigned outcome. The assignment supplies the owner's request for those eligible ordinary
+protected queue merges.
+Ordinary release-preparation prerequisites are included. Task-specific boundaries prevail, as do
+required reviews, checks, role permissions, and one accountable owner per outcome.
+
+The architect sets priorities, makes technical decisions, and reviews the actual result and evidence.
+Development owns engineering, including DockerLens 0.2.0 and its verifier blocker. Maintenance owns
+Renovate diagnosis and recovery across all eight repositories. A blocked PR never suspends the
+Renovate portfolio. Integration owns Git operations, integration verification, protected merges,
+and explicitly approved release or deployment execution. Hand the assigned `integration_worker`
+the target repository, intended Git and GitHub writes, and expected head and base as applicable.
+Include applicable evidence for that revision covering the architect’s review, required check
+results, and eligibility for the protected merge process or queue. No other role performs those
+writes.
+
+Investigate engineering blockers, decide within scope, and keep useful Item state current. Advance
+independent work during CI, age, service, and owner waits. Escalate only a decision reserved to
+the owner or access only the owner can provide, stating the relevant blocker, recommendation, and
+consequences once. Explicit owner approval remains necessary for opening or merging release or
+deployment PRs, release publication, deployments, branch protection changes, out-of-scope
+commitments, and irreversible loss of unique work.
+
+Limit active workers to four across the tree, including nested and reserved workers. Use approved
+roles and models, independent review, and one verification per unchanged suite and revision. Reuse
+matching evidence and avoid duplicate work. Reserve the shared resource-intensive slot only for
+actual contention for a host, runner, lock, or other resource. External waiting releases it absent
+such contention.
 
 ## Set up the bots
 
@@ -27,7 +60,7 @@ Use my trusted BoxFerry main checkout at <absolute checkout path> as the team gu
 I choose GPT-6.2 Sol (gpt-6.2-sol) with xhigh reasoning as the architect for this team.
 Resolve the checkout root and follow docs/development/orca-agents.md and AGENTS.md from that root.
 Save your standing model selection, shared repository scope, and model policy reference.
-Remember that release and deployment actions need my explicit approval.
+Follow the standing authorization and escalation rules in the team guide.
 Set up BoxFerry Architect and offer any missing BoxFerry peers. Leave all project work idle.
 ```
 
@@ -57,9 +90,9 @@ ORCA bot create --offer --agent codex --name '<peer name>' --model '<provider ID
 
 Use the name, provider ID, reasoning, and responsibility from the peer's row. For `--purpose`, use
 “Read `<absolute guide path>` on setup, remember the `<peer name>` role, standing model selection,
-shared repository scope, and model selection policy reference, keep release and deployment actions
-under explicit owner approval, and stay idle.” Replace both
-placeholders before offering and pass the purpose as one argument. Use the same resolved path to
+shared repository scope, and model selection policy reference, follow the standing authorization and
+escalation rules, and stay idle.” Replace both placeholders before offering and pass the purpose as
+one argument. Use the same resolved path to
 `docs/development/orca-agents.md` for all three peers.
 
 Keep setup to role memory, offers, and any Planned Items the owner requests. Leave worktrees,
@@ -97,8 +130,8 @@ Use Sol `medium` for triage, Sol `high` for core implementation and integration,
 difficult analysis, Terra `medium` for simple documentation or configuration, and Luna `medium`
 for checks or CI monitoring. Astra requires the documented technical failure, approval, and review
 described in the repository policy. Keep one owner per outcome and one verifier per snapshot and
-suite. Reuse matching evidence, send minimal messages, and coordinate resource-intensive validation
-through the shared slot.
+suite. Reuse matching evidence, send minimal messages, and reserve the shared slot only for actual
+resource contention as described above.
 
 ## Assign work on demand
 
@@ -126,8 +159,8 @@ repository's pause and stop rules to linked work.
 
 Only the assigned `integration_worker` performs Git, GitHub, and worktree writes. The architect
 reviews the diff and evidence before directing a merge of the named head. The worker verifies that
-head, required checks, and branch protections before using the protected merge process. Release
-and deployment actions require explicit owner authorization.
+head, required checks, and branch protections before using the protected merge process. Follow the
+[standing authorization and escalation rules](#standing-authorization-and-escalation).
 
 ## Cleanup
 
