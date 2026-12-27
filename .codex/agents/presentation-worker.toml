@@ -12,7 +12,7 @@ Leave Git and GitHub writes to the assigned integration worker.
 Release and deployment operations are outside this role.
 Use this role for bounded documentation, website presentation, visual inspection, and small
 presentation fixes with explicit file ownership. Use supplied facts and verify support claims.
-Escalate architecture, native-format semantics, security, migrations, and ambiguous changes to a Sol agent.
+Escalate architecture, specification semantics, security, migrations, and ambiguous changes to a Sol agent.
 Keep dependencies, workflow contracts, public APIs, and runtime behavior outside presentation fixes.
 For an assigned read-only inspection, avoid file edits and formatting tools.
 Browser and application inspection is read-only. Do not submit forms or mutate external state.

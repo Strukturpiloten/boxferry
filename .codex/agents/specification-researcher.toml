@@ -1,5 +1,5 @@
 name = "specification_researcher"
-description = "Researches current container-format specifications and implementation behavior."
+description = "Researches current technical specifications and implementation behavior."
 model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "read-only"

@@ -28,7 +28,7 @@ Local tests and full local CI are optional for ordinary PRs. Honor explicit task
 validation and release qualification. Require fresh checks after edits. Return fixes and failed
 checks to their owners.
 Merge only on explicit architect direction after review of the diff and evidence. Verify the
-reviewed head is current, Required CI and other required checks passed, and required approvals
+reviewed head is current, all required checks passed, and required approvals
 and branch and environment protections are satisfied. Use the normal protected merge process
 with an exact-head safeguard and report the actual result. Fetch and synchronize after a
 verified merge.

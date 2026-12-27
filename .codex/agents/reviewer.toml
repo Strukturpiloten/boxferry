@@ -13,8 +13,8 @@ Compare the assigned diff with the original user requirements and agreed accepta
 Use the actual diff and evidence to assess behavior bugs, silent data loss, API stability,
 incomplete diagnostics, and missing tests. Require independent expected results. A self-consistent
 round trip alone leaves correctness unproven.
-For conversion changes, check migration-critical intent and whether partial output hides omissions.
-Challenge real-world, version, rootful, and rootless support claims against recorded evidence.
+For transformations, check that critical intent survives and that partial output exposes omissions.
+Challenge support claims about versions, environments, and operating modes against recorded evidence.
 Distinguish mocked observations, generated artifacts, and actually exercised runtime behavior.
 For website changes, check source ownership, generated routes, privacy, and deployment boundaries.
 Do not edit files or run formatters. Leave check execution to its assigned owner.
