@@ -12,6 +12,7 @@ import copy
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -2662,6 +2664,7 @@ validationWiring: (() => {
         """Exercise real schema-3 planning/gating; only the read-only Git transport is synthetic."""
         from boxferry_ci import gate as shared_gate
         from boxferry_ci import planner as shared_planner
+        from boxferry_ci.__main__ import main as shared_cli
         from boxferry_ci.contracts import ContractError, object_value
         from boxferry_ci.policy import load_policy
 
@@ -2767,6 +2770,41 @@ validationWiring: (() => {
                     },
                 }
 
+            def gate_cli(plan: dict[str, Any], needs: dict[str, Any]) -> tuple[int, str]:
+                needs["devcontainer-validation"]["outputs"] = {"candidate_sha": tested}
+                argv = [
+                    "boxferry-ci",
+                    "gate",
+                    "--devcontainer-validation",
+                    "--repository-root",
+                    str(fixture),
+                    "--config",
+                    str(config),
+                    "--event",
+                    "pull_request",
+                    "--base-sha",
+                    base,
+                    "--head-sha",
+                    head,
+                    "--tested-sha",
+                    tested,
+                    "--policy-sha",
+                    base,
+                    "--plan-json",
+                    json.dumps(plan),
+                    "--needs-json",
+                    json.dumps(needs),
+                    "--summary",
+                    str(fixture / "gate-summary.md"),
+                ]
+                output = io.StringIO()
+                with (
+                    patch.object(sys, "argv", argv),
+                    redirect_stdout(output),
+                    redirect_stderr(output),
+                ):
+                    return shared_cli(), output.getvalue()
+
             comparison = shared_planner.Comparison("pull_request", base, head, tested)
             with patch.object(shared_planner, "git", side_effect=transport):
                 # All four policy/planning/gate functions stay live; nothing returns a canned plan.
@@ -2808,16 +2846,17 @@ validationWiring: (() => {
                 )
                 observed["controlled_prose_planned_skip_accepted"] = True
                 selected_path[0] = paths[0]
-                with self.assertRaisesRegex(
-                    ContractError, "independent exact-candidate comparison"
-                ):
-                    shared_gate.verify_gate(
-                        prose_plan,
-                        needs_for(prose_plan),
-                        fixture_policy,
-                        comparison,
-                        expected_plan=recompute(),
-                    )
+                node_plan = recompute()
+                status, output = gate_cli(node_plan, needs_for(node_plan))
+                self.assertEqual(status, 0, output)
+                skipped = needs_for(node_plan)
+                skipped["automation"] = {"result": "skipped"}
+                status, output = gate_cli(node_plan, skipped)
+                self.assertEqual(status, 1, output)
+                self.assertIn("selected automation concluded skipped", output)
+                status, output = gate_cli(prose_plan, needs_for(prose_plan))
+                self.assertEqual(status, 1, output)
+                self.assertIn("independent exact-candidate comparison", output)
                 observed["refusals"].append({"case": "prose plan forged for Node source change"})
                 with self.assertRaisesRegex(ContractError, "exact comparison base"):
                     shared_planner.make_plan(
@@ -2958,10 +2997,6 @@ validationWiring: (() => {
                 self.assertEqual(env["PLAN_JSON"], "${{ needs.validation-plan.outputs.plan }}")
                 self.assertEqual(env["NEEDS_JSON"], "${{ toJSON(needs) }}")
         self.assertEqual(bound_automation[0], bound_automation[1])
-        # CLI recomputes from independently bound source/policy rather than supplied selections.
-        cli = (ROOT / "automation/src/boxferry_ci/__main__.py").read_text()
-        self.assertIn("expected_plan = _plan(args, policy)", cli)
-        self.assertIn("expected_plan=expected_plan", cli)
 
     def _controlled_conditional_wiring(self, original: dict[str, Any]) -> dict[str, Any]:
         """Authored contract fixture: candidate T differs from immutable planner/gate A."""
