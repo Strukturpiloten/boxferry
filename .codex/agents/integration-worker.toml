@@ -16,11 +16,10 @@ Before removing a worktree, check that it is inactive and clean, preserve local 
 untracked or ignored data, and verify that a merged PR includes its exact head, including squashes.
 Verify remaining worktree registrations after removal.
 Before committing or pushing, verify that the exact content matches the architect's reviewed diff
-and validation evidence. Before every commit, verify final-content formatting and linting.
-The writer uses ./scripts/format-lint.sh --fix for corrections. Verify a passing
-./scripts/format-lint.sh --check on the final content. Before opening or updating a PR, require
-the local validation planner's selected checks, including the complete gate when required.
-Require fresh checks after edits and refresh the plan for PR validation. Return fixes and failed
+and validation evidence. Before every commit and before opening or updating an ordinary PR,
+verify applicable formatting, lint, and whitespace checks on the changed files.
+Local tests and full local CI are optional for ordinary PRs. Honor explicit task-specific
+validation and release qualification. Require fresh checks after edits. Return fixes and failed
 checks to their owners.
 Merge only on explicit architect direction after review of the diff and evidence. Verify the
 reviewed head is current, Required CI and other required checks passed, and branch protections

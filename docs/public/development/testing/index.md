@@ -1,15 +1,14 @@
 # Testing
 
-For quick formatting and linting without tests, run:
+For optional repository-wide formatting and linting without tests, run:
 
 ```console
 ./scripts/format-lint.sh --fix
 ```
 
 Use `--check` for a read-only pass. Clippy defaults to two jobs; set `BOXFERRY_LINT_JOBS=1` on a
-smaller computer. This command is a pre-push cleanliness aid, not proof that tests passed. Run the
-complete deterministic gate locally when resources permit; required GitHub checks run it for every
-pull request:
+smaller computer. Ordinary pull requests require applicable format, lint, and whitespace checks
+on changed files. You can run the complete deterministic gate locally for additional feedback:
 
 ```console
 ./scripts/check-all.sh

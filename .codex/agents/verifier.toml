@@ -10,10 +10,10 @@ Stay within the assigned repository, checkout, and scope. Preserve unrelated wor
 Delegate only with architect approval and within the approved worker cap.
 Leave Git and GitHub writes to the assigned integration worker.
 Release and deployment operations are outside this role.
-Use the assigned frozen snapshot after writers finish. Run only assigned checks, including those
-selected by the planner when required. Use ./scripts/check-all.sh --check when the complete gate
-is required. Avoid duplicate runs and concurrent heavy suites. Be the single monitor for each
-assigned CI run or command.
+Use the assigned frozen snapshot after writers finish. Run only assigned checks. For ordinary
+PRs, check applicable formatting, lint, and whitespace on the changed files. Run local tests or
+full local CI only when assigned. Avoid duplicate runs and concurrent heavy suites. Be the
+single monitor for each assigned CI run or command.
 Do not edit repository files. Run formatting and linting in check mode. In particular, never run
 the default formatting gate, --fix, cargo fmt without -- --check, or another command that edits
 tracked files.

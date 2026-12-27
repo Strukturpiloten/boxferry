@@ -38,7 +38,7 @@ The complete `scripts/check-all.sh` remains the local publication gate. Every `m
 CI dispatch, and reusable CI invocation from `Release` selects the complete plan. Release also
 retains fresh, exact-revision native and application pre-release evidence; a prior PR's narrow
 result cannot authorize publication. Local narrow tasks are development feedback, not complete
-publication evidence. Coding agents keep the complete local pre-PR gate required by `AGENTS.md`.
+publication evidence. The original decision also required coding agents to run the complete local gate before every PR.
 The complete gate and local planner require an explicit `CARGO_TARGET_DIR` inside the current worktree;
 otherwise a shared target can retain binaries with paths to a removed or moved worktree. The
 default worktree-local Cargo target remains valid, and download caches remain reusable.
@@ -51,18 +51,16 @@ other platforms is incidental and unverified, not a new support claim.
 
 ## Amendment to local pre-PR validation
 
-The original decision required a complete local run before every PR. Before opening or updating
-a PR, agents now follow the [local validation selection policy](../testing.md#local-validation-before-a-pull-request)
-on the full candidate diff against the refreshed canonical default branch. The versioned planner
-selects file and link checks for recognized prose and adds example checks for executable docs.
-BoxFerry Rust source and full plans still run the complete local gate, including policy,
-dependency, unknown, and unsafe changes. `AGENTS.md` stays outside the narrow allowlist.
+A previous amendment required agents to run the local planner's selected checks before opening
+or updating a PR. Ordinary PRs now require applicable
+[changed-file formatting, lint, and whitespace checks](../testing.md#local-validation-before-a-pull-request).
+Documentation-only changes, including `AGENTS.md`, can be checked with file-format tools and Git
+alone. The planner, local tests, and the complete local CI run are optional development tools.
+Explicit task-specific validation and release qualification still apply.
 
-This amendment changes local pre-PR selection only. [ADR 0092](0092-shared-development-automation.md)
-governs shared orchestration, trusted policy and exact tested candidate identity, and protected
-`Required CI`. Main, manual, and release hosted validation remain complete, as does local
-pre-publication validation. The separate formatting and linting requirement still applies before
-every commit.
+[ADR 0092](0092-shared-development-automation.md) governs shared orchestration, trusted policy
+and exact tested candidate identity, and protected `Required CI`. Main, manual, and release
+hosted validation remain complete, as does local pre-publication validation.
 
 ## Consequences and alternatives
 
