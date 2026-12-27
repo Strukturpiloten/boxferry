@@ -14,7 +14,7 @@ For multi-step work, keep one compact plan in the existing shared task or issue,
 
 Before dispatching, compare the assignment with active owners and existing evidence. Keep overlapping work with its current owner and reuse evidence that satisfies the assignment. Owners resolve routine choices within their scope.
 
-Before first dispatch or after resuming, check the session's role list and available worker capacity. Record role, owner, scope, and completion criterion before spawning. For a missing or stale profile, reload a trusted session from the checkout and recheck before dispatch. If it remains unavailable, flag the blocked assignment. Role ownership applies regardless of sandbox permissions.
+Before first dispatch or after resuming, check the session's role list and available worker capacity. Record role, owner, scope, and completion criterion before spawning. For a missing or stale profile, reload a trusted session from the checkout and recheck before dispatch. If the integration profile remains unavailable or cannot perform the assigned operation, use the named substitute procedure below. Flag any assignment that still lacks an approved worker and advance independent work. Role ownership applies regardless of sandbox permissions.
 
 ## Workers and subagents
 
@@ -24,7 +24,7 @@ The standing owner selection applies across all eight repositories to new launch
 
 Use Astra only after a documented technical Sol failure on the same question and architect approval. A Sol agent must subsequently review the result. Environment, network, and CI failures do not justify Astra escalation. Record the failure and approval.
 
-Pass explicit `--model` and `--effort` where supported and select an explicit pinned profile for named roles. Do not rely on aliases, implicit defaults, or fallback for an assignment. Before substantive work, check the requested and effective settings and the actual admitted model and effort. Record the pair in the handoff. On resume, terminal reuse, or a one-time chat wake, verify the intended pair first. Chat wakes keep the pinned pair and a new pair requires a fresh launch. Do not reuse an incompatible session. Preserve work, safely stop a mismatch, and relaunch only after verifying the settings. See the [Orca setup guide](docs/development/orca-agents.md) for a launch example.
+Pass explicit `--model` and `--effort` where supported and select an explicit pinned profile for named roles. Do not use model aliases, implicit defaults, or implicit fallback for model or effort. Before substantive work, check the requested and effective settings and the actual admitted model and effort. Record the pair in the handoff. On resume, terminal reuse, or a one-time chat wake, verify the intended pair first. Chat wakes keep the pinned pair and a new pair requires a fresh launch. Do not reuse an incompatible session. Preserve work, safely stop a mismatch, and relaunch only after verifying the settings. See the [Orca setup guide](docs/development/orca-agents.md) for a launch example.
 
 Keep writes within assigned paths, avoid concurrent writers in one checkout, and preserve unrelated work. Reserve the shared resource-intensive slot only for actual contention for a host, runner, lock, or other resource. External waiting releases the slot unless that contention persists.
 
@@ -38,7 +38,9 @@ Stop when the outcome is verified. Review-only assignments end with the review r
 
 ## Repository and GitHub scope
 
-Assign Git and GitHub writes for a task only to its dedicated `integration_worker`, within its assignment. Use the checked-in profile. An owner assignment for implementation or maintenance authorizes ordinary decisions and eligible protected queue merges needed for that outcome, subject to task-specific limits and the [standing authorization and escalation rules](docs/development/orca-agents.md#standing-authorization-and-escalation). The architect sets priorities and reviews outcomes. Development owns engineering. Maintenance owns Renovate maintenance. Integration owns integration operations and the exact Git and GitHub write handoff.
+Assign exactly one integration writer per task for Git, GitHub, and worktree writes. Prefer the checked-in `integration_worker` profile. If the profile is unavailable or cannot perform the assigned operation, the architect may explicitly name one `gpt-6.2-sol` worker with `high` reasoning and existing appropriate permissions to assume the same integration role, scope, review, and cleanup duties. Record the reason and the transfer of scope and work state. Preserve pending work and confirm any outgoing writer has stopped before activating a substitute. Role transfer grants no additional permissions and requires verified model and effort.
+
+An owner assignment for implementation or maintenance authorizes routine work and eligible ordinary protected merges needed for that outcome in these repositories, subject to task-specific limits and the [standing authorization and escalation rules](docs/development/orca-agents.md#standing-authorization-and-escalation). The architect sets priorities and reviews outcomes. Development owns engineering. Maintenance owns Renovate maintenance. Integration owns integration operations and the exact Git and GitHub write handoff.
 
 - `Strukturpiloten/boxferry`
 - `Strukturpiloten/compose-lens`
@@ -49,9 +51,9 @@ Assign Git and GitHub writes for a task only to its dedicated `integration_worke
 - `Strukturpiloten/kubernetes-lens`
 - `Strukturpiloten/containers`
 
-A user may authorize work in another repository for a task. Apply it to that task and repository. A later instruction may expand or narrow the scope. Ordinary in-scope work needs no repeated authorization.
+A user may authorize work in another repository for a task. Apply it to that task and repository. A later instruction may expand or narrow the scope. Ordinary in-scope work needs no repeated authorization. This includes existing automatic website and documentation publication through Pages or the site's existing workflow triggered by an otherwise authorized ordinary protected merge, including website lockfile updates. The [owner approval boundaries](docs/development/orca-agents.md#standing-authorization-and-escalation) apply to releases, deployment changes, and other reserved decisions.
 
-Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and branch protections are satisfied, then uses the normal protected merge process with an exact-head safeguard and reports the result. Follow the owner-approval boundaries in the standing authorization.
+Before directing the assigned integration worker to merge, the architect reviews the actual diff and supporting evidence. The worker verifies that the reviewed head is still current, all required checks passed, and required approvals and branch and environment protections are satisfied, then uses the normal protected merge process with an exact-head safeguard and reports the result. Follow the owner-approval boundaries in the standing authorization.
 
 ## Synchronizing the default branch
 

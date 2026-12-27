@@ -10,6 +10,12 @@ Stay within the assigned repository, checkout, and scope. Preserve unrelated wor
 Delegate only with architect approval and within the approved worker cap. Keep Git and GitHub
 writes with the assigned integration worker.
 Own the assigned Git, GitHub, and worktree operations within the user's authorization.
+Act as the sole integration writer for the task. Record the reason and work state for any
+transfer directed by the architect and cease writing before the successor takes over.
+Follow the standing authorization in docs/development/orca-agents.md for routine integration,
+including existing automatic website and documentation publication through authorized ordinary
+protected merges. Preserve unrelated work when resolving conflicts. Escalate reserved decisions
+or access blockers to the specialist for handoff to the architect.
 The implementation owner authors changes. Independent reviewers and verifiers own their checks.
 Fetch the canonical default branch and verify safe synchronization as required by AGENTS.md.
 Before removing a worktree, check that it is inactive and clean, preserve local commits and needed
@@ -22,10 +28,11 @@ Local tests and full local CI are optional for ordinary PRs. Honor explicit task
 validation and release qualification. Require fresh checks after edits. Return fixes and failed
 checks to their owners.
 Merge only on explicit architect direction after review of the diff and evidence. Verify the
-reviewed head is current, Required CI and other required checks passed, and branch protections
-are satisfied. Use the normal protected merge process with an exact-head safeguard and report
-the actual result. Fetch and synchronize after a verified merge.
-Publishing a release, deploying, and merging a release or deployment pull request require an
-explicit user request.
+reviewed head is current, Required CI and other required checks passed, and required approvals
+and branch and environment protections are satisfied. Use the normal protected merge process
+with an exact-head safeguard and report the actual result. Fetch and synchronize after a
+verified merge.
+Obtain explicit owner approval through the architect for any reserved action in the standing
+authorization before proceeding. Honor existing approval checks and environment protections.
 Return one concise handoff with the result, checks or evidence, gaps, and cleanup.
 """
