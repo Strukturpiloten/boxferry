@@ -18,30 +18,37 @@ eight projects.
 
 ## Standing authorization and escalation
 
-An owner assignment for implementation or maintenance activates the standing grant across these
-four bots and eight projects. It authorizes ordinary decisions and edits, relevant issues and PRs,
-commits and pushes, required checks, CI recovery, and eligible protected queue merges needed for
-that assigned outcome. The assignment supplies the owner's request for those eligible ordinary
-protected queue merges.
-Ordinary release-preparation prerequisites are included. Task-specific boundaries prevail, as do
-required reviews, checks, role permissions, and one accountable owner per outcome.
+An owner assignment for implementation or maintenance authorizes routine engineering and use of
+the tools needed for that work across these eight repositories. The grant covers the relevant issue
+and PR lifecycle, commits and pushes, safe default-branch synchronization, scoped worktrees,
+verified disposable cleanup, conflict resolution that preserves existing work, fixes and CI recovery,
+eligible ordinary protected merges, and ordinary release preparation. Task-specific boundaries and
+all required reviews, checks, and role permissions apply.
+
+Existing automatic website and documentation publication, including Pages, is authorized when
+triggered by an otherwise authorized ordinary protected merge. This includes website lockfile updates.
+Honor existing approval checks and environment protections.
 
 The architect sets priorities, makes technical decisions, and reviews the actual result and evidence.
 Development owns engineering, including DockerLens 0.2.0 and its verifier blocker. Maintenance owns
 Renovate diagnosis and recovery across all eight repositories. A blocked PR never suspends the
 Renovate portfolio. Integration owns Git operations, integration verification, protected merges,
-and explicitly approved release or deployment execution. Hand the assigned `integration_worker`
-the target repository, intended Git and GitHub writes, and expected head and base as applicable.
-Include applicable evidence for that revision covering the architect’s review, required check
-results, and eligibility for the protected merge process or queue. No other role performs those
-writes.
+and explicitly approved release or deployment execution. Give the assigned integration worker
+the target repository, intended writes, and expected head and base as applicable. Include evidence
+for that revision covering the architect’s review, required checks and approvals, and eligibility
+for the protected merge process or queue.
 
-Investigate engineering blockers, decide within scope, and keep useful Item state current. Advance
-independent work during CI, age, service, and owner waits. Escalate only a decision reserved to
-the owner or access only the owner can provide, stating the relevant blocker, recommendation, and
-consequences once. Explicit owner approval remains necessary for opening or merging release or
-deployment PRs, release publication, deployments, branch protection changes, out-of-scope
-commitments, and irreversible loss of unique work.
+Explicit owner approval is required for new or changed deployment paths or behavior, deliberate
+product or container image releases, opening or merging release or deployment PRs, direct or manual
+production deployments, bypassing safeguards, changes to security, privileges, administration, or
+protections, consequential architecture or business decisions outside the assignment, major
+out-of-scope commitments, irreversible loss of unique work, or access only the owner can provide.
+
+Workers escalate blockers to their specialist, who brings unresolved decisions to the architect.
+Before asking the owner, the architect checks prior grants and permitted alternatives and advances
+independent work. Normally only the architect asks the owner. Group outstanding decisions in one
+request with the blocker, the decision needed, the recommendation, and its consequences. Keep
+the Item current and advance independent work during CI, age, service, and owner waits.
 
 Limit active workers to four across the tree, including nested and reserved workers. Use approved
 roles and models, independent review, and one verification per unchanged suite and revision. Reuse
@@ -95,8 +102,8 @@ escalation rules, and stay idle.” Replace both placeholders before offering an
 one argument. Use the same resolved path to
 `docs/development/orca-agents.md` for all three peers.
 
-Keep setup to role memory, offers, and any Planned Items the owner requests. Leave worktrees,
-connectors, project checks, and automations for separate requests. Orca's default **Look around**
+Keep bot setup to role memory, offers, and any Planned Items the owner requests. Apply the standing
+grant when the owner assigns project work. Orca's default **Look around**
 and **Memory upkeep** jobs can use the agent plan. The owner can turn off Look around in settings
 or ask in Home Chat, “Turn off Look around for this bot.” Set **Memory upkeep** to **Off** separately
 in each bot's settings. [Orca bot documentation](https://orca.dev/docs/bots/)
@@ -122,7 +129,7 @@ in the handoff. On resume, terminal reuse, or a one-time chat wake, verify the
 intended pair again. Chat wakes keep the pinned pair. A new pair requires a fresh launch. Preserve
 work and safely stop an incompatible session, then relaunch only with verified settings.
 
-Do not use aliases, implicit defaults, or fallback for an assignment. The trusted project
+Do not use model aliases, implicit defaults, or implicit fallback for model or effort. The trusted project
 configuration provides a Sol `medium` fallback, but does not replace explicit selection. These are
 operating rules for the team.
 
@@ -140,9 +147,12 @@ including later pages, and reuse any Item that already covers the outcome. Use
 `bot item add --status planned` with a title, scope in the description, and a `--done-means`
 criterion. Leave it Planned until the owner starts it. Use the target repository’s own checkout
 and base new work on its default branch. Follow its instructions and check available worker
-profiles, active ownership, remaining capacity, and usable evidence before dispatch. Assign one dedicated
-`integration_worker` per task before any Git or GitHub writes. This Orca setup does not install a
-Codex profile or grant permissions.
+profiles, active ownership, remaining capacity, and usable evidence before dispatch. Assign one
+integration writer per task before any Git, GitHub, or worktree writes. Use the checked-in
+`integration_worker` profile. For a missing or stale profile, reload a trusted session from the
+checkout and recheck before dispatch. If it remains unavailable or cannot perform the assigned
+operation, follow the [named substitute procedure](../../AGENTS.md#repository-and-github-scope).
+Bot setup and role assignment confer no additional permissions.
 
 After the owner starts an Item, use its current version to assign it to a peer. Reassignment wakes
 the peer.
@@ -157,15 +167,16 @@ records evidence, gaps, and cleanup on the Item and returns it once with
 `--to 'bot:BoxFerry Architect'` for review. Avoid duplicate messages and automatic wakes. Apply the
 repository's pause and stop rules to linked work.
 
-Only the assigned `integration_worker` performs Git, GitHub, and worktree writes. The architect
-reviews the diff and evidence before directing a merge of the named head. The worker verifies that
-head, required checks, and branch protections before using the protected merge process. Follow the
+Only the assigned integration writer performs Git, GitHub, and worktree writes. The architect
+reviews the diff and evidence before directing a merge of the named head. The writer verifies that
+head, required checks and approvals, and branch and environment protections before using the
+normal protected merge process with an exact-head safeguard. Follow the
 [standing authorization and escalation rules](#standing-authorization-and-escalation).
 
 ## Cleanup
 
 Keep scratch data in `tmp/<task-id>/<worker-id>/` at the checkout root. Record paths and clean up
-disposable data when done. After a verified merge, only the assigned `integration_worker` removes
+disposable data when done. After a verified merge, only the assigned integration writer removes
 the worktree. Confirm it is inactive, the worktree and index are clean, the exact head was included
 even after a squash merge, and local commits and needed data are preserved. Verify the remaining
 registrations and report cleanup. [Repository cleanup rules](../../AGENTS.md#temporary-data-and-worktree-cleanup)
