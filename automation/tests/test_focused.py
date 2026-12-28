@@ -52,12 +52,15 @@ PROSE = {"automation", "documentation", "lockfile-release-age"}
 RUST = JOBS - {"documentation", "devcontainer-validation"}
 IGNORE_TEXT = (SOURCE / IGNORE).read_bytes()
 AGENT_TEXT = (SOURCE / GUIDANCE).read_bytes()
-REFLOWED = AGENT_TEXT.replace(b"user communication. Delegate", b"user communication.\nDelegate")
+REFLOWED = AGENT_TEXT.replace(
+    b"preserve unrelated work. Reserve", b"preserve unrelated work.\nReserve", 1
+)
 SAFE_IGNORE = IGNORE_TEXT + b"\n# Focused Git fixture\n/test-scratch/\n"
 
 
 class FocusedCI(unittest.TestCase):
     def setUp(self) -> None:
+        self.assertNotEqual(REFLOWED, AGENT_TEXT, "guidance fixture must exercise a real reflow")
         scratch = tempfile.TemporaryDirectory(prefix="boxferry-ci-profile-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name) / "tested"
@@ -616,14 +619,10 @@ class FocusedCI(unittest.TestCase):
         validate_focused(self.root, comparison, "root-gitignore")
 
     def test_guidance_checks_existing_word_budget_and_agent_toml(self) -> None:
-        self.write(GUIDANCE, AGENT_TEXT + b"\nExtra " + b"word " * 20 + b"here.\n")
+        extra_words = b"\nExtra " + b"word " * 20 + b"here.\n"
+        self.write(GUIDANCE, AGENT_TEXT + extra_words)
         self.replace_base()
-        self.write(
-            GUIDANCE,
-            (self.root / GUIDANCE)
-            .read_bytes()
-            .replace(b"communication. Delegate", b"communication.\nDelegate"),
-        )
+        self.write(GUIDANCE, REFLOWED + extra_words)
         comparison = self.comparison("pull_request", self.commit())
         self.assert_selection(self.plan(comparison), "agent-guidance", LIGHT)
         with self.assertRaisesRegex(ContractError, "1,500-word budget"):
