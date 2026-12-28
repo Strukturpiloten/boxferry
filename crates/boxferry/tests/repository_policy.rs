@@ -7231,7 +7231,6 @@ fn ci_workflow_enforces_coverage_linux_only_and_pr_gate_contract() -> Result<(),
         "rust",
         "msrv",
         "dependencies",
-        "documentation",
         "release_metadata",
         "semver_release_type",
         "semver",
@@ -7245,8 +7244,123 @@ fn ci_workflow_enforces_coverage_linux_only_and_pr_gate_contract() -> Result<(),
             return Err(format!("missing fail-closed selector {selector}"));
         }
     }
+    let planner = ci_job(&workflow, "validation-plan")?;
+    let documentation = ci_job(&workflow, "documentation")?;
+    let paired = ci_job(&workflow, "focused-check-origin").is_ok();
+    let selector = "needs.validation-plan.outputs.select_documentation == 'true'";
+    let expected_condition = if paired {
+        format!("always() && needs.validation-plan.result == 'success' && {selector}")
+    } else {
+        selector.to_owned()
+    };
+    let expected_needs = if paired {
+        "[validation-plan, focused-check-origin]"
+    } else {
+        "validation-plan"
+    };
+    if ci_job_fields(planner, "      select_documentation: ") != ["${{ steps.plan.outputs.select_documentation }}"]
+        || ci_job_fields(documentation, "    if: ") != [expected_condition.as_str()]
+        || ci_job_fields(documentation, "    needs: ") != [expected_needs]
+    {
+        return Err("documentation must use the exact planner selector and reviewed observer dependency".to_owned());
+    }
     if workflow.contains("windows-") || workflow.contains("macos-") {
         return Err("shared CI must remain Linux-only".to_owned());
+    }
+    Ok(())
+}
+
+fn ci_job<'a>(workflow: &'a str, name: &str) -> Result<&'a str, String> {
+    let jobs = workflow.split_once("\njobs:\n").ok_or("CI has no jobs mapping")?.1;
+    let header = format!("  {name}:");
+    let mut lines = jobs.split_inclusive('\n');
+    let mut offset = 0;
+    while let Some(line) = lines.next() {
+        offset += line.len();
+        if line.trim_end() != header {
+            continue;
+        }
+        let length = lines
+            .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
+            .map(str::len)
+            .sum::<usize>();
+        return Ok(&jobs[offset..offset + length]);
+    }
+    Err(format!("CI has no {name} job"))
+}
+
+fn ci_job_fields<'a>(job: &'a str, prefix: &str) -> Vec<&'a str> {
+    job.lines().filter_map(|line| line.strip_prefix(prefix)).collect()
+}
+
+fn validate_ci_plan_and_gate(workflow: &str) -> Result<(), String> {
+    let paired = ci_job(workflow, "focused-plan-origin").is_ok();
+    let python = if paired {
+        "./.venv/bin/python -I"
+    } else {
+        "uv run --locked --project _automation/automation python"
+    };
+    let config = if paired {
+        r#""${GITHUB_WORKSPACE}/.validation-base/scripts/shared-validation-policy.json""#
+    } else {
+        ".validation-base/scripts/shared-validation-policy.json"
+    };
+    let plan = if paired {
+        r#"plan --focused-observation "${FOCUSED_OBSERVATION}""#
+    } else {
+        "plan"
+    };
+    let gate = if paired {
+        "gate --devcontainer-validation --require-focused-observation"
+    } else {
+        "gate --devcontainer-validation"
+    };
+    for (job, step_name, command, output) in [
+        (
+            "validation-plan",
+            "Select validation from trusted policy",
+            plan,
+            r#"--github-output "${GITHUB_OUTPUT}""#,
+        ),
+        (
+            "pr-gate",
+            "Require every selected job to succeed and every skip to be planned",
+            gate,
+            r#"--plan-json "${PLAN_JSON}" --needs-json "${NEEDS_JSON}""#,
+        ),
+    ] {
+        let step = reviewed_application_step(ci_job(workflow, job)?, step_name)?;
+        let (_, shell) = step
+            .split_once("        run: |\n")
+            .ok_or_else(|| format!("{job} must run a bash block"))?;
+        let command_text = shell
+            .lines()
+            .take_while(|line| line.starts_with("          "))
+            .map(|line| line.trim().trim_end_matches('\\').trim_end())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = format!(
+            concat!(
+                r#"set -euo pipefail {} -m boxferry_ci {} --repository-root "${{GITHUB_WORKSPACE}}" --config {} "#,
+                r#"--event "${{EVENT_NAME}}" --base-sha "${{BASE_SHA}}" --head-sha "${{HEAD_SHA}}" "#,
+                r#"--tested-sha "${{GITHUB_SHA}}" --policy-sha "${{BASE_SHA}}" --automation-sha "${{AUTOMATION_SHA}}" {}"#
+            ),
+            python, command, config, output,
+        );
+        let expected_cwd = if paired {
+            vec!["_automation/automation"]
+        } else {
+            Vec::new()
+        };
+        if command_text != expected
+            || ci_job_fields(step, "        shell: ") != ["bash"]
+            || ci_job_fields(step, "        working-directory: ") != expected_cwd
+            || step
+                .lines()
+                .any(|line| line.starts_with("        if:") || line.starts_with("        continue-on-error:"))
+        {
+            return Err(format!("{job} must use the exact unconditioned {step_name} command"));
+        }
     }
     Ok(())
 }
@@ -7259,11 +7373,11 @@ fn release_workflow_reuses_the_complete_ci_contract() -> Result<(), String> {
     let release_path = root.join(".github/workflows/release.yml");
     let release = fs::read_to_string(&release_path)
         .map_err(|error| format!("failed to read {}: {error}", release_path.display()))?;
+    validate_ci_plan_and_gate(&ci)?;
 
     for required in [
         "workflow_call:",
         "  validation-plan:\n    name: Validation plan",
-        "python -m boxferry_ci plan",
         "  coverage:\n    name: Coverage ratchet",
         "lycheeverse/lychee-action@",
         "  msrv:\n    name: MSRV",
@@ -7277,6 +7391,31 @@ fn release_workflow_reuses_the_complete_ci_contract() -> Result<(), String> {
         if !ci.contains(required) {
             return Err(format!("reusable CI workflow missing complete gate `{required}`"));
         }
+    }
+    let deterministic = ci_job(&release, "deterministic")?;
+    let result = reviewed_application_step(ci_job(&ci, "pr-gate")?, "Bind successful candidate")?;
+    let (_, binder) = result
+        .split_once("        run: |\n")
+        .ok_or("successful candidate binder must run a bash block")?;
+    let reviewed_binder = r#"
+          set -euo pipefail
+          if [[ "${API_PURPOSE}" == published && "${PUBLISHED_API_CANDIDATE}" != "${CANDIDATE_SHA}" ]]; then
+            echo 'Release requires exact-candidate published API evidence; development success is insufficient.' >&2
+            exit 1
+          fi
+          printf 'candidate_sha=%s\n' "${CANDIDATE_SHA}" >> "${GITHUB_OUTPUT}"
+"#;
+    if ci_job_fields(deterministic, "    uses: ") != ["./.github/workflows/ci.yml"]
+        || ci_job_fields(deterministic, "      api_purpose: ") != ["published"]
+        || ci_job_fields(result, "          PUBLISHED_API_CANDIDATE: ")
+            != ["${{ needs.semver.outputs.published_api_candidate_sha }}"]
+        || binder.trim_end() != reviewed_binder.trim_matches('\n')
+        || ci_job_fields(result, "          API_PURPOSE: ") != ["${{ inputs.api_purpose || 'development' }}"]
+        || result
+            .lines()
+            .any(|line| line.starts_with("        if:") || line.starts_with("        continue-on-error:"))
+    {
+        return Err("release must bind successful CI to exact published API evidence".to_owned());
     }
 
     for required in [

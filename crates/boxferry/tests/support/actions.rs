@@ -2,6 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const FOCUSED_CALLEE: &str = ".github/workflows/shared-focused-validation.yml";
+const FOCUSED_SLOTS: [&str; 3] = ["focused-plan-origin", "focused-check-origin", "focused-gate-origin"];
 
 pub(crate) fn validate_repository_supply_chain(repository_root: &Path) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -261,6 +265,57 @@ pub(crate) fn validate_action_pins(repository_root: &Path) -> Result<(), String>
     let mut errors = Vec::new();
     for path in files {
         let text = fs::read_to_string(&path).map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        let focused_reference = if path == workflows.join("ci.yml")
+            && (FOCUSED_SLOTS
+                .iter()
+                .any(|slot| text.lines().any(|line| line == format!("  {slot}:")))
+                || text
+                    .lines()
+                    .filter_map(action_reference)
+                    .any(|line| line.contains(FOCUSED_CALLEE)))
+        {
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &fs::read(repository_root.join(".github/automation.json")).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            let supplier = manifest["revision"]
+                .as_str()
+                .ok_or("missing shared automation supplier")?;
+            if manifest["repository"] != "Strukturpiloten/boxferry" || !immutable_sha(supplier) {
+                return Err("focused workflow requires an immutable canonical supplier".to_owned());
+            }
+            let reference = validate_focused_calls(&text, supplier)?;
+            let git_object = |kind, object: &str| {
+                Command::new("git")
+                    .args(["--no-replace-objects", "cat-file", kind, object])
+                    .current_dir(repository_root)
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .output()
+                    .map_err(|error| format!("failed to read focused supplier object {object}: {error}"))
+            };
+            let kind = git_object("-t", supplier)?;
+            let commit = git_object("commit", supplier)?;
+            // The producer admission establishes trust. Here require the actual signed
+            // object, rather than allowing a tag, a fabricated SHA or a worktree file.
+            if !kind.status.success()
+                || kind.stdout != b"commit\n"
+                || !commit.status.success()
+                || !String::from_utf8_lossy(&commit.stdout)
+                    .split("\n\n")
+                    .next()
+                    .is_some_and(|headers| headers.lines().any(|line| line.starts_with("gpgsig ")))
+            {
+                return Err("focused workflow supplier must name an immutable signed commit".to_owned());
+            }
+            let callee = git_object("blob", &format!("{supplier}:{FOCUSED_CALLEE}"))?;
+            let expected = fs::read(repository_root.join(FOCUSED_CALLEE)).map_err(|error| error.to_string())?;
+            if !callee.status.success() || callee.stdout != expected {
+                return Err("immutable supplier does not supply the exact focused callee".to_owned());
+            }
+            Some(reference)
+        } else {
+            None
+        };
 
         for (index, line) in text.lines().enumerate() {
             let Some(reference) = action_reference(line) else {
@@ -271,7 +326,10 @@ pub(crate) fn validate_action_pins(repository_root: &Path) -> Result<(), String>
                 continue;
             }
 
-            if !is_immutable_versioned_action(reference) && !is_reviewed_shared_bootstrap(reference) {
+            if focused_reference.as_deref() != Some(reference)
+                && !is_immutable_versioned_action(reference)
+                && !is_reviewed_shared_bootstrap(reference)
+            {
                 errors.push(format!(
                     "{}:{} must use owner/action@<40-character SHA> # <exact release tag>",
                     path.display(),
@@ -282,6 +340,60 @@ pub(crate) fn validate_action_pins(repository_root: &Path) -> Result<(), String>
     }
 
     finish(&errors)
+}
+
+fn validate_focused_calls(workflow: &str, supplier: &str) -> Result<String, String> {
+    if !immutable_sha(supplier) {
+        return Err("focused workflow requires a full immutable supplier SHA".to_owned());
+    }
+    let expected = format!("Strukturpiloten/boxferry/{FOCUSED_CALLEE}@{supplier} # automation-v1 interface v1");
+    let jobs = workflow.split_once("\njobs:\n").ok_or("missing workflow jobs")?.1;
+    for (slot, operation) in FOCUSED_SLOTS.into_iter().zip(["plan", "check", "gate"]) {
+        let header = format!("  {slot}:\n");
+        let mut blocks = jobs
+            .match_indices(&header)
+            .filter(|(index, _)| *index == 0 || jobs.as_bytes()[index - 1] == b'\n');
+        let (start, _) = blocks.next().ok_or_else(|| format!("missing focused call {slot}"))?;
+        if blocks.next().is_some() {
+            return Err(format!("duplicate focused call {slot}"));
+        }
+        let fields = jobs[start + header.len()..]
+            .lines()
+            .take_while(|line| line.is_empty() || line.starts_with("    "))
+            .collect::<Vec<_>>();
+        let uses = fields
+            .iter()
+            .filter_map(|line| line.strip_prefix("    uses: "))
+            .collect::<Vec<_>>();
+        let inputs = fields
+            .iter()
+            .filter_map(|line| line.strip_prefix("      automation_sha: "))
+            .collect::<Vec<_>>();
+        let binding = format!("      operation: {operation}");
+        let with = format!("    with:\n{binding}\n      automation_sha: {supplier}");
+        if uses != [expected.as_str()] || inputs != [supplier] || !fields.join("\n").contains(&with) {
+            return Err(format!(
+                "focused call {slot} must bind the canonical supplier and exact interface annotation"
+            ));
+        }
+    }
+    if jobs
+        .lines()
+        .filter_map(action_reference)
+        .filter(|reference| reference.contains(FOCUSED_CALLEE))
+        .count()
+        != FOCUSED_SLOTS.len()
+    {
+        return Err("focused callee must appear only in the three reviewed jobs".to_owned());
+    }
+    Ok(expected)
+}
+
+fn immutable_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn collect_workflows(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -392,12 +504,7 @@ fn is_immutable_versioned_action(reference: &str) -> bool {
         return false;
     };
 
-    !action.is_empty()
-        && sha.len() == 40
-        && sha
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        && is_exact_action_release(version.trim())
+    !action.is_empty() && immutable_sha(sha) && is_exact_action_release(version.trim())
 }
 
 fn is_reviewed_shared_bootstrap(reference: &str) -> bool {
@@ -428,10 +535,7 @@ fn is_reviewed_shared_bootstrap(reference: &str) -> bool {
             | "shared-release-validation.yml"
             | "shared-devcontainer-validation.yml"
             | "shared-devcontainer-updates.yml"
-    ) && revision.len() == 40
-        && revision
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    ) && immutable_sha(revision)
 }
 
 fn is_exact_action_release(version: &str) -> bool {
@@ -469,7 +573,10 @@ fn finish(errors: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_immutable_versioned_action, is_reviewed_shared_bootstrap, validate_selected_rust_tooling};
+    use super::{
+        FOCUSED_CALLEE, is_immutable_versioned_action, is_reviewed_shared_bootstrap, validate_focused_calls,
+        validate_selected_rust_tooling,
+    };
 
     #[test]
     fn accepts_a_full_sha_with_an_exact_version() {
@@ -541,6 +648,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn focused_calls_refuse_changed_identity_annotation_and_binding() -> Result<(), String> {
+        let caller = include_str!("../../../../.github/workflows/ci.yml");
+        if !caller.lines().any(|line| line == "  focused-plan-origin:") {
+            // The installed graph has none of the paired-only reusable calls.
+            assert!(!caller.contains(FOCUSED_CALLEE));
+            return Ok(());
+        }
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../../.github/automation.json"))
+            .map_err(|error| format!("invalid automation manifest in the paired fixture: {error}"))?;
+        let supplier = manifest["revision"]
+            .as_str()
+            .ok_or("missing string automation revision in the paired fixture")?;
+        let reference = validate_focused_calls(caller, supplier)
+            .map_err(|error| format!("expected the reviewed focused calls in the paired fixture: {error}"))?;
+        for invalid in [
+            reference.replace("Strukturpiloten/boxferry", "outside/boxferry"),
+            reference.replace(FOCUSED_CALLEE, ".github/workflows/shared-rust-ci.yml"),
+            reference.replace(supplier, "main"),
+            reference.replace(supplier, &supplier[..39]),
+            reference.replace(supplier, &supplier.to_ascii_uppercase()),
+            reference.replace(supplier, &"f".repeat(40)),
+            reference.replace("automation-v1 interface v1", "v1.0.0"),
+        ] {
+            assert!(validate_focused_calls(&caller.replacen(&reference, &invalid, 1), supplier).is_err());
+        }
+        let input = format!("      operation: plan\n      automation_sha: {supplier}");
+        let wrong_input = format!("      operation: plan\n      automation_sha: {}", "f".repeat(40));
+        assert!(caller.contains(&input));
+        assert!(validate_focused_calls(&caller.replacen(&input, &wrong_input, 1), supplier).is_err());
+        Ok(())
     }
 
     #[test]
