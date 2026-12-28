@@ -16,6 +16,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from validation_test_contracts import (
+    FOCUSED_JOBS,
+    FOCUSED_PROFILES,
+    FULL_JOBS,
+    aggregate_dependencies,
+    expected_command,
+    job_block,
+    job_dependencies,
+    paired_graph,
+    step_command,
+)
+
 SOURCE_ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location(
     "validation_plan", SOURCE_ROOT / "scripts/validation-plan.py"
@@ -24,6 +36,7 @@ assert SPEC is not None and SPEC.loader is not None
 planner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(planner)
 POLICY = planner.policy_at(SOURCE_ROOT)
+PIN = json.loads((SOURCE_ROOT / ".github/automation.json").read_text())["revision"]
 
 
 def git(root: Path, *args: str) -> str:
@@ -68,11 +81,11 @@ def adopted_fixture(event: str = "pull_request") -> tuple:
         "tested_sha": comparison.tested_sha,
         "profile": "full",
         "profiles": ["full"],
-        "jobs": dict.fromkeys(policy.jobs, True),
+        "jobs": dict.fromkeys(FULL_JOBS, True),
         "reasons": ["independent complete ordinary inventory"],
         "local_fingerprint": None,
     }
-    needs = {name: {"result": "success"} for name in ("validation-plan", *policy.jobs)}
+    needs = {name: {"result": "success"} for name in ("validation-plan", *FULL_JOBS)}
     return gate, policy, comparison, plan, needs
 
 
@@ -387,26 +400,37 @@ class ValidationPlanTests(unittest.TestCase):
 
     def test_required_ci_is_the_real_always_running_aggregate(self) -> None:
         workflow = (SOURCE_ROOT / ".github/workflows/ci.yml").read_text()
-        matches = re.findall(r"(?ms)^  pr-gate:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
-        self.assertEqual(len(matches), 1)
-        aggregate = matches[0]
+        paired = paired_graph(SOURCE_ROOT, PIN)
+        aggregate = job_block(workflow, "pr-gate")
         self.assertEqual(workflow.count("    name: Required CI\n"), 1)
         self.assertIn("    if: always()\n", aggregate)
-        dependencies = re.search(r"(?s)    needs:\n\s*\[(.*?)\]", aggregate)
-        self.assertIsNotNone(dependencies)
-        assert dependencies is not None
-        jobs = [name.strip() for name in dependencies[1].split(",") if name.strip()]
-        expected = json.loads((SOURCE_ROOT / "scripts/shared-validation-policy.json").read_text())[
-            "jobs"
-        ]
-        self.assertEqual(len(jobs), len(set(jobs)))
-        self.assertEqual(set(jobs), {"validation-plan", *expected})
-        self.assertIn("python -m boxferry_ci gate", aggregate)
-        self.assertIn('--plan-json "${PLAN_JSON}" --needs-json "${NEEDS_JSON}"', aggregate)
+        self.assertEqual(job_dependencies(aggregate), aggregate_dependencies(paired))
+        gate_step = aggregate.split("      - name: Require every selected job", 1)[1]
+        self.assertEqual(step_command(gate_step), expected_command("gate", paired))
+        if paired:
+            self.assertEqual(
+                job_dependencies(job_block(workflow, "focused-gate-origin")),
+                aggregate_dependencies(False),
+            )
+            self.assertEqual(
+                job_dependencies(job_block(workflow, "validation-plan")), ("focused-plan-origin",)
+            )
+            documentation = job_block(workflow, "documentation")
+            self.assertEqual(
+                job_dependencies(documentation), ("validation-plan", "focused-check-origin")
+            )
+            focused = documentation.split("      - name: Check the proven focused change", 1)[1]
+            self.assertEqual(step_command(focused), expected_command("check-focused", paired))
+        else:
+            self.assertNotIn("  focused-", workflow)
+            self.assertEqual(job_dependencies(job_block(workflow, "validation-plan")), ())
+            self.assertEqual(
+                job_dependencies(job_block(workflow, "documentation")), ("validation-plan",)
+            )
 
     def test_mandatory_gate_projection_is_monotonic_and_fail_closed(self) -> None:
         gate, policy, comparison, plan, needs = adopted_fixture()
-        self.assertEqual(len(policy.jobs), 16)
+        self.assertEqual(tuple(policy.jobs), FULL_JOBS)
         gate.verify_gate(plan, needs, policy, comparison, expected_plan=plan)
         mandatory = (
             "release-binaries",
@@ -543,6 +567,7 @@ class ValidationPlanTests(unittest.TestCase):
 
     def test_first_rollout_never_executes_candidate_classifier_or_accepts_a_skip(self) -> None:
         workflow = (SOURCE_ROOT / ".github/workflows/ci.yml").read_text()
+        paired = paired_graph(SOURCE_ROOT, PIN)
         self.assertIn(
             "run: python3 automation/src/boxferry_ci/bootstrap.py run-candidate -- "
             "bash scripts/test-application-probes.sh",
@@ -554,7 +579,10 @@ class ValidationPlanTests(unittest.TestCase):
         )
         self.assertNotIn("scripts/validation-plan.py plan --force-full", workflow)
         self.assertNotIn("if [[ -f .validation-base", workflow)
-        self.assertIn("--config .validation-base/scripts/shared-validation-policy.json", workflow)
+        select = job_block(workflow, "validation-plan").split(
+            "      - name: Select validation from trusted policy", 1
+        )[1]
+        self.assertEqual(step_command(select), expected_command("plan", paired))
         gate, policy, comparison, plan, needs = adopted_fixture()
         gate.verify_gate(plan, needs, policy, comparison, expected_plan=plan)
         needs["rust"]["result"] = "skipped"
@@ -599,12 +627,27 @@ class ValidationPlanTests(unittest.TestCase):
         self.assertEqual(workflow.count("python -m boxferry_ci.test_reporting"), 1)
         self.assertNotIn("python -m unittest", automation)
         policy = json.loads((SOURCE_ROOT / "scripts/shared-validation-policy.json").read_text())
-        for selected in policy["profile_jobs"].values():
-            self.assertIn("automation", selected)
-        age = workflow.split("  lockfile-release-age:\n", 1)[1].split("  pr-gate:\n", 1)[0]
-        self.assertIn("shared-dependency-wait.yml@", age)
+        paired = paired_graph(SOURCE_ROOT, PIN)
+        expected = {
+            "prose": ("automation", "documentation", "lockfile-release-age"),
+            "executable-docs": ("automation", "documentation", "lockfile-release-age"),
+            "rust-source": tuple(
+                name
+                for name in FULL_JOBS
+                if name not in ("documentation", "devcontainer-validation")
+            ),
+        }
+        if paired:
+            expected.update(dict.fromkeys(FOCUSED_PROFILES, FOCUSED_JOBS))
+        self.assertEqual(
+            {name: tuple(jobs) for name, jobs in policy["profile_jobs"].items()}, expected
+        )
+        age = job_block(workflow, "lockfile-release-age")
+        self.assertIn(f"shared-dependency-wait.yml@{PIN} # automation-v1 interface v1\n", age)
+        self.assertEqual(job_dependencies(age), ("validation-plan",))
         self.assertIn("github.event.merge_group.base_sha", age)
         self.assertIn("candidate_sha: ${{ github.sha }}", age)
+        self.assertIn("boxferry_admission_v2: true\n", age)
         self.assertIn(
             "if: needs.validation-plan.outputs.select_lockfile_release_age == 'true'", age
         )
