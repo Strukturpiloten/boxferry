@@ -72,7 +72,6 @@ REVIEWED_CATALOGS = {
     (NATIVE_CALLER_SHA256, True): frozenset({(PREPARATION_CATALOG_SHA256, POLICY_BLOB)}),
     # Exact successor catalogs for ordinary PR and queue receipts. The
     # second catalog adds only the reviewed dormant focused workflow path.
-    # A focused caller and policy require separate enrollment.
     (
         "d35d1043c09569ba575120963886216b3b85c0704227d6b4ae41bce85b4489c0",
         True,
@@ -80,6 +79,18 @@ REVIEWED_CATALOGS = {
         {
             ("86b80f2f05a5905cb45341de5bef749a199c5023ef778931ea7afe92d35f8365", POLICY_BLOB),
             ("0a71bd309dfb1e44fc61b812b23ac76789eddea47f45f36caf711e212340ca89", POLICY_BLOB),
+        }
+    ),
+    # The focused caller is enrolled only with its paired policy and preparation.
+    (
+        "f97b3a2d8226d5c22ae052d94bcde1b88aa9c1dbf3aaf5e68f145018caedb40d",
+        True,
+    ): frozenset(
+        {
+            (
+                "5acd1eb2165db58f9a966cc05eb33d9008bf27cb3957b7af9038a1b7c01ae9ff",
+                "33f3dd66e359e51ee37a78c735b67aa0765c37ac",
+            )
         }
     ),
 }

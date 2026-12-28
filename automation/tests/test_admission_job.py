@@ -12,7 +12,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import test_eligibility_merged_queue as merged
 import test_recovery as authored
@@ -37,6 +37,8 @@ SIDE = {"full_name": subject.REPOSITORY, "id": REPO_ID}
 CREATED = "2026-11-04T12:00:00Z"
 END = "2026-11-04T12:04:00Z"
 CURRENT_CALLER = "d35d1043c09569ba575120963886216b3b85c0704227d6b4ae41bce85b4489c0"
+PATH_ONLY_PIN = "605e8f56a35f906e6ea1c1b6480ed8093f3a538a"
+PAIRED_PIN = "051d2bf6ae4f35539b7b81672831c4e4a80409a0"
 
 
 def complete_enrolled_publisher(api: authored.API, run_id: int) -> None:
@@ -185,7 +187,7 @@ def assert_current_catalog(source: dict[str, bytes], pin: str) -> None:
 def focused_enrollment_catalogs(
     current: str, path_only: str, paired: str
 ) -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
-    """Project exact catalog bytes for the two rollout steps under fixture pins."""
+    """Project the reviewed catalog bytes for the two rollout steps."""
     source = checkout_files()
     previous, _ = admission.parse_manifest(source[admission.MANIFEST_PATH])
     assert_current_catalog(source, previous)
@@ -202,7 +204,7 @@ def focused_enrollment_catalogs(
 
     render = assembly()
     callee = render["workflow"]().encode()
-    # This e829 render uses an inert fixture pin. It cannot confer authority.
+    # Verify the archived e829 template before binding the selected caller pin.
     caller = (FIXTURES / "enrollment-paired-caller.yml.txt").read_bytes()
     if hashlib.sha256(caller).hexdigest() != (
         "ee66970e08909b7d2c5dc8ad1ec4c2e95a72fcd53378b132b4a46e52343eeb94"
@@ -369,8 +371,8 @@ class AdmissionJobTests(unittest.TestCase):
             run_started_at=(observed - timedelta(seconds=1)).isoformat(),
             updated_at=(observed + timedelta(seconds=1)).isoformat(),
         )
-        canonical = {path: (ROOT / path).read_bytes() for path in recovery.READER_CLOSURE}
-        self.api.files(C, canonical)
+        self.reader_closure = {path: (ROOT / path).read_bytes() for path in recovery.READER_CLOSURE}
+        self.api.files(C, self.reader_closure)
         self.held = held_files()
         self.original = self.held[subject.CALLER]
         files = enrolled_files(C)
@@ -385,6 +387,48 @@ class AdmissionJobTests(unittest.TestCase):
 
     def prove(self) -> tuple[dict, list[dict]]:
         return subject.prove_failed_attempt(self.api, self.candidate, RUN, C)
+
+    def install_paired_attempt(self) -> tuple[dict[str, bytes], dict[str, bytes]]:
+        _, path_only, paired = focused_enrollment_catalogs(C, PATH_ONLY_PIN, PAIRED_PIN)
+        for revision in (B, N):
+            self.api.files(revision, paired)
+        # The fake provider serves the executing post-enrollment bytes so the
+        # real reader-closure equality check can run. Signed 051d2bf6 supplies
+        # the graph and reusable callee and still has the old enrollment table.
+        self.api.files(PAIRED_PIN, self.reader_closure)
+        self.original_run["referenced_workflows"] = [
+            {"path": f"{recovery.READER_PATH}@{PAIRED_PIN}", "sha": PAIRED_PIN}
+        ]
+        self.api.responses[f"actions/runs/{RUN}/attempts/1"] = deepcopy(self.original_run)
+        return path_only, paired
+
+    def test_exact_paired_pr_age_recovery_refuses_stale_crossed_and_mixed_graphs(self) -> None:
+        path_only, paired = self.install_paired_attempt()
+        self.install_admission_wait(authority=PAIRED_PIN)
+        age = retry_evidence.boxferry_age_failure(self.api, self.candidate, RUN, PAIRED_PIN)
+        self.assertEqual(age.run, self.original_run)
+        self.assertLess(age.waited_until, age.mature_at)
+
+        with self.assertRaisesRegex(core.EligibilityError, "authority or policy differs"):
+            retry_evidence.boxferry_age_failure(self.api, self.candidate, RUN, PATH_ONLY_PIN)
+
+        for candidate_files, message in (
+            (path_only, "unchanged closed workflow catalog"),
+            (
+                {**paired, admission.MANIFEST_PATH: path_only[admission.MANIFEST_PATH]},
+                "authority or policy differs",
+            ),
+            ({**paired, CALLEE: paired[CALLEE] + b"\n"}, "unchanged closed workflow catalog"),
+        ):
+            with self.subTest(message=message):
+                self.api.files(N, candidate_files)
+                with self.assertRaisesRegex(core.EligibilityError, message):
+                    retry_evidence.boxferry_age_failure(self.api, self.candidate, RUN, PAIRED_PIN)
+        self.api.files(N, paired)
+        self.current.side_effect = [True, True, False]
+        with self.assertRaisesRegex(core.EligibilityError, "graph or original attempt moved"):
+            retry_evidence.boxferry_age_failure(self.api, self.candidate, RUN, PAIRED_PIN)
+        self.assertEqual(self.api.posts, [])
 
     def test_closed_recovery_keeps_catalog_authority_and_original_receipt_fences(self) -> None:
         next_pin = "9" * 40
@@ -427,17 +471,25 @@ class AdmissionJobTests(unittest.TestCase):
             retry_evidence.prove_boxferry_age_failure(self.api, self.candidate, RUN, C)
         self.assertEqual(self.api.posts, [])
 
-    def install_admission_wait(self, *, historical: bool = False) -> None:
+    def install_admission_wait(self, *, historical: bool = False, authority: str = C) -> None:
         route = f"actions/jobs/{self.waiter['id']}/steps/12/logs"
         stamp, marker = self.api.responses[route].split(retry_evidence.HOLD_MARKER.encode())
         marker = json.loads(marker)
-        (artifact,) = self.api.responses[
-            f"actions/runs/{marker['service_run_id']}/artifacts?per_page=100"
-        ]["artifacts"]
+        publisher_id = marker["service_run_id"]
+        (artifact,) = self.api.responses[f"actions/runs/{publisher_id}/artifacts?per_page=100"][
+            "artifacts"
+        ]
         unscoped = self.api.archives[artifact["id"]]
         payload = core.decode_artifact(unscoped)
+        payload["implementation_revision"] = authority
+        publisher = self.api.responses[f"actions/runs/{publisher_id}"]
+        publisher["referenced_workflows"] = [
+            {"path": f"{core.SHARED_WORKFLOW_PATH}@{authority}", "sha": authority}
+        ]
         report = payload["reports"][N]
-        report[core.ADMISSION_RECEIPT_CONTEXT] = core.admission_status_name(C, "pull_request", 17)
+        report[core.ADMISSION_RECEIPT_CONTEXT] = core.admission_status_name(
+            authority, "pull_request", 17
+        )
         if historical:
             report["evidence_kind"] = recovery.HISTORICAL_REPORT
             report["protected_queue_required"] = True
@@ -447,8 +499,9 @@ class AdmissionJobTests(unittest.TestCase):
         raw = authored.archive(payload, core.STATE_FILE)
         self.api.archives[artifact["id"]] = raw
         artifact.update(size_in_bytes=len(raw), digest=f"sha256:{hashlib.sha256(raw).hexdigest()}")
+        marker["reader"] = authority
         marker["digest"] = retry_evidence.report_digest(report)
-        complete_enrolled_publisher(self.api, marker["service_run_id"])
+        complete_enrolled_publisher(self.api, publisher_id)
         self.api.responses[route] = (
             stamp + retry_evidence.HOLD_MARKER.encode() + json.dumps(marker).encode() + b"\n"
         )
@@ -665,35 +718,55 @@ class AdmissionJobTests(unittest.TestCase):
             patch.object(core, "still_current", still_current),
             patch.object(queue_tree, "verify_queue_tree") as tree,
         ):
-            run, jobs = self.prove()
-            self.assertEqual(run, self.original_run)
-            self.assertEqual(jobs, self.listing["jobs"])
-            self.assertEqual(tree.call_count, 2)
-            self.assertEqual(tree.call_args.args, (subject.REPOSITORY, B, H, N))
-            with self.assertRaisesRegex(core.EligibilityError, "no PR age-only failure contract"):
-                retry_evidence.prove_boxferry_age_failure(self.api, self.candidate, RUN, C)
-
-            for nodes in ([], [{**node, "pullRequest": {"number": 17, "headRefOid": B}}]):
-                self.api.queue_nodes = nodes
-                with self.assertRaisesRegex(
-                    core.EligibilityError, "registration or live graph changed"
-                ):
-                    self.prove()
-            self.assertEqual(tree.call_count, 2)
-            self.api.queue_nodes = [node]
-            with patch.dict(self.api.responses):
-                exact = self.api.responses.pop(attempt_route)
-                with self.assertRaisesRegex(core.MissingResource, attempt_route):
-                    self.prove()
-                self.api.responses[attempt_route] = {
-                    **exact,
-                    "head_branch": f"gh-readonly-queue/main/pr-17-{H}",
-                }
-                with self.assertRaisesRegex(
-                    core.EligibilityError, "lacks the reviewed exact queue marker"
-                ):
-                    self.prove()
+            self.assert_exact_queue_attempt(C, node, attempt_route, tree)
+            path_only, paired = self.install_paired_attempt()
+            self.assert_exact_queue_attempt(PAIRED_PIN, node, attempt_route, tree)
+            for candidate_files, message in (
+                (path_only, "unchanged closed workflow catalog"),
+                (
+                    {**paired, admission.MANIFEST_PATH: path_only[admission.MANIFEST_PATH]},
+                    "authority or policy differs",
+                ),
+            ):
+                with self.subTest(paired_queue=message):
+                    self.api.files(N, candidate_files)
+                    with self.assertRaisesRegex(core.EligibilityError, message):
+                        subject.prove_failed_attempt(self.api, self.candidate, RUN, PAIRED_PIN)
         self.assertEqual(self.api.posts, [])
+
+    def assert_exact_queue_attempt(
+        self, authority: str, node: dict[str, Any], attempt_route: str, tree: Mock
+    ) -> None:
+        def prove() -> tuple[dict, list[dict]]:
+            return subject.prove_failed_attempt(self.api, self.candidate, RUN, authority)
+
+        calls = tree.call_count
+        run, jobs = prove()
+        self.assertEqual((run, jobs), (self.original_run, self.listing["jobs"]))
+        self.assertEqual(tree.call_count, calls + 2)
+        self.assertEqual(tree.call_args.args, (subject.REPOSITORY, B, H, N))
+        with self.assertRaisesRegex(core.EligibilityError, "no PR age-only failure contract"):
+            retry_evidence.prove_boxferry_age_failure(self.api, self.candidate, RUN, authority)
+        for nodes in ([], [{**node, "pullRequest": {"number": 17, "headRefOid": B}}]):
+            self.api.queue_nodes = nodes
+            with self.assertRaisesRegex(
+                core.EligibilityError, "registration or live graph changed"
+            ):
+                prove()
+        self.assertEqual(tree.call_count, calls + 2)
+        self.api.queue_nodes = [node]
+        with patch.dict(self.api.responses):
+            exact = self.api.responses.pop(attempt_route)
+            with self.assertRaisesRegex(core.MissingResource, attempt_route):
+                prove()
+            self.api.responses[attempt_route] = {
+                **exact,
+                "head_branch": f"gh-readonly-queue/main/pr-17-{H}",
+            }
+            with self.assertRaisesRegex(
+                core.EligibilityError, "lacks the reviewed exact queue marker"
+            ):
+                prove()
 
     def test_legacy_or_fallback_name_or_unrelated_failure_refuses(self) -> None:
         for name in (
@@ -1092,8 +1165,8 @@ class AdoptedQueueTransitionTests(unittest.TestCase):
 
 
 class AdmissionFixtureTests(unittest.TestCase):
-    def test_exact_focused_enrollment_catalogs_and_unqualified_paired_projection(self) -> None:
-        path_pin, paired_pin = "9" * 40, "a" * 40
+    def test_exact_focused_enrollment_catalogs(self) -> None:
+        path_pin, paired_pin = PATH_ONLY_PIN, PAIRED_PIN
         current, path_only, paired = focused_enrollment_catalogs(C, path_pin, paired_pin)
         for files, pin, count, caller, catalog, policy in (
             (
@@ -1149,10 +1222,19 @@ class AdmissionFixtureTests(unittest.TestCase):
             "c7b95e6656f41c747b42e71f9a7d19cbe65d21abba3a8504a7fe56e6f2b0131a",
         )
         verify_slots(paired[subject.CALLER].decode(), paired_pin)
-        for files, pin in ((current, C), (path_only, path_pin)):
+        self.assertEqual(
+            authored.blob(paired[subject.CALLER]), "0d92eb516228bc445aa860982d686faac1f67727"
+        )
+        self.assertEqual(
+            authored.blob(paired[subject.PREPARATION_WORKFLOW]),
+            "7eb6a41f97fdbec043a1a0fcbb307042a6597cc1",
+        )
+        self.assertEqual(
+            authored.blob(paired[admission.MANIFEST_PATH]),
+            "9b14ce37c7eed9fee2f3ef04d8d4440c56792d00",
+        )
+        for files, pin in ((current, C), (path_only, path_pin), (paired, paired_pin)):
             assert_current_catalog(files, pin)
-        with self.assertRaisesRegex(core.EligibilityError, "no exact reviewed identity"):
-            assert_current_catalog(paired, paired_pin)
 
     def test_path_only_catalog_refuses_crossed_policy_pin_callee_and_mode(self) -> None:
         current, path_only, paired = focused_enrollment_catalogs(C, C, "9" * 40)
