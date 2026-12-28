@@ -651,17 +651,20 @@ mod tests {
     }
 
     #[test]
-    fn focused_calls_refuse_changed_identity_annotation_and_binding() {
+    fn focused_calls_refuse_changed_identity_annotation_and_binding() -> Result<(), String> {
         let caller = include_str!("../../../../.github/workflows/ci.yml");
         if !caller.lines().any(|line| line == "  focused-plan-origin:") {
             // The installed graph has none of the paired-only reusable calls.
             assert!(!caller.contains(FOCUSED_CALLEE));
-            return;
+            return Ok(());
         }
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../.github/automation.json")).unwrap();
-        let supplier = manifest["revision"].as_str().unwrap();
-        let reference = validate_focused_calls(caller, supplier).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../../.github/automation.json"))
+            .map_err(|error| format!("invalid automation manifest in the paired fixture: {error}"))?;
+        let supplier = manifest["revision"]
+            .as_str()
+            .ok_or("missing string automation revision in the paired fixture")?;
+        let reference = validate_focused_calls(caller, supplier)
+            .map_err(|error| format!("expected the reviewed focused calls in the paired fixture: {error}"))?;
         for invalid in [
             reference.replace("Strukturpiloten/boxferry", "outside/boxferry"),
             reference.replace(FOCUSED_CALLEE, ".github/workflows/shared-rust-ci.yml"),
@@ -677,6 +680,7 @@ mod tests {
         let wrong_input = format!("      operation: plan\n      automation_sha: {}", "f".repeat(40));
         assert!(caller.contains(&input));
         assert!(validate_focused_calls(&caller.replacen(&input, &wrong_input, 1), supplier).is_err());
+        Ok(())
     }
 
     #[test]
