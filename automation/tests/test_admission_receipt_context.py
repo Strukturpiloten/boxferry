@@ -82,6 +82,9 @@ _TIMEOUT_NOTES = {
 
 
 class AdmissionReceiptContextTests(unittest.TestCase):
+    # Shared waiters that inject an API skip setUp().
+    implementation = C
+
     def setUp(self) -> None:
         self.implementation = C
         self.lane = cutover.CutoverTests()
