@@ -7,19 +7,35 @@
 [ADR 0101](decisions/0101-retire-zero-age-delta-bootstrap.md) retires new zero-age proofs.
 Historical workflows retain the [original bootstrap evidence](decisions/0097-read-only-zero-age-delta-bootstrap.md).
 
-Immutable caller identities: `candidate_sha` is tested `github.sha`; `automation_sha` matches the reusable workflow's full BoxFerry SHA; `policy_sha` is the trusted PR/merge-queue base, or candidate for other events. Validate policy paths against the trusted checkout. The [admission reader](../.github/workflows/shared-dependency-wait.yml) reads the exact base manifest: for base A/candidate B, A checks the exact candidate, reporting implementation A; CI validates B. There is no candidate fallback. Ordinary changed dependencies retain the 72-hour hold and the complete first-party Lens exemption; push/manual/release validation adds no age hold. See [ADR 0093](decisions/0093-exact-candidate-cargo-tools.md) and [ADR 0095](decisions/0095-bounded-older-base-dependency-recovery.md).
+Bind tested `github.sha` as `candidate_sha`, the reusable workflow's full BoxFerry SHA as
+`automation_sha`, and the trusted PR/merge-queue base or other event candidate as `policy_sha`.
+Check policy paths against the trusted checkout. The [admission reader](../.github/workflows/shared-dependency-wait.yml)
+uses only the exact base manifest. Base A checks candidate B and reports implementation A. CI validates B.
+Ordinary changed dependencies keep the 72-hour hold and complete first-party Lens exemption. Push,
+manual and release add no age hold. See
+[ADR 0093](decisions/0093-exact-candidate-cargo-tools.md) and [ADR 0095](decisions/0095-bounded-older-base-dependency-recovery.md).
 
-[Fresh PR binding](development/fresh-pr-binding.md) documents the proposed immutable
-bootstrap, stale-event selection, exact receipts, split proof and adoption limits.
-Current event bases retain ordinary admission and retry; ambiguous stale proof refuses.
-The [protected dependency retry cutover](development/dependency-retry-cutover.md) defines
-when a new listener can carry forward the finite allowances and resume ordinary effects.
+[Fresh PR binding](development/fresh-pr-binding.md) covers the proposed immutable bootstrap,
+stale-event selection, exact receipts, split proof and adoption limits. Current bases keep ordinary
+admission and retry. Ambiguous stale proof refuses. The
+[protected dependency retry cutover](development/dependency-retry-cutover.md) governs finite allowance
+carryover and resumed ordinary effects.
 
 ## Validation and repository boundaries
 
-For PRs/merge queues, the planner compares trusted base and tested candidate; known unions select their checks, unknown/unsafe changes select the complete plan. `Required CI` requires successful selected jobs and only planned skips; missing, failed, cancelled or unexpected skips fail closed. BoxFerry’s [policy](../scripts/shared-validation-policy.json) retains all fifteen prior policy jobs; the [automation package](../automation/src/boxferry_ci/) owns selection and aggregation.
+For PRs and merge queues, the planner compares trusted base and tested candidate. Known unions
+select their checks. Unknown or unsafe changes select the complete plan. `Required CI` requires
+selected jobs to succeed. Missing, failed or cancelled jobs and unexpected skips fail closed.
+BoxFerry’s [policy](../scripts/shared-validation-policy.json) keeps fifteen prior jobs. The
+[automation package](../automation/src/boxferry_ci/) owns selection and aggregation.
 
-Main, manual, and release hosted gates and the local [pre-publication gate](../scripts/check-all.sh) remain complete. Ordinary PRs require the applicable [changed-file checks](testing.md#local-validation-before-a-pull-request). The local planner and full local CI remain available for optional development feedback. Legacy defaults remain; `require_configured_task: true` rejects missing or malformed tasks before Rust setup. The [Dev Container seed adapter](../automation/src/boxferry_ci/devcontainer_seed.py) stays opt-in with reviewed approvals. Image qualification and updater activation remain separate under #563; ordinary adoption enables no image job or schedule.
+Hosted main/manual/release and the local [pre-publication gate](../scripts/check-all.sh) stay
+complete. Ordinary PRs require applicable [changed-file checks](testing.md#local-validation-before-a-pull-request).
+Local planning and full CI are optional. `require_configured_task: true` rejects missing or
+malformed tasks before Rust setup. Legacy defaults apply otherwise. The
+[Dev Container seed adapter](../automation/src/boxferry_ci/devcontainer_seed.py) stays opt-in with
+reviewed approvals. Under #563, image qualification and updater activation stay separate. Ordinary
+adoption enables no image jobs or schedules.
 
 See [PodmanLens Fedora qualification and caller adoption](decisions/0092-shared-development-automation.md#conditional-podmanlens-native-qualification).
 The [Fedora 45 digest exception](decisions/0103-fedora45-same-tag-admission.md)
@@ -34,7 +50,8 @@ and live recovery evidence remain separate.
 
 ## Daily checks and agent repairs
 
-Use locked Python for Python tasks and follow [local verification](development-environment.md#local-verification) and the [agent contract](../AGENTS.md). Follow applicable independent review and explicit task-specific validation requirements.
+Use locked Python for Python tasks. Follow [local verification](development-environment.md#local-verification),
+the [agent contract](../AGENTS.md), and applicable independent review and task-specific checks.
 
 ## Manifest-selected formatters
 
@@ -50,11 +67,24 @@ Release evidence binds the exact candidate. Publication requires the caller’s 
 
 ## API comparison purpose
 
-[ADR 0096](decisions/0096-development-and-published-api-baselines.md) defines event, initial-API and rollout rules. Ordinary CI selects development against trusted Git history; legacy calls default to published. Release selects published and requires `published_api_candidate_sha` for its exact candidate, including validation-only mode. Published checks infer compatibility from the selected manifest version and reject intent overrides. Manual CI remains development even when nested Release retains `workflow_dispatch`. Missing history, source mutation and failed checks cannot produce published evidence. Explicit private workspace libraries receive API checks; default selection excludes private support libraries.
+[ADR 0096](decisions/0096-development-and-published-api-baselines.md) defines event, initial-API and
+rollout rules. Ordinary CI compares development APIs against trusted Git history. Legacy calls
+default to published. Release selects published and requires exact-candidate
+`published_api_candidate_sha`, including validation-only runs. The selected manifest version
+determines published compatibility. Intent overrides fail. Manual CI stays development when nested
+Release retains `workflow_dispatch`. Missing history, source mutation and failed checks block
+published evidence. Explicit private workspace libraries receive API checks. Default selection
+excludes private support libraries.
 
 ## Nested dependency audit arguments
 
-The shared workflow passes Cargo Deny `--config` before `check` and sets `manifest-path`. The required Box-only producer job tests a nested fixture with non-default policy and four audit categories; default policy rejects its synthetic license. Its guarded `dependency-action-fixture/` stays isolated from `_automation`. The [fixture README](../automation/tests/fixtures/cargo-deny-action/README.md) records controls, provenance and ownership. Hosted fixture success and complete gates precede admission; consumer adoption, native qualification, image and App evidence, and publication approval remain separate.
+The shared workflow sets `manifest-path` and passes Cargo Deny `--config` before `check`. A required
+Box-only producer job tests four audit categories with non-default policy in a nested fixture.
+Default policy rejects its synthetic license. The guarded `dependency-action-fixture/` stays isolated from
+`_automation`. The [fixture README](../automation/tests/fixtures/cargo-deny-action/README.md)
+records controls, provenance and ownership. Admission requires hosted fixture success and complete
+gates. Consumer adoption, native qualification, image and App evidence, and publication approval
+stay separate.
 
 The shared unittest entrypoint bounds and redacts capture, neutralizes workflow commands,
 and distinguishes test/reporting failures. CI, local and Release share discovery;
@@ -65,11 +95,9 @@ incomplete drainage or exceeded budgets fail validation.
 Diagnostics contain validated identities, stages and counts; unknowns are `null`.
 Four bounded records exclude raw API, environment and credential values and confer no authority.
 
-After the listener writes its archive, the optional preactivation bypass visibility observation
-can make up to eight reads in a ten-second window. The listener sets the request limit and
-deadline to reserve 32 requests and 40 seconds of service capacity. Each socket timeout is capped
-at ten seconds or the time remaining, whichever is shorter. The listener also checks the window
-deadline when a reply returns and discards replies received at or after it.
+After archiving state, the listener may observe preactivation bypass visibility. The eight-read,
+ten-second limit reserves 32 requests and 40 seconds for service. Socket timeouts use the shorter
+of ten seconds and time remaining. The listener discards replies at or after the window deadline.
 
 The [dependency CI runbook](development/dependency-ci-diagnostics.md) covers holds,
 receipt timeouts, stale CI, suspended recovery and independent required jobs.
