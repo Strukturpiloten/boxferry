@@ -39,6 +39,20 @@ END = "2026-11-04T12:04:00Z"
 CURRENT_CALLER = "d35d1043c09569ba575120963886216b3b85c0704227d6b4ae41bce85b4489c0"
 PATH_ONLY_PIN = "605e8f56a35f906e6ea1c1b6480ed8093f3a538a"
 PAIRED_PIN = "051d2bf6ae4f35539b7b81672831c4e4a80409a0"
+# Reviewed rollout identities from e829/e1146/e1287 and the independent e1426 replay.
+PATH_ONLY_IDENTITY = (
+    33,
+    CURRENT_CALLER,
+    "0a71bd309dfb1e44fc61b812b23ac76789eddea47f45f36caf711e212340ca89",
+    "d8ebb92d4e71ce9b73cf063decf995eac293ee73",
+)
+PAIRED_IDENTITY = (
+    33,
+    "f97b3a2d8226d5c22ae052d94bcde1b88aa9c1dbf3aaf5e68f145018caedb40d",
+    "5acd1eb2165db58f9a966cc05eb33d9008bf27cb3957b7af9038a1b7c01ae9ff",
+    "33f3dd66e359e51ee37a78c735b67aa0765c37ac",
+)
+CALLEE_BLOB = "68e08ed9c0d040847d1ef98af9e5cd50bd894526"
 
 
 def complete_enrolled_publisher(api: authored.API, run_id: int) -> None:
@@ -184,13 +198,57 @@ def assert_current_catalog(source: dict[str, bytes], pin: str) -> None:
     subject.workflow_catalog(api, B, B, pin)
 
 
+def fixture_identity(source: dict[str, bytes], pin: str) -> tuple[int, str, str, str]:
+    workflows = {}
+    for path, raw in source.items():
+        if path in (*subject.PINNED_WORKFLOWS, subject.PREPARATION_WORKFLOW):
+            normalized = raw.replace(pin.encode(), b"<reviewed-automation-sha>")
+            workflows[path] = hashlib.sha256(normalized).hexdigest()
+        elif path.startswith(".github/workflows/"):
+            workflows[path] = authored.blob(raw)
+    catalog = hashlib.sha256(
+        json.dumps(workflows, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return len(workflows), workflows[subject.CALLER], catalog, authored.blob(source[subject.POLICY])
+
+
+def reverse_paired_checkout(source: dict[str, bytes], pin: str) -> dict[str, bytes]:
+    """Undo just the paired caller/policy edits at the same authority pin."""
+    if (
+        fixture_identity(source, pin) != PAIRED_IDENTITY
+        or authored.blob(source[CALLEE]) != CALLEE_BLOB
+    ):
+        raise core.EligibilityError("fixture reversal requires the exact paired graph")
+    assert_current_catalog(source, pin)
+    restored = source.copy()
+    edits = json.loads((FIXTURES / "paired-to-path-only-reversal.json").read_text())
+    for path in (subject.CALLER, subject.POLICY):
+        # Ranges are zero-based, end-exclusive offsets in the hash-checked paired input.
+        lines = source[path].splitlines(keepends=True)
+        for start, end, previous in reversed(edits[path]):
+            lines[start:end] = [previous.encode()] if previous else []
+        restored[path] = b"".join(lines)
+    if fixture_identity(restored, pin) != PATH_ONLY_IDENTITY:
+        raise core.EligibilityError("fixture reversal did not restore the exact path-only graph")
+    assert_current_catalog(restored, pin)
+    return restored
+
+
+def path_only_checkout(source: dict[str, bytes], pin: str) -> dict[str, bytes]:
+    caller = source[subject.CALLER].replace(pin.encode(), b"<reviewed-automation-sha>")
+    if hashlib.sha256(caller).hexdigest() == PAIRED_IDENTITY[1]:
+        return reverse_paired_checkout(source, pin)
+    assert_current_catalog(source, pin)
+    return source
+
+
 def focused_enrollment_catalogs(
     current: str, path_only: str, paired: str
 ) -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
     """Project the reviewed catalog bytes for the two rollout steps."""
     source = checkout_files()
     previous, _ = admission.parse_manifest(source[admission.MANIFEST_PATH])
-    assert_current_catalog(source, previous)
+    source = path_only_checkout(source, previous)
     source.pop(CALLEE, None)
 
     def rebind(pin: str) -> dict[str, bytes]:
@@ -228,7 +286,7 @@ def historical_checkout_files() -> dict[str, bytes]:
     pin, _ = admission.parse_manifest(source[admission.MANIFEST_PATH])
     if pin == A:
         return source
-    assert_current_catalog(source, pin)
+    source = path_only_checkout(source, pin)
     # The reviewed path-only rollout leaves the historical caller and policy
     # inputs intact. The pure historical projection omits the dormant callee.
     source.pop(CALLEE, None)
@@ -1168,55 +1226,28 @@ class AdmissionFixtureTests(unittest.TestCase):
     def test_exact_focused_enrollment_catalogs(self) -> None:
         path_pin, paired_pin = PATH_ONLY_PIN, PAIRED_PIN
         current, path_only, paired = focused_enrollment_catalogs(C, path_pin, paired_pin)
-        for files, pin, count, caller, catalog, policy in (
+        for files, pin, identity in (
             (
                 current,
                 C,
-                32,
-                CURRENT_CALLER,
-                "86b80f2f05a5905cb45341de5bef749a199c5023ef778931ea7afe92d35f8365",
-                "d8ebb92d4e71ce9b73cf063decf995eac293ee73",
+                (
+                    32,
+                    CURRENT_CALLER,
+                    "86b80f2f05a5905cb45341de5bef749a199c5023ef778931ea7afe92d35f8365",
+                    PATH_ONLY_IDENTITY[3],
+                ),
             ),
-            (
-                path_only,
-                path_pin,
-                33,
-                CURRENT_CALLER,
-                "0a71bd309dfb1e44fc61b812b23ac76789eddea47f45f36caf711e212340ca89",
-                "d8ebb92d4e71ce9b73cf063decf995eac293ee73",
-            ),
-            (
-                paired,
-                paired_pin,
-                33,
-                "f97b3a2d8226d5c22ae052d94bcde1b88aa9c1dbf3aaf5e68f145018caedb40d",
-                "5acd1eb2165db58f9a966cc05eb33d9008bf27cb3957b7af9038a1b7c01ae9ff",
-                "33f3dd66e359e51ee37a78c735b67aa0765c37ac",
-            ),
+            (path_only, path_pin, PATH_ONLY_IDENTITY),
+            (paired, paired_pin, PAIRED_IDENTITY),
         ):
-            with self.subTest(count=count, pin=pin):
-                workflow_oids = {}
-                for path, raw in files.items():
-                    if path in (*subject.PINNED_WORKFLOWS, subject.PREPARATION_WORKFLOW):
-                        workflow_oids[path] = hashlib.sha256(
-                            raw.replace(pin.encode(), subject.NORMALIZED_REVISION)
-                        ).hexdigest()
-                    elif path.startswith(".github/workflows/"):
-                        workflow_oids[path] = authored.blob(raw)
-                actual_catalog = hashlib.sha256(
-                    json.dumps(workflow_oids, sort_keys=True, separators=(",", ":")).encode()
-                ).hexdigest()
-                self.assertEqual(len(workflow_oids), count)
-                self.assertEqual(workflow_oids[subject.CALLER], caller)
-                self.assertEqual(actual_catalog, catalog)
-                self.assertEqual(authored.blob(files[subject.POLICY]), policy)
+            with self.subTest(pin=pin):
+                self.assertEqual(fixture_identity(files, pin), identity)
                 self.assertEqual(
                     admission.parse_manifest(files[admission.MANIFEST_PATH]), (pin, subject.POLICY)
                 )
+                assert_current_catalog(files, pin)
         self.assertEqual(path_only[CALLEE], paired[CALLEE])
-        self.assertEqual(
-            authored.blob(path_only[CALLEE]), "68e08ed9c0d040847d1ef98af9e5cd50bd894526"
-        )
+        self.assertEqual(authored.blob(path_only[CALLEE]), CALLEE_BLOB)
         self.assertEqual(
             hashlib.sha256(path_only[CALLEE]).hexdigest(),
             "c7b95e6656f41c747b42e71f9a7d19cbe65d21abba3a8504a7fe56e6f2b0131a",
@@ -1233,8 +1264,20 @@ class AdmissionFixtureTests(unittest.TestCase):
             authored.blob(paired[admission.MANIFEST_PATH]),
             "9b14ce37c7eed9fee2f3ef04d8d4440c56792d00",
         )
-        for files, pin in ((current, C), (path_only, path_pin), (paired, paired_pin)):
-            assert_current_catalog(files, pin)
+
+    def test_paired_reversal_requires_the_full_enrolled_preimage(self) -> None:
+        _, path_only, paired = focused_enrollment_catalogs(C, C, C)
+        self.assertEqual(reverse_paired_checkout(paired, C), path_only)
+        for label, changed in (
+            ("crossed policy", {**paired, subject.POLICY: path_only[subject.POLICY]}),
+            ("unknown caller", {**paired, subject.CALLER: paired[subject.CALLER] + b"\n"}),
+            ("unknown callee", {**paired, CALLEE: paired[CALLEE] + b"\n"}),
+            ("missing callee", {path: raw for path, raw in paired.items() if path != CALLEE}),
+        ):
+            with self.subTest(label=label), self.assertRaises(core.EligibilityError):
+                reverse_paired_checkout(changed, C)
+        with self.assertRaisesRegex(admission.AdmissionError, "exactly the interface-1 keys"):
+            reverse_paired_checkout({**paired, admission.MANIFEST_PATH: b"{}"}, C)
 
     def test_path_only_catalog_refuses_crossed_policy_pin_callee_and_mode(self) -> None:
         current, path_only, paired = focused_enrollment_catalogs(C, C, "9" * 40)
@@ -1263,6 +1306,23 @@ class AdmissionFixtureTests(unittest.TestCase):
                 ):
                     subject.workflow_catalog(api, B, B, C)
                 row["mode"] = "100644"
+
+    def test_catalog_refuses_both_crossed_caller_policy_pairs_and_unreviewed_callers(self) -> None:
+        _, path_only, paired = focused_enrollment_catalogs(C, C, C)
+        for graph, other in ((path_only, paired), (paired, path_only)):
+            for path, replacement in (
+                (subject.POLICY, other[subject.POLICY]),
+                (subject.CALLER, other[subject.CALLER]),
+                (subject.CALLER, graph[subject.CALLER] + b"\n"),
+            ):
+                with (
+                    self.subTest(caller=fixture_identity(graph, C)[1], path=path),
+                    self.assertRaisesRegex(
+                        core.EligibilityError,
+                        "no exact reviewed identity|requires the exact paired",
+                    ),
+                ):
+                    path_only_checkout({**graph, path: replacement}, C)
 
     def test_checkout_caller_matches_its_actual_manifest(self) -> None:
         source = checkout_files()

@@ -21,6 +21,17 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from validation_test_contracts import (
+    FOCUSED_JOBS,
+    FOCUSED_PROFILES,
+    FULL_JOBS,
+    aggregate_dependencies,
+    expected_command,
+    job_dependencies,
+    paired_graph,
+    step_command,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "automation/src"))
 
@@ -254,6 +265,7 @@ class ConsumerContracts(unittest.TestCase):
 
     def test_image_caller_preserves_trusted_plan_and_held_updater(self) -> None:
         policy = json.loads((ROOT / "scripts/shared-validation-policy.json").read_text())
+        paired = paired_graph(ROOT, PIN)
         prior = json.loads(
             (
                 ROOT / "automation/tests/fixtures/devcontainer_seed/boxferry-policy.json.txt"
@@ -261,7 +273,12 @@ class ConsumerContracts(unittest.TestCase):
         )
         expected = copy.deepcopy(prior)
         expected["jobs"].append("devcontainer-validation")
+        if paired:
+            for profile in FOCUSED_PROFILES:
+                expected["profile_jobs"][profile] = list(FOCUSED_JOBS)
+                expected["local_commands"][profile] = [["bash", "scripts/check-all.sh", "--check"]]
         self.assertEqual(policy, expected)
+        self.assertEqual(tuple(policy["jobs"]), FULL_JOBS)
         image = job("devcontainer-validation")
         self.assertIn("    needs: validation-plan\n", image)
         self.assertIn(
@@ -292,12 +309,11 @@ class ConsumerContracts(unittest.TestCase):
         )
         aggregate = job("pr-gate")
         self.assertIn("    if: always()\n", aggregate)
-        self.assertIn("python -m boxferry_ci gate --devcontainer-validation", aggregate)
-        needs = aggregate.split("    needs:\n", 1)[1].split("    runs-on:", 1)[0]
         self.assertEqual(
-            re.findall(r"^        ([a-z-]+),$", needs, re.MULTILINE),
-            ["validation-plan", *policy["jobs"]],
+            step_command(aggregate.split("      - name: Require every selected job", 1)[1]),
+            expected_command("gate", paired),
         )
+        self.assertEqual(job_dependencies(aggregate), aggregate_dependencies(paired))
         self.assertNotIn("shared-devcontainer-updates.yml@", workflow())
 
     def test_rust_callers_require_explicit_trusted_tasks(self) -> None:

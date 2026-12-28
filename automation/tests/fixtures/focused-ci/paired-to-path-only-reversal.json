@@ -1,0 +1,56 @@
+{
+  ".github/workflows/ci.yml": [
+    [37, 38, ""],
+    [175, 226, ""],
+    [228, 230, ""],
+    [353, 356, ""],
+    [359, 360, ""],
+    [361, 362, ""],
+    [
+      368,
+      370,
+      "          uv run --locked --project _automation/automation python -m boxferry_ci plan \\\n              --repository-root \"${GITHUB_WORKSPACE}\" --config .validation-base/scripts/shared-validation-policy.json \\\n"
+    ],
+    [
+      429,
+      431,
+      "    needs: validation-plan\n    if: needs.validation-plan.outputs.select_documentation == 'true'\n"
+    ],
+    [433, 437, ""],
+    [438, 439, "      - &checkout\n        name: Check out repository\n"],
+    [441, 443, ""],
+    [454, 480, ""],
+    [481, 482, ""],
+    [488, 489, ""],
+    [493, 494, ""],
+    [497, 498, ""],
+    [502, 503, ""],
+    [505, 506, ""],
+    [508, 509, ""],
+    [511, 512, ""],
+    [514, 515, ""],
+    [517, 518, ""],
+    [520, 521, ""],
+    [523, 524, ""],
+    [526, 527, ""],
+    [
+      529,
+      530,
+      "        if: contains(fromJSON(needs.validation-plan.outputs.plan).profiles, 'executable-docs')\n"
+    ],
+    [532, 533, ""],
+    [572, 576, "      - *checkout\n"],
+    [721, 722, ""],
+    [767, 770, ""],
+    [772, 773, ""],
+    [
+      782,
+      784,
+      "          uv run --locked --project _automation/automation python -m boxferry_ci gate --devcontainer-validation \\\n              --repository-root \"${GITHUB_WORKSPACE}\" --config .validation-base/scripts/shared-validation-policy.json \\\n"
+    ]
+  ],
+  "scripts/shared-validation-policy.json": [
+    [22, 24, ""],
+    [49, 51, ""]
+  ]
+}
