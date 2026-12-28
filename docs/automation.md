@@ -65,6 +65,12 @@ incomplete drainage or exceeded budgets fail validation.
 Diagnostics contain validated identities, stages and counts; unknowns are `null`.
 Four bounded records exclude raw API, environment and credential values and confer no authority.
 
+After the listener writes its archive, the optional preactivation bypass visibility observation
+can make up to eight reads in a ten-second window. The listener sets the request limit and
+deadline to reserve 32 requests and 40 seconds of service capacity. Each socket timeout is capped
+at ten seconds or the time remaining, whichever is shorter. The listener also checks the window
+deadline when a reply returns and discards replies received at or after it.
+
 The [dependency CI runbook](development/dependency-ci-diagnostics.md) covers holds,
 receipt timeouts, stale CI, suspended recovery and independent required jobs.
 
