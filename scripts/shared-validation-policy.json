@@ -20,6 +20,8 @@
     "devcontainer-validation"
   ],
   "profile_jobs": {
+    "root-gitignore": ["documentation", "lockfile-release-age"],
+    "agent-guidance": ["documentation", "lockfile-release-age"],
     "prose": ["automation", "documentation", "lockfile-release-age"],
     "executable-docs": ["automation", "documentation", "lockfile-release-age"],
     "rust-source": [
@@ -45,6 +47,8 @@
   "executable_documentation_paths": ["docs/public/reference/diagnostics/rules.json"],
   "documentation_examples_manifest": "docs/documentation-examples.toml",
   "local_commands": {
+    "root-gitignore": [["bash", "scripts/check-all.sh", "--check"]],
+    "agent-guidance": [["bash", "scripts/check-all.sh", "--check"]],
     "prose": [
       ["bash", "scripts/check-files.sh", "--check"],
       ["lychee", "--config", "lychee.toml", "--root-dir", ".", "--offline", "./**/*.md"]
