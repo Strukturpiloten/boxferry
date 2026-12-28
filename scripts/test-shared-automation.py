@@ -1424,6 +1424,88 @@ class ReleaseConsumerContracts(unittest.TestCase):
             self.assertNotIn(forbidden, self.release)
 
 
+# The reviewed installed and paired callers share these seven owners.
+# The fingerprints cover pin-normalized reference lines and their locations.
+# Counts are (custom.regex, github-actions), independent of native extraction.
+NATIVE_SOURCE_OWNERS = {
+    ".github/automation.json": (
+        (1, 0),
+        "07a5a79640bd895772fb6d277481626983915ac82f3ad99bbdfd1b38be43b3be",
+    ),
+    ".github/renovate.json": (
+        (2, 0),
+        "c1b020e7d097caa302065ef98ff0827f8687cf6a5abadb77dd8cbee82211837f",
+    ),
+    ".github/workflows/dependency-eligibility.yml": (
+        (1, 1),
+        "7f09d062dc3563a4b061f3631d725a310573ca78cf08c9744789985583c70f69",
+    ),
+    PREPARATION_PATH: (
+        (1, 0),
+        "ad8a587ac7c282a6eca1a2b5b58e5abf5777c7c171e7760211363f7ee9c6b0af",
+    ),
+    ".github/workflows/devcontainer-feature-qualification.yml": (
+        (1, 1),
+        "d681b3982498ba0f8336a9e5ba4131f05b8ea1c86b8f7bb06b2bd8cea7190e63",
+    ),
+    ".github/workflows/release-plz.yml": (
+        (1, 1),
+        "d0c4e5146c6eeac99adf2d509bc67c847920884b6e720c03cd2a5ca76b236216",
+    ),
+    ".github/workflows/release.yml": (
+        (9, 2),
+        "a4bdf49be5115155603464fe5cc1c6fc52d0c3d04820780e828349993f5ae2b8",
+    ),
+}
+NATIVE_SOURCE_DECLARATION = re.compile(
+    rb"^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?Strukturpiloten/boxferry/\.github/workflows/"
+    rb"|^[ \t]*(?:automation_sha|automation-sha|AUTOMATION_SHA|PREFIX_IMPLEMENTATION):"
+    rb"[ \t]*['\"]?[a-f0-9]{40}"
+    rb"|^[ \t]*# renovate: datasource=github-digest depName=Strukturpiloten/boxferry "
+    rb"currentValue=automation-v1[ \t]*$"
+    rb'|^[ \t]*"(?:revision"[ \t]*:[ \t]*"[a-f0-9]{40}"'
+    rb"|github>Strukturpiloten/boxferry//renovate-presets/)",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def native_source_reference_layout(content: bytes, pin: bytes) -> bytes:
+    declarations = []
+    job = b""
+    for number, line in enumerate(content.splitlines(keepends=True), 1):
+        if re.fullmatch(rb"  [\w-]+:\s*", line):
+            job = line.rstrip()
+        if pin in line or NATIVE_SOURCE_DECLARATION.search(line):
+            normalized = line.replace(pin, b"<reviewed-automation-sha>")
+            declarations.append(str(number).encode() + b" " + job + b" " + normalized)
+    return b"".join(declarations)
+
+
+def native_source_inventory(root: Path, pin: str) -> tuple[dict[str, tuple[int, int]], int]:
+    paired = paired_graph(root, pin)
+    pin_bytes = pin.encode()
+    owners = {name: counts for name, (counts, _) in NATIVE_SOURCE_OWNERS.items()}
+    # paired_graph binds the exact normalized caller, callee and policy before
+    # selecting a caller inventory.
+    owners[".github/workflows/ci.yml"] = (19, 10) if paired else (15, 7)
+    for name, (_, expected) in NATIVE_SOURCE_OWNERS.items():
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise AssertionError(f"Missing regular native source owner: {name}")
+        layout = native_source_reference_layout(path.read_bytes(), pin_bytes)
+        if hashlib.sha256(layout).hexdigest() != expected:
+            raise AssertionError(f"Unreviewed native source reference layout: {name}")
+
+    for path in (root / ".github/workflows").iterdir():
+        name = path.relative_to(root).as_posix()
+        if path.suffix not in {".yml", ".yaml"} or name in owners:
+            continue
+        content = path.read_bytes()
+        if pin_bytes in content or NATIVE_SOURCE_DECLARATION.search(content):
+            raise AssertionError(f"Unexpected native source owner: {name}")
+    return owners, 50 if paired else 43
+
+
 class NativeRenovateContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1649,7 +1731,13 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
         return runtime.resolve()
 
     def run_native_fixture(
-        self, runtime: Path, *, script: str = "", inline: str = "", fault: str = ""
+        self,
+        runtime: Path,
+        *,
+        script: str = "",
+        inline: str = "",
+        fault: str = "",
+        scan_candidate: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         files = (
             ".github/automation.json",
@@ -1745,6 +1833,21 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
                 "RENOVATE_BASE_DIR": directory,
                 "RENOVATE_CACHE_DIR": str(scratch / "cache"),
             }
+            if scan_candidate:
+                # Include added files alongside the index. Ignore local build
+                # output and leave the candidate checkout outside Renovate's localDir.
+                listed = subprocess.check_output(
+                    ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                    cwd=ROOT,
+                    env=environment,
+                    timeout=30,
+                )
+                candidate_files = sorted(
+                    {os.fsdecode(name) for name in listed.split(b"\0") if name}
+                )
+                (scratch / ".native-candidate.json").write_text(
+                    json.dumps({"root": str(ROOT), "files": candidate_files})
+                )
             if script == "scripts/test-shared-automation-policy.cjs":
                 command = [
                     str(runtime / "node"),
@@ -1798,7 +1901,10 @@ print(json.dumps(dict(automation_sha=pin, aggregate_cases=len(changes),
     def run_native_source_replacement(
         self, runtime: Path, fault: str = ""
     ) -> subprocess.CompletedProcess[str]:
-        source = r"""
+        owners, total = native_source_inventory(ROOT, PIN)
+        source = (
+            f"const inventory = {json.dumps(owners)}, total = {total};"
+            + r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1823,20 +1929,9 @@ try {
     GIT_CONFIG_COUNT:'0', GIT_OPTIONAL_LOCKS:'0',
     GIT_NO_REPLACE_OBJECTS:'1', GIT_NO_LAZY_FETCH:'1'
   });
-  const preparation = '.github/workflows/dependency-retry-prepare.yml';
-  const registered = fs.existsSync(sourceRoot+'/'+preparation);
-  for (const file of [
-    '.github/automation.json','.github/renovate.json','.github/workflows/ci.yml',
-    '.github/workflows/dependency-eligibility.yml',
-    '.github/workflows/devcontainer-feature-qualification.yml',
-    '.github/workflows/devcontainer-source-report-diagnostics.yml',
-    '.github/workflows/release-plz.yml','.github/workflows/release.yml','renovate-presets/common.json',
-    ...(registered ? [preparation] : [])
-  ]) {
-    assert.equal(fs.lstatSync(sourceRoot+'/'+file).isSymbolicLink(),false,file);
-    fs.mkdirSync(path.dirname(scratch+'/'+file),{recursive:true});
-    fs.copyFileSync(sourceRoot+'/'+file,scratch+'/'+file);
-  }
+  const diagnostics = '.github/workflows/devcontainer-source-report-diagnostics.yml';
+  const expected = new Map(Object.entries(inventory));
+  expected.set(diagnostics,[0,0]);
   require(runtime+'/dist/config/global.js').GlobalConfig.set({
     localDir:scratch,baseDir:scratch,cacheDir:scratch+'/cache',presetCachePersistence:false
   });
@@ -1845,9 +1940,9 @@ try {
   const actions = require(runtime + '/dist/modules/manager/github-actions/extract.js');
   const {doAutoReplace} =
     require(runtime + '/dist/workers/repository/update/branch/auto-replace.js');
-  const common = JSON.parse(fs.readFileSync(scratch + '/renovate-presets/common.json','utf8'));
-  const local = JSON.parse(fs.readFileSync(scratch + '/.github/renovate.json','utf8'));
-  const pin = JSON.parse(fs.readFileSync(scratch + '/.github/automation.json','utf8')).revision;
+  const common = JSON.parse(fs.readFileSync(sourceRoot + '/renovate-presets/common.json','utf8'));
+  const local = JSON.parse(fs.readFileSync(sourceRoot + '/.github/renovate.json','utf8'));
+  const pin = JSON.parse(fs.readFileSync(sourceRoot + '/.github/automation.json','utf8')).revision;
   const cache = require(runtime+'/dist/util/cache/memory/index.js');
   cache.init();
   for (const name of ['common','rust']) {
@@ -1858,6 +1953,69 @@ try {
   }
   const {config} = await require(runtime+'/dist/config/presets/index.js')
     .resolveConfigPresets(local);
+  const {getConfig} = require(runtime+'/dist/config/defaults.js');
+  const {getManagerConfig,mergeChildConfig} = require(runtime+'/dist/config/index.js');
+  const {getMatchingFiles} = require(runtime+'/dist/workers/repository/extract/file-match.js');
+  const effectiveConfig = mergeChildConfig(getConfig(),config);
+  const regexConfig = getManagerConfig(effectiveConfig,'regex');
+  const actionsConfig = getManagerConfig(effectiveConfig,'github-actions');
+  const candidate = JSON.parse(fs.readFileSync(sourceRoot+'/.native-candidate.json','utf8'));
+  const contents = new Map();
+  function readCandidate(file) {
+    if (!contents.has(file)) {
+      const location = path.join(candidate.root,file);
+      const stat = fs.lstatSync(location,{throwIfNoEntry:false});
+      if (!stat) return undefined;
+      assert.ok(stat.isFile() && fs.realpathSync(location) === location,file+' regular input');
+      contents.set(file,fs.readFileSync(location,'utf8'));
+    }
+    return contents.get(file);
+  }
+  const ownerName = 'Strukturpiloten/boxferry';
+  const normalizedOwnerName = ownerName.toLowerCase();
+  const rowsByFile = new Map([...expected.keys()].map(file => [file,[]]));
+  const discovered = new Set();
+  function record(file, manager, definition, extracted) {
+    for (const [depIndex,dep] of (extracted?.deps || []).entries()) {
+      const owns = [dep.depName,dep.packageName].some(name =>
+        name?.toLowerCase() === normalizedOwnerName);
+      if (owns) {
+        assert.ok(Object.hasOwn(inventory,file),'Unexpected native source owner: '+file);
+        discovered.add(file);
+      }
+      if (!rowsByFile.has(file)) continue;
+      if (!owns && !(manager === 'github-actions' && dep.currentDigest === pin)) continue;
+      assert.equal(dep.depName,ownerName);
+      rowsByFile.get(file).push({manager,definition,extracted,depIndex,dep});
+    }
+  }
+  // Discover ownership in the candidate before copying the approved replacement inputs.
+  const regexManagers = effectiveConfig.customManagers
+    .filter(entry => entry.customType === 'regex');
+  for (const manager of regexManagers) {
+    const definition = mergeChildConfig(regexConfig,manager);
+    for (const file of getMatchingFiles(definition,candidate.files)) {
+      const content = readCandidate(file);
+      if (content !== undefined)
+        record(file,'regex',definition,regex.extractPackageFile(content,file,definition));
+    }
+  }
+  let diagnosticsActions;
+  for (const file of getMatchingFiles(actionsConfig,candidate.files)) {
+    const content = readCandidate(file);
+    if (content === undefined) continue;
+    const extracted = await actions.extractPackageFile(content,file,actionsConfig);
+    if (file === diagnostics) diagnosticsActions = extracted;
+    record(file,'github-actions',{},extracted);
+  }
+  assert.deepEqual([...discovered].sort(),Object.keys(inventory).sort(),
+    'exact native source owners');
+  for (const file of expected.keys()) {
+    const content = contents.get(file);
+    assert.equal(fs.readFileSync(sourceRoot+'/'+file,'utf8'),content,file+' candidate snapshot');
+    fs.mkdirSync(path.dirname(scratch+'/'+file),{recursive:true});
+    fs.writeFileSync(scratch+'/'+file,content);
+  }
   const {applyPackageRules} = require(runtime+'/dist/util/package-rules/index.js');
   const {normalizeDepNames} =
     require(runtime+'/dist/workers/repository/extract/manager-files.js');
@@ -1865,18 +2023,6 @@ try {
     .massageConfig({minimumReleaseAge:'0 days'}).minimumReleaseAge;
   const next = (pin === 'a'.repeat(40) ? 'b' : 'a').repeat(40);
   assert.notEqual(pin,next);
-  // Independent literal-declaration inventory: [custom.regex, native github-actions].
-  const expected = new Map([
-    ['.github/automation.json',[1,0]],
-    ['.github/renovate.json',[2,0]],
-    ['.github/workflows/ci.yml',[15,7]],
-    ['.github/workflows/dependency-eligibility.yml',[1,1]],
-    ['.github/workflows/devcontainer-feature-qualification.yml',[1,1]],
-    ['.github/workflows/devcontainer-source-report-diagnostics.yml',[0,0]],
-    ['.github/workflows/release-plz.yml',[1,1]],
-    ['.github/workflows/release.yml',[9,2]],
-  ]);
-  if (registered) expected.set(preparation,[1,0]);
   const postimages = {};
   const {createHash} = require('node:crypto');
   let count = 0;
@@ -1884,36 +2030,20 @@ try {
     const content = fs.readFileSync(scratch + '/' + file,'utf8');
     const slots = [...content.matchAll(new RegExp(pin,'g'))].map(match => match.index);
     assert.equal(slots.length,counts[0]+counts[1],file+' literal declaration inventory');
-    const rows = [];
-    for (const manager of [...common.customManagers,...local.customManagers]) {
-      if (!manager.managerFilePatterns.some(p => new RegExp(p.slice(1,-1)).test(file))) continue;
-      const extracted = regex.extractPackageFile(content,file,manager);
-      for (const [depIndex,dep] of (extracted?.deps || []).entries()) {
-        if (dep.depName !== 'Strukturpiloten/boxferry') continue;
-        rows.push({manager:'regex',definition:manager,extracted,depIndex,dep});
+    const rows = rowsByFile.get(file);
+    if (file === diagnostics) {
+      for (const name of ['actions/checkout','actions/upload-artifact']) {
+        const canonical = fs.readFileSync(sourceRoot+
+          '/.github/workflows/shared-devcontainer-validation.yml','utf8');
+        const digest = canonical.match(new RegExp('uses: '+name+'@([a-f0-9]{40})'))[1];
+        const matches = diagnosticsActions.deps.filter(dep => dep.depName === name);
+        assert.ok(matches.length >= 1,name+' native Renovate owner');
+        assert.ok(matches.every(dep => dep.currentDigest === digest),name+' immutable digest');
       }
-    }
-    if (file.endsWith('.yml')) {
-      const extracted = await actions.extractPackageFile(content,file,{});
-      if (file.endsWith('/devcontainer-source-report-diagnostics.yml')) {
-        for (const name of ['actions/checkout','actions/upload-artifact']) {
-          const canonical = fs.readFileSync(sourceRoot+
-            '/.github/workflows/shared-devcontainer-validation.yml','utf8');
-          const digest = canonical.match(new RegExp('uses: '+name+'@([a-f0-9]{40})'))[1];
-          const matches = extracted.deps.filter(dep => dep.depName === name);
-          assert.ok(matches.length >= 1,name+' native Renovate owner');
-          assert.ok(matches.every(dep => dep.currentDigest === digest),name+' immutable digest');
-        }
-        assert.ok(common.packageRules.some(rule =>
-          rule.matchManagers?.includes('github-actions') && rule.pinDigests === true));
-        assert.ok(common.packageRules.some(rule =>
-          rule.matchManagers?.includes('github-actions') && rule.groupName === 'GitHub Actions'));
-      }
-      for (const [depIndex,dep] of (extracted?.deps || []).entries()) {
-        if (dep.currentDigest !== pin) continue;
-        assert.equal(dep.depName,'Strukturpiloten/boxferry');
-        rows.push({manager:'github-actions',definition:{},extracted,depIndex,dep});
-      }
+      assert.ok(common.packageRules.some(rule =>
+        rule.matchManagers?.includes('github-actions') && rule.pinDigests === true));
+      assert.ok(common.packageRules.some(rule =>
+        rule.matchManagers?.includes('github-actions') && rule.groupName === 'GitHub Actions'));
     }
     assert.deepEqual(
       ['regex','github-actions'].map(manager => rows.filter(row => row.manager === manager).length),
@@ -1943,7 +2073,7 @@ try {
       owners.get(changed[0]).push(row.manager);
       const after = row.manager === 'regex'
         ? regex.extractPackageFile(updated,file,row.definition)
-        : await actions.extractPackageFile(updated,file,{});
+        : await actions.extractPackageFile(updated,file,actionsConfig);
       assert.equal(after.deps[row.depIndex].currentDigest,next);
       assert.equal(after.deps[row.depIndex].currentValue,'automation-v1');
       assert.equal(fs.readFileSync(scratch+'/'+file,'utf8'),updated);
@@ -1964,7 +2094,7 @@ try {
       file+' coherent complete source replacement');
     postimages[file] = createHash('sha256').update(coherent).digest('hex');
   }
-  assert.equal(count,registered ? 43 : 42,
+  assert.equal(count,total,
     'every operational source declaration has an exclusive tested owner');
   console.log(JSON.stringify({pin,next,count,postimages}));
 
@@ -1974,7 +2104,8 @@ try {
 }
 })().catch(error => {console.error(error);process.exitCode=1;});
 """
-        return self.run_native_fixture(runtime, inline=source, fault=fault)
+        )
+        return self.run_native_fixture(runtime, inline=source, fault=fault, scan_candidate=True)
 
     def test_native_replacement_failure_and_termination_preserve_real_inputs(
         self,
