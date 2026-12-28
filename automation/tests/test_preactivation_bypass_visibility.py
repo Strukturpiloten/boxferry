@@ -288,20 +288,30 @@ class PreactivationVisibilityTests(unittest.TestCase):
         self.assertNotIn(ruleset(REPOSITORY), self.paths)
 
     def test_late_signed_reply_cannot_spend_the_reserved_work(self) -> None:
+        # Adding ten seconds at this clock origin rounds up past the duration.
+        self.assert_signed_reply_stops(started=250.00000000000009, elapsed=11)
+
+    def test_signed_reply_at_deadline_cannot_spend_the_reserved_work(self) -> None:
+        self.assert_signed_reply_stops(started=250.0, elapsed=10)
+
+    def assert_signed_reply_stops(self, *, started: float, elapsed: int) -> None:
         original = self.open
-        deadline = self.api.deadline
-        budget = self.api.request_limit
-        sampled = core.time.monotonic()
+        sampled = started
+        self.api.deadline = deadline = started + 50
+        self.api.request_limit = budget = 40
 
         def slow(request: Request, timeout: float) -> BytesIO:
             nonlocal sampled
-            self.assertLessEqual(timeout, 10)
-            sampled += 11
+            self.assertEqual(timeout, 10)
+            self.assertEqual(self.api.request_limit, 8)
+            self.assertLessEqual(self.api.deadline, deadline - 40)
+            sampled += elapsed
             return original(request, timeout)
 
         self.open = slow
         with patch.object(core.time, "monotonic", side_effect=lambda: sampled):
             core._observe_preactivation_bypasses(self.api, self.row, READER)
+            self.assertEqual(self.api._timeout(), core.MAX_API_SOCKET_SECONDS)
         self.assertEqual(self.paths, [f"git/commits/{CALLER}"])
         self.assertEqual(self.api.requests, 1)
         self.assertEqual((self.api.request_limit, self.api.deadline), (budget, deadline))

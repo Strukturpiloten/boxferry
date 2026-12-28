@@ -1931,6 +1931,7 @@ class GitHub:
         self.requests = 0
         self.request_limit = 500
         self.deadline = time.monotonic() + 480
+        self._socket_timeout_limit = MAX_API_SOCKET_SECONDS
         self._queue_reply_deadline: float | None = None
         self._receipt_service_budget: tuple[int, float] | None = None
         self._fresh_closure: str | None = None
@@ -1970,7 +1971,7 @@ class GitHub:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise ProofDeadline("GitHub metadata request/time budget exhausted")
-        return min(MAX_API_SOCKET_SECONDS, remaining)
+        return min(self._socket_timeout_limit, remaining)
 
     def _retry_post_timeout(self, window: _RetryPostWindow) -> float:
         timeout = min(
@@ -2062,13 +2063,15 @@ class GitHub:
     def scheduled_budget(
         self, *, requests: int, seconds: int, ceiling: int, reserve_seconds: int
     ) -> Generator[None]:
-        previous = self.request_limit, self.deadline
+        previous = self.request_limit, self.deadline, self._socket_timeout_limit
         self.request_limit = min(self.request_limit, self.requests + requests, ceiling)
         self.deadline = min(time.monotonic() + seconds, self.deadline - reserve_seconds)
+        # Subtracting monotonic timestamps can round above the slice's duration.
+        self._socket_timeout_limit = min(self._socket_timeout_limit, seconds)
         try:
             yield
         finally:
-            self.request_limit, self.deadline = previous
+            self.request_limit, self.deadline, self._socket_timeout_limit = previous
 
     @contextmanager
     def scheduled_work(self) -> Generator[None]:
