@@ -2515,7 +2515,11 @@ validationWiring: (() => {
   const release=YAML.parse(fs.readFileSync(root+'/.github/workflows/release.yml','utf8'));
   return {automation:ci.jobs.automation, required:ci.jobs["pr-gate"],
     validationPlan:ci.jobs["validation-plan"],
-    events:Object.keys(ci.on), releaseUses:Object.values(release.jobs).map(job => job.uses)};
+    documentation:ci.jobs.documentation,
+    observers:Object.fromEntries(
+      Object.entries(ci.jobs).filter(([id]) => id.startsWith("focused-"))
+    ),
+    events:Object.keys(ci.on), release:release.jobs.deterministic};
 })(),
       }),
     );
@@ -2893,26 +2897,40 @@ validationWiring: (() => {
         return observed
 
     @staticmethod
-    def _shared_route_command(command: str) -> str:
+    def _shared_route_command(command: str, paired: bool) -> str:
         mode = "plan" if command == "plan" else "gate --devcontainer-validation"
+        python = "uv run --locked --project _automation/automation python"
+        config = ".validation-base/scripts/shared-validation-policy.json"
+        if paired:
+            python = "./.venv/bin/python -I"
+            config = '"${GITHUB_WORKSPACE}/' + config + '"'
+            mode += (
+                ' --focused-observation "${FOCUSED_OBSERVATION}"'
+                if command == "plan"
+                else " --require-focused-observation"
+            )
         suffix = (
             '--github-output "${GITHUB_OUTPUT}"'
             if command == "plan"
             else ('--plan-json "${PLAN_JSON}" --needs-json "${NEEDS_JSON}"')
         )
         return (
-            "set -euo pipefail\nuv run --locked --project _automation/automation "
-            f"python -m boxferry_ci {mode} "
+            f"set -euo pipefail\n{python} -m boxferry_ci {mode} "
             '--repository-root "${GITHUB_WORKSPACE}" '
-            "--config .validation-base/scripts/shared-validation-policy.json "
+            f"--config {config} "
             '--event "${EVENT_NAME}" --base-sha "${BASE_SHA}" --head-sha "${HEAD_SHA}" '
             '--tested-sha "${GITHUB_SHA}" --policy-sha "${BASE_SHA}" '
             f'--automation-sha "${{AUTOMATION_SHA}}" {suffix}'
         )
 
-    def _assert_trusted_shared_node_route(self, wiring: dict[str, Any]) -> None:
-        from boxferry_ci.policy import load_policy
+    def _required_step(self, job: dict[str, Any], name: str) -> dict[str, Any]:
+        matches = [step for step in job["steps"] if step.get("name") == name]
+        self.assertEqual(len(matches), 1, name)
+        return matches[0]
 
+    def _assert_trusted_shared_node_route(
+        self, wiring: dict[str, Any], paired: bool, jobs: list[str], supplier: str
+    ) -> None:
         automation = wiring["automation"]
         self.assertEqual(
             automation.get("if"), "needs.validation-plan.outputs.select_automation == 'true'"
@@ -2922,21 +2940,86 @@ validationWiring: (() => {
             [dependencies] if isinstance(dependencies, str) else dependencies, ["validation-plan"]
         )
         planner = wiring["validationPlan"]
-        self.assertNotIn("if", planner)
+        required = wiring["required"]
+        self.assertEqual(required["if"], "always()")
+        self.assertEqual(
+            required["needs"],
+            [*(["focused-gate-origin"] if paired else []), "validation-plan", *jobs],
+        )
+        observers = wiring["observers"]
+        documentation = wiring["documentation"]
+        selector = "needs.validation-plan.outputs.select_documentation == 'true'"
+        if paired:
+            self.assertEqual(planner["if"], "always()")
+            self.assertEqual(planner["needs"], "focused-plan-origin")
+            main = "(github.event_name == 'push' && github.ref == 'refs/heads/main')"
+            profile = "fromJSON(needs.validation-plan.outputs.plan || '{}').profile"
+            selected = f"{main} || {profile} == 'root-gitignore' || {profile} == 'agent-guidance'"
+            self.assertEqual(
+                set(observers), {f"focused-{op}-origin" for op in ("plan", "check", "gate")}
+            )
+            for operation, condition in (
+                (
+                    "plan",
+                    f"{main} || github.event_name == 'pull_request' "
+                    "|| github.event_name == 'merge_group'",
+                ),
+                ("check", selected),
+                ("gate", f"always() && ({selected})"),
+            ):
+                observer = observers[f"focused-{operation}-origin"]
+                self.assertEqual(observer["if"], condition)
+                self.assertEqual(
+                    observer.get("needs"),
+                    {
+                        "plan": None,
+                        "check": "validation-plan",
+                        "gate": ["validation-plan", *jobs],
+                    }[operation],
+                )
+                self.assertEqual(
+                    observer["uses"],
+                    f"Strukturpiloten/boxferry/.github/workflows/shared-focused-validation.yml@{supplier}",
+                )
+                self.assertEqual(
+                    observer["with"], {"operation": operation, "automation_sha": supplier}
+                )
+                self.assertEqual(observer["permissions"], {"contents": "read"})
+            self.assertEqual(documentation["needs"], ["validation-plan", "focused-check-origin"])
+            self.assertEqual(
+                documentation["if"],
+                f"always() && needs.validation-plan.result == 'success' && {selector}",
+            )
+            focused = self._required_step(documentation, "Check the proven focused change")
+            self.assertEqual(focused["if"], "env.FOCUSED_PROFILE != ''")
+            self.assertIs(focused.get("continue-on-error", False), False)
+            self.assertEqual(
+                focused["env"]["FOCUSED_OBSERVATION"], "${{ toJSON(needs.focused-check-origin) }}"
+            )
+        else:
+            self.assertNotIn("if", planner)
+            self.assertNotIn("needs", planner)
+            self.assertEqual(observers, {})
+            self.assertEqual(documentation["needs"], "validation-plan")
+            self.assertEqual(documentation["if"], selector)
         self.assertIs(planner.get("continue-on-error", False), False)
         self.assertEqual(
             planner["outputs"]["select_automation"], "${{ steps.plan.outputs.select_automation }}"
         )
         self.assertEqual(planner["outputs"]["plan"], "${{ steps.plan.outputs.plan }}")
-        policy = load_policy(ROOT / "scripts/shared-validation-policy.json")
-        self.assertEqual(set(wiring["required"]["needs"]), {"validation-plan", *policy.jobs})
         base_ref = (
             "${{ github.event.pull_request.base.sha || "
             "github.event.merge_group.base_sha || github.sha }}"
         )
         head_ref = "${{ github.event.pull_request.head.sha || github.sha }}"
-        bound_automation = []
-        for command, job in (("plan", planner), ("gate", wiring["required"])):
+        for command, job, name in (
+            ("plan", planner, "Select validation from trusted policy"),
+            (
+                "gate",
+                required,
+                "Require every selected job to succeed and every skip to be planned",
+            ),
+        ):
             self.assertIs(job.get("continue-on-error", False), False)
             checkout = [
                 step
@@ -2950,38 +3033,36 @@ validationWiring: (() => {
             self.assertEqual(by_path["."]["with"]["fetch-depth"], 0)
             shared = by_path["_automation"]["with"]
             self.assertEqual(shared["repository"], "Strukturpiloten/boxferry")
-            self.assertRegex(shared["ref"], r"^[a-f0-9]{40}$")
-            bound_automation.append(shared["ref"])
+            self.assertEqual(shared["ref"], supplier)
             self.assertEqual(by_path[".validation-base"]["with"]["ref"], base_ref)
+            self.assertNotIn("repository", by_path[".validation-base"]["with"])
             self.assertTrue(
                 all(step["with"].get("persist-credentials") is False for step in checkout)
             )
-            self.assertEqual(
-                sum(
-                    step.get("uses") == "./_automation/.github/actions/shared-python"
-                    for step in job["steps"]
-                ),
-                1,
-            )
-            calls = [
-                step
-                for step in job["steps"]
-                if f"python -m boxferry_ci {command}" in step.get("run", "")
-            ]
-            self.assertEqual(len(calls), 1)
-            call = calls[0]
+            setup = self._required_step(job, "Install locked shared Python tools")
+            self.assertEqual(setup["uses"], "./_automation/.github/actions/shared-python")
+            call = self._required_step(job, name)
             self.assertEqual(call.get("shell"), "bash")
-            for step in [
-                *checkout,
-                call,
-                *[
-                    step
-                    for step in job["steps"]
-                    if step.get("uses") == "./_automation/.github/actions/shared-python"
-                ],
-            ]:
+            self.assertGreater(
+                job["steps"].index(setup), max(job["steps"].index(step) for step in checkout)
+            )
+            self.assertGreater(job["steps"].index(call), job["steps"].index(setup))
+            for step in [*checkout, setup, call]:
                 self.assertNotIn("if", step)
                 self.assertIs(step.get("continue-on-error", False), False)
+            if paired:
+                self.assertEqual(
+                    setup["env"],
+                    {
+                        "UV_NO_CONFIG": "true",
+                        "UV_PROJECT_ENVIRONMENT": (
+                            "${{ github.workspace }}/_automation/automation/.venv"
+                        ),
+                    },
+                )
+                self.assertEqual(call["working-directory"], "_automation/automation")
+            else:
+                self.assertNotIn("working-directory", call)
             env = call["env"]
             self.assertEqual(env["EVENT_NAME"], "${{ github.event_name }}")
             self.assertEqual(env["BASE_SHA"], base_ref)
@@ -2989,85 +3070,21 @@ validationWiring: (() => {
             self.assertEqual(env["AUTOMATION_SHA"], shared["ref"])
             self.assertTrue(call["run"].startswith("set -euo pipefail\n"))
             normalized = " ".join(call["run"].replace("\\\n", " ").split())
-            self.assertEqual(normalized, " ".join(self._shared_route_command(command).split()))
+            self.assertEqual(
+                normalized, " ".join(self._shared_route_command(command, paired).split())
+            )
             self.assertEqual("--devcontainer-validation" in normalized, command == "gate")
             if command == "plan":
                 self.assertEqual(call["id"], "plan")
+                if paired:
+                    self.assertEqual(
+                        env["FOCUSED_OBSERVATION"], "${{ toJSON(needs.focused-plan-origin) }}"
+                    )
+                else:
+                    self.assertNotIn("FOCUSED_OBSERVATION", env)
             else:
                 self.assertEqual(env["PLAN_JSON"], "${{ needs.validation-plan.outputs.plan }}")
                 self.assertEqual(env["NEEDS_JSON"], "${{ toJSON(needs) }}")
-        self.assertEqual(bound_automation[0], bound_automation[1])
-
-    def _controlled_conditional_wiring(self, original: dict[str, Any]) -> dict[str, Any]:
-        """Authored contract fixture: candidate T differs from immutable planner/gate A."""
-        fixture = copy.deepcopy(original)
-        fixture["automation"]["needs"] = "validation-plan"
-        fixture["automation"]["if"] = "needs.validation-plan.outputs.select_automation == 'true'"
-        pin = next(
-            step["uses"]
-            for step in original["automation"]["steps"]
-            if step.get("uses", "").startswith("actions/checkout@")
-        )
-        base = (
-            "${{ github.event.pull_request.base.sha || "
-            "github.event.merge_group.base_sha || github.sha }}"
-        )
-        automation_sha = "e" * 40  # Explicit synthetic identity, not an admitted pin.
-
-        def job(command: str) -> dict[str, Any]:
-            env = {
-                "EVENT_NAME": "${{ github.event_name }}",
-                "BASE_SHA": base,
-                "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
-                "AUTOMATION_SHA": automation_sha,
-            }
-            if command == "gate":
-                env.update(
-                    PLAN_JSON="${{ needs.validation-plan.outputs.plan }}",
-                    NEEDS_JSON="${{ toJSON(needs) }}",
-                )
-            call = {"shell": "bash", "env": env, "run": self._shared_route_command(command)}
-            if command == "plan":
-                call["id"] = "plan"
-            return {
-                "steps": [
-                    {
-                        "uses": pin,
-                        "with": {
-                            "ref": "${{ github.sha }}",
-                            "fetch-depth": 0,
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "uses": pin,
-                        "with": {
-                            "repository": "Strukturpiloten/boxferry",
-                            "ref": automation_sha,
-                            "path": "_automation",
-                            "persist-credentials": False,
-                        },
-                    },
-                    {
-                        "uses": pin,
-                        "with": {
-                            "ref": base,
-                            "path": ".validation-base",
-                            "persist-credentials": False,
-                        },
-                    },
-                    {"uses": "./_automation/.github/actions/shared-python"},
-                    call,
-                ]
-            }
-
-        fixture["validationPlan"] = job("plan")
-        fixture["validationPlan"]["outputs"] = {
-            "plan": "${{ steps.plan.outputs.plan }}",
-            "select_automation": "${{ steps.plan.outputs.select_automation }}",
-        }
-        fixture["required"]["steps"] = job("gate")["steps"]
-        return fixture
 
     def test_native_node_ownership_validation_cannot_be_skipped(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -3077,6 +3094,12 @@ validationWiring: (() => {
         selector = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(selector)
         policy = selector.policy_at(ROOT)
+        route_policy = json.loads((ROOT / "scripts/shared-validation-policy.json").read_text())
+        paired = "root-gitignore" in route_policy["profile_jobs"]
+        manifest = json.loads((ROOT / ".github/automation.json").read_text())
+        self.assertEqual(manifest["repository"], "Strukturpiloten/boxferry")
+        supplier = manifest["revision"]
+        self.assertRegex(supplier, r"^[a-f0-9]{40}$")
         wiring = self._native_report()["validationWiring"]
         local = (ROOT / "scripts/check-all.sh").read_text()
         suite = unittest.TestLoader().discover(
@@ -3105,9 +3128,7 @@ validationWiring: (() => {
 
         def check(current: dict[str, Any], local_gate: str, names: set[str]) -> None:
             automation = current["automation"]
-            conditional = "if" in automation
-            if conditional:
-                self._assert_trusted_shared_node_route(current)
+            self._assert_trusted_shared_node_route(current, paired, route_policy["jobs"], supplier)
             self.assertIs(automation.get("continue-on-error", False), False)
             steps = automation["steps"]
             candidate = [
@@ -3121,19 +3142,43 @@ validationWiring: (() => {
             self.assertIs(candidate[0]["with"].get("persist-credentials"), False)
             self.assertNotIn("if", candidate[0])
             self.assertIs(candidate[0].get("continue-on-error", False), False)
-            runs = [step.get("run", "") for step in steps]
-            provision = next(
-                i for i, run in enumerate(runs) if "boxferry_ci.renovate_runtime" in run
+            node = self._required_step(automation, "Validate candidate shared Node composite")
+            provision = self._required_step(
+                automation, "Prepare the integrity-pinned native Renovate test runtime"
             )
-            discover = next(i for i, run in enumerate(runs) if "boxferry_ci.test_reporting" in run)
-            self.assertLess(provision, discover)
-            for index in (provision, discover):
-                self.assertNotIn("if", steps[index])
-                self.assertIs(steps[index].get("continue-on-error", False), False)
-            self.assertIn("--start-directory _automation/automation/tests", runs[discover])
-            self.assertIn("BOXFERRY_RENOVATE_PACKAGE", steps[discover]["env"])
+            discover = self._required_step(automation, "Test shared automation failure contracts")
+            self.assertEqual(node["uses"], "./_automation/.github/actions/shared-node")
+            self.assertEqual(node["with"], {"automation-sha": "${{ github.sha }}", "cache": ""})
+            selected = [steps.index(step) for step in (*candidate, node, provision, discover)]
+            self.assertEqual(selected, sorted(selected))
+            for step in (node, provision, discover):
+                self.assertNotIn("if", step)
+                self.assertIs(step.get("continue-on-error", False), False)
+            hosted_python = "uv run --locked --project _automation/automation python -m "
+            self.assertEqual(
+                " ".join(provision["run"].split()),
+                hosted_python + "boxferry_ci.renovate_runtime --engine docker "
+                "--pin _automation/automation/renovate-runtime.json "
+                "--destination _automation/target/tools/renovate",
+            )
+            self.assertEqual(
+                " ".join(discover["run"].split()),
+                hosted_python + "boxferry_ci.test_reporting --repository-root _automation "
+                "--start-directory _automation/automation/tests",
+            )
+            self.assertEqual(
+                discover["env"]["BOXFERRY_RENOVATE_PACKAGE"],
+                "${{ github.workspace }}/_automation/target/tools/renovate",
+            )
             self.assertIn(
-                "boxferry_ci.test_reporting --repository-root . --start-directory automation/tests",
+                'run_step "Prepare the integrity-pinned native Renovate test runtime" \\\n'
+                "  uv run --locked --project automation python -m boxferry_ci.renovate_runtime \\\n"
+                "  --engine podman --pin automation/renovate-runtime.json "
+                "--destination target/tools/renovate\n"
+                'export BOXFERRY_RENOVATE_PACKAGE="${repository_root}/target/tools/renovate"\n'
+                'run_step "Test shared automation contracts" \\\n'
+                "  uv run --locked --project automation python -m boxferry_ci.test_reporting "
+                "--repository-root . --start-directory automation/tests\n",
                 local_gate,
             )
             self.assertIn(
@@ -3147,7 +3192,8 @@ validationWiring: (() => {
             self.assertTrue(
                 {"push", "workflow_dispatch", "workflow_call"}.issubset(current["events"])
             )
-            self.assertIn("./.github/workflows/ci.yml", current["releaseUses"])
+            self.assertEqual(current["release"]["uses"], "./.github/workflows/ci.yml")
+            self.assertEqual(current["release"]["with"]["api_purpose"], "published")
             for path in (
                 ".github/workflows/ci.yml",
                 ".github/workflows/shared-devcontainer-updates.yml",
@@ -3191,156 +3237,140 @@ validationWiring: (() => {
                 ),
             ):
                 self.assertEqual(selector.make_plan(local_args, policy)["profile"], "full")
-            aggregate = current["required"]
-            self.assertIn("automation", aggregate["needs"])
-            self.assertEqual(aggregate["if"], "always()")
-            if conditional:
-                return
-            run = next(
-                step["run"]
-                for step in aggregate["steps"]
-                if "BINARY_NEEDS_PY" in step.get("run", "")
-            )
-            payload = textwrap.dedent(
-                run.split("<<'BINARY_NEEDS_PY'\n", 1)[1].split("\nBINARY_NEEDS_PY", 1)[0]
-            )
-            for result in ("success", "skipped", "failure", "cancelled", "missing"):
-                needs = {job: {"result": "success"} for job in aggregate["needs"]}
-                if result == "missing":
-                    del needs["automation"]
-                else:
-                    needs["automation"]["result"] = result
-                completed = subprocess.run(
-                    [sys.executable, "-c", payload],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    env={**os.environ, "NEEDS_JSON": json.dumps(needs)},
-                )
-                self.assertEqual(completed.returncode == 0, result == "success", result)
 
         check(wiring, local, discovered)
-        controlled = self._controlled_conditional_wiring(wiring)
-        check(controlled, local, discovered)
         selection_evidence = self._trusted_shared_selection_cases()
-        selection_evidence["supported_routes"] = [
-            "current adopted trusted shared schema-3",
-            "authored exact trusted shared schema-3",
-        ]
-        for mutation in (
-            "missing dependency",
-            "wrong selector",
-            "wrong output",
-            "candidate policy",
-            "wrong A",
-            "wrong candidate",
-            "wrong policy argument",
-            "wrong policy identity",
-            "wrong plan binding",
-            "missing image gate",
-            "wrong candidate package",
-            "plan step condition",
-            "plan step continue-on-error",
-            "gate step condition",
-            "gate step continue-on-error",
-            "plan job continue-on-error",
-            "gate job continue-on-error",
+        selection_evidence["caller_route"] = "paired isolated" if paired else "installed locked"
+
+        plan_name = "Select validation from trusted policy"
+        gate_name = "Require every selected job to succeed and every skip to be planned"
+        for label, job_key, step_name in (
+            ("plan", "validationPlan", plan_name),
+            ("gate", "required", gate_name),
+            ("native Node", "automation", "Validate candidate shared Node composite"),
+            (
+                "native provisioning",
+                "automation",
+                "Prepare the integrity-pinned native Renovate test runtime",
+            ),
+            ("full discovery", "automation", "Test shared automation failure contracts"),
         ):
-            changed = copy.deepcopy(controlled)
-            if mutation == "missing dependency":
-                changed["automation"]["needs"] = []
-            elif mutation == "wrong selector":
-                changed["automation"]["if"] = "always()"
-            elif mutation == "wrong candidate package":
-                changed["automation"]["steps"][0]["with"]["ref"] = "main"
-            elif mutation.startswith(("plan step", "gate step", "plan job", "gate job")):
-                job = (
-                    changed["validationPlan"]
-                    if mutation.startswith("plan")
-                    else changed["required"]
+            for field, value in (("if", False), ("continue-on-error", True)):
+                with self.subTest(step=label, field=field), self.assertRaises(AssertionError):
+                    changed = copy.deepcopy(wiring)
+                    self._required_step(changed[job_key], step_name)[field] = value
+                    check(changed, local, discovered)
+                selection_evidence.setdefault("binding_refusals", []).append(
+                    f"{label} step {field}"
                 )
-                target = job if " job " in mutation else job["steps"][-1]
-                target["if" if mutation.endswith("condition") else "continue-on-error"] = (
-                    False if mutation.endswith("condition") else True
-                )
-            elif mutation == "wrong output":
-                changed["validationPlan"]["outputs"]["select_automation"] = (
-                    "${{ steps.untrusted.outputs.select_automation }}"
-                )
-            else:
-                job = (
-                    changed["validationPlan"]
-                    if mutation in {"candidate policy", "wrong A", "wrong candidate"}
-                    else changed["required"]
-                )
-                if mutation == "candidate policy":
-                    job["steps"][2]["with"]["ref"] = "${{ github.sha }}"
-                elif mutation == "wrong A":
-                    job["steps"][1]["with"]["ref"] = "f" * 40
-                elif mutation == "wrong candidate":
-                    job["steps"][0]["with"]["ref"] = "main"
-                else:
-                    call = job["steps"][-1]
-                    if mutation == "missing image gate":
-                        call["run"] = call["run"].replace(
-                            "boxferry_ci gate --devcontainer-validation ", "boxferry_ci gate "
-                        )
-                    elif mutation == "wrong plan binding":
-                        call["env"]["PLAN_JSON"] = "${{ needs.untrusted.outputs.plan }}"
-                    elif mutation == "wrong policy identity":
-                        call["run"] = call["run"].replace(
-                            '--policy-sha "${BASE_SHA}"', '--policy-sha "${GITHUB_SHA}"'
-                        )
-                    else:
-                        call["run"] = call["run"].replace(
-                            ".validation-base/scripts/shared-validation-policy.json",
-                            "scripts/shared-validation-policy.json",
-                        )
-            with self.subTest(trusted_route_mutation=mutation), self.assertRaises(AssertionError):
+
+        for label, job_key, field, value in (
+            ("missing dependency", "automation", "needs", []),
+            ("wrong selector", "automation", "if", "always()"),
+            ("automation failure masked", "automation", "continue-on-error", True),
+            ("planner skipped", "validationPlan", "if", False),
+            ("planner failure masked", "validationPlan", "continue-on-error", True),
+            ("gate failure masked", "required", "continue-on-error", True),
+            (
+                "unordered aggregate",
+                "required",
+                "needs",
+                list(reversed(wiring["required"]["needs"])),
+            ),
+            ("unconditioned documentation", "documentation", "if", "always()"),
+        ):
+            with self.subTest(route_mutation=label), self.assertRaises(AssertionError):
+                changed = copy.deepcopy(wiring)
+                changed[job_key][field] = value
                 check(changed, local, discovered)
-            selection_evidence.setdefault("binding_refusals", []).append(mutation)
+            selection_evidence.setdefault("binding_refusals", []).append(label)
+
+        for label, job_key, step_name, field, value in (
+            (
+                "wrong policy checkout",
+                "validationPlan",
+                "Check out independently trusted policy",
+                "ref",
+                "${{ github.sha }}",
+            ),
+            (
+                "wrong supplier checkout",
+                "validationPlan",
+                "Check out immutable shared automation",
+                "ref",
+                "f" * 40,
+            ),
+            (
+                "wrong tested checkout",
+                "validationPlan",
+                "Check out exact tested revision and comparison history",
+                "ref",
+                "main",
+            ),
+            (
+                "wrong candidate package",
+                "automation",
+                "Check out the exact shared package candidate",
+                "ref",
+                "main",
+            ),
+        ):
+            with self.subTest(route_mutation=label), self.assertRaises(AssertionError):
+                changed = copy.deepcopy(wiring)
+                self._required_step(changed[job_key], step_name)["with"][field] = value
+                check(changed, local, discovered)
+            selection_evidence.setdefault("binding_refusals", []).append(label)
+
+        for field in (
+            "PLAN_JSON",
+            "NEEDS_JSON",
+            "EVENT_NAME",
+            "BASE_SHA",
+            "HEAD_SHA",
+            "AUTOMATION_SHA",
+        ):
+            with self.subTest(gate_binding=field), self.assertRaises(AssertionError):
+                changed = copy.deepcopy(wiring)
+                self._required_step(changed["required"], gate_name)["env"][field] = "{}"
+                check(changed, local, discovered)
+            selection_evidence.setdefault("binding_refusals", []).append(
+                f"gate environment {field}"
+            )
+
+        for flag, original, replacement in (
+            ("image gate", "--devcontainer-validation", ""),
+            ("policy location", ".validation-base/scripts/", "scripts/"),
+            ("policy identity", '--policy-sha "${BASE_SHA}"', '--policy-sha "${GITHUB_SHA}"'),
+            ("tested identity", '--tested-sha "${GITHUB_SHA}"', '--tested-sha "${HEAD_SHA}"'),
+            *([("focused observation", "--require-focused-observation", "")] if paired else []),
+        ):
+            changed = copy.deepcopy(wiring)
+            call = self._required_step(changed["required"], gate_name)
+            self.assertIn(original, call["run"])
+            call["run"] = call["run"].replace(original, replacement)
+            with self.subTest(gate_argument=flag), self.assertRaises(AssertionError):
+                check(changed, local, discovered)
+            selection_evidence.setdefault("binding_refusals", []).append(f"gate argument {flag}")
+
+        changed = copy.deepcopy(wiring)
+        changed["validationPlan"]["outputs"]["select_automation"] = (
+            "${{ steps.untrusted.outputs.select_automation }}"
+        )
+        with self.assertRaises(AssertionError):
+            check(changed, local, discovered)
+        selection_evidence.setdefault("binding_refusals", []).append("untrusted planner output")
+
+        if paired:
+            for operation in ("plan", "check", "gate"):
+                with self.subTest(observer=operation), self.assertRaises(AssertionError):
+                    changed = copy.deepcopy(wiring)
+                    changed["observers"][f"focused-{operation}-origin"]["if"] = "always()"
+                    check(changed, local, discovered)
+                selection_evidence.setdefault("binding_refusals", []).append(
+                    f"unconditional {operation} observer"
+                )
         if evidence := os.environ.get("BOXFERRY_NODE_SELECTION_EVIDENCE"):
             Path(evidence).write_text(json.dumps(selection_evidence, indent=2) + "\n")
-        changed = copy.deepcopy(wiring)
-        changed["automation"]["if"] = "false"
-        with self.assertRaises(AssertionError):
-            check(changed, local, discovered)
-        changed = copy.deepcopy(wiring)
-        changed["automation"]["continue-on-error"] = True
-        with self.assertRaises(AssertionError):
-            check(changed, local, discovered)
-        for command in ("boxferry_ci.renovate_runtime", "boxferry_ci.test_reporting"):
-            for flag, value in (("if", False), ("continue-on-error", True)):
-                with self.subTest(command=command, flag=flag):
-                    changed = copy.deepcopy(wiring)
-                    step = next(
-                        step
-                        for step in changed["automation"]["steps"]
-                        if command in step.get("run", "")
-                    )
-                    step[flag] = value
-                    with self.assertRaises(AssertionError):
-                        check(changed, local, discovered)
-        changed = copy.deepcopy(wiring)
-        if "if" in changed["automation"]:
-            call = next(
-                step
-                for step in changed["required"]["steps"]
-                if "python -m boxferry_ci gate" in step.get("run", "")
-            )
-            self.assertEqual(call["env"]["NEEDS_JSON"], "${{ toJSON(needs) }}")
-            call["env"]["NEEDS_JSON"] = "{}"
-        else:
-            step = next(
-                step
-                for step in changed["required"]["steps"]
-                if "BINARY_NEEDS_PY" in step.get("run", "")
-            )
-            original = step["run"]
-            step["run"] = original.replace('prerequisite.get("result") != "success"', "False")
-            self.assertNotEqual(step["run"], original)
-        with self.assertRaises(AssertionError):
-            check(changed, local, discovered)
         with self.assertRaises(AssertionError):
             check(wiring, local, discovered - {next(iter(required))})
         with patch.object(selector, "path_profile", return_value="prose"):
