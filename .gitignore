@@ -596,7 +596,7 @@ target/
 /fixtures/conformance/helm-local-template-source/chart/templates/**/Backup*/
 
 # Shared automation checkouts and project caches stay local.
-_automation/
+/_automation/
 _policy/
 .generated/
 .venv/
