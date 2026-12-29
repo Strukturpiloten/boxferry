@@ -60,6 +60,7 @@ jobs:
           from collections.abc import Callable, Mapping
           from pathlib import Path
           from typing import Any
+          from urllib.error import HTTPError
           from urllib.request import HTTPRedirectHandler, Request, build_opener
 
           REPO = "Strukturpiloten/boxferry"
@@ -126,12 +127,54 @@ jobs:
                   return None
 
 
+          class LaunchDiagnostic:
+              """Track fixed checkpoints without retaining any request or event data."""
+
+              stage = "event-file"
+              phase = "local"
+
+              def mark(self, stage: str, phase: str = "identity") -> None:
+                  self.stage = stage
+                  self.phase = phase
+
+              def failure(self, env: Mapping[str, str], error: BaseException) -> str:
+                  event = env.get("GITHUB_EVENT_NAME", "")
+                  operation = env.get("FOCUSED_OPERATION", "")
+                  if event not in ("pull_request", "merge_group"):
+                      event = "unknown"
+                  if operation not in SLOTS:
+                      operation = "unknown"
+
+                  result, status = "unknown", ""
+                  if self.phase == "request" and isinstance(error, OSError):
+                      result = "request-unavailable"
+                      code = getattr(error, "code", None) if isinstance(error, HTTPError) else None
+                      if type(code) is int and 100 <= code <= 599:
+                          status = f" http_status={code}"
+                  elif self.phase == "request-guard" and isinstance(error, Refused):
+                      result = "request-refused"
+                  elif self.phase == "decode" and isinstance(error, (ValueError, RecursionError)):
+                      result = "invalid-data"
+                  elif self.phase == "identity" and isinstance(error, Refused):
+                      result = "identity-refused"
+                  elif self.stage in ("event-file", "authority-write", "output-write") and isinstance(
+                      error, OSError
+                  ):
+                      result = "local-io"
+                  return (
+                      f"Focused launch: event={event} operation={operation} stage={self.stage} "
+                      f"result={result}{status}"
+                  )
+
+
           class PublicAPI:
-              def __init__(self) -> None:
+              def __init__(self, diagnostic: LaunchDiagnostic | None = None) -> None:
                   self.deadline = time.monotonic() + 22
                   self.remaining = 13
+                  self.diagnostic = diagnostic if diagnostic is not None else LaunchDiagnostic()
 
               def __call__(self, path: str) -> dict[str, Any]:
+                  self.diagnostic.phase = "request-guard"
                   left = self.deadline - time.monotonic()
                   require(left > 0 and self.remaining > 0 and re.fullmatch(r"[A-Za-z0-9/?&=_-]+", path))
                   self.remaining -= 1
@@ -142,12 +185,17 @@ jobs:
                   # A fresh opener excludes ambient auth and proxies as well as redirects.
                   from urllib.request import ProxyHandler
 
+                  self.diagnostic.phase = "request"
                   with build_opener(ProxyHandler({}), NoRedirect).open(
                       request, timeout=min(5, left)
                   ) as stream:
                       raw = stream.read(MAX_BYTES + 1)
+                  self.diagnostic.phase = "request-guard"
                   require(time.monotonic() < self.deadline)
-                  return parse(raw)
+                  self.diagnostic.phase = "decode"
+                  value = parse(raw)
+                  self.diagnostic.phase = "identity"
+                  return value
 
 
           def repository(value: dict[str, Any]) -> bool:
@@ -215,13 +263,15 @@ jobs:
 
 
           def tree(
-              public: Callable[[str], Any], commit: str
+              public: Callable[[str], Any], commit: str, diagnostic: LaunchDiagnostic, scope: str
           ) -> tuple[str, dict[str, tuple[str, str, str]], list[str]]:
+              diagnostic.mark(f"{scope}-commit")
               data = public(f"git/commits/{commit}")
               tree_id = data["tree"]["sha"]
               require(data["sha"] == commit and SHA.fullmatch(tree_id))
               parents = [parent["sha"] for parent in data["parents"]]
               require(all(SHA.fullmatch(parent) for parent in parents))
+              diagnostic.mark(f"{scope}-tree")
               listing = public(f"git/trees/{tree_id}?recursive=1")
               require(listing["sha"] == tree_id and listing["truncated"] is False)
               entries = {}
@@ -247,13 +297,18 @@ jobs:
 
 
           def blob(
-              public: Callable[[str], Any], entries: Mapping[str, tuple[str, str, str]], path: str
+              public: Callable[[str], Any],
+              entries: Mapping[str, tuple[str, str, str]],
+              path: str,
+              diagnostic: LaunchDiagnostic,
           ) -> bytes:
               mode, kind, oid = entries[path]
               require((mode, kind) == ("100644", "blob"))
               data = public(f"git/blobs/{oid}")
               require(data["sha"] == oid and data["encoding"] == "base64")
+              diagnostic.phase = "decode"
               raw = base64.b64decode("".join(data["content"].split()), validate=True)
+              diagnostic.phase = "identity"
               require(len(raw) == data["size"] and len(raw) <= 262144)
               require(
                   hashlib.sha1(
@@ -270,7 +325,10 @@ jobs:
               payload: dict[str, Any],
               operation: str,
               implementation: str,
+              diagnostic: LaunchDiagnostic | None = None,
           ) -> dict[str, Any]:
+              diagnostic = diagnostic if diagnostic is not None else LaunchDiagnostic()
+              diagnostic.mark("event-identity")
               tested, event, ref = (env[key] for key in ("GITHUB_SHA", "GITHUB_EVENT_NAME", "GITHUB_REF"))
               run_text, attempt_text = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
               slot = SLOTS[operation]
@@ -322,9 +380,11 @@ jobs:
                       tested,
                   )
               require(SHA.fullmatch(base) and tested != base and env["GITHUB_WORKFLOW_SHA"] in (base, tested))
+              diagnostic.mark("workflow-registration")
               workflow = public(f"actions/workflows/{CALLER_ID}")
               require((workflow["id"], workflow["path"], workflow["state"]) == (CALLER_ID, CALLER, "active"))
               route = f"actions/runs/{run_id}/attempts/{attempt}"
+              diagnostic.mark("attempt-registration")
               attempt_data = public(route)
               require(
                   (
@@ -354,10 +414,12 @@ jobs:
                           (association["number"], association["head"]["sha"], association["base"]["sha"])
                           == (number, source, base)
                       )
+                  diagnostic.mark("pull-request")
                   pr = public(f"pulls/{number}")
                   require(ordinary_pr(pr, number, base, source) and pr["head"]["ref"] == branch)
               else:
                   require(associations == [])
+              diagnostic.mark("callee-reference")
               references = attempt_data["referenced_workflows"]
               require(isinstance(references, list) and len(references) <= 32)
               callee = f"{REPO}/{CALLEE}@{implementation}"
@@ -366,18 +428,27 @@ jobs:
                   len(matching) == 1 and (matching[0]["path"], matching[0]["sha"]) == (callee, implementation)
               )
 
+              diagnostic.mark("protected-base")
               target = public("branches/main")
               require((target["name"], target["protected"], target["commit"]["sha"]) == ("main", True, base))
-              base_tree, before, _ = tree(public, base)
-              tested_tree, after, parents = tree(public, tested)
+              base_tree, before, _ = tree(public, base, diagnostic, "base")
+              tested_tree, after, parents = tree(public, tested, diagnostic, "tested")
+              diagnostic.mark("tested-graph")
               require(parents == ([base, source] if event == "pull_request" else [base]))
               changed = [path for path in before.keys() | after.keys() if before.get(path) != after.get(path)]
               require(changed in ([".gitignore"], ["AGENTS.md"]))
               path = changed[0]
               require(before[path][:2] == after[path][:2] == ("100644", "blob"))
               require(after[path][2] not in {entry[2] for entry in before.values()})
-              caller = blob(public, before, CALLER).decode()
-              manifest = parse(blob(public, before, MANIFEST))
+              diagnostic.mark("caller-blob")
+              caller_bytes = blob(public, before, CALLER, diagnostic)
+              diagnostic.phase = "decode"
+              caller = caller_bytes.decode()
+              diagnostic.mark("manifest-blob")
+              manifest_bytes = blob(public, before, MANIFEST, diagnostic)
+              diagnostic.phase = "decode"
+              manifest = parse(manifest_bytes)
+              diagnostic.mark("manifest-binding")
               require(
                   manifest
                   == {
@@ -389,9 +460,11 @@ jobs:
                   }
               )
               require(before[POLICY][:2] == ("100644", "blob") and before[CALLEE][:2] == ("100644", "blob"))
-              _, implementation_tree, _ = tree(public, implementation)
+              _, implementation_tree, _ = tree(public, implementation, diagnostic, "supplier")
+              diagnostic.mark("caller-binding")
               require(implementation_tree[CALLEE] == before[CALLEE])
               verify_slots(caller, implementation)
+              diagnostic.mark("operation-job")
               jobs = public(f"{route}/jobs?per_page=100")
               require(len(jobs["jobs"]) == jobs["total_count"] < 100)
               current = [job for job in jobs["jobs"] if job["name"] == f"{slot} / {JOB_NAME}"]
@@ -427,24 +500,31 @@ jobs:
 
 
           def bootstrap() -> None:
+              diagnostic = LaunchDiagnostic()
               try:
                   with Path(os.environ["GITHUB_EVENT_PATH"]).open("rb") as stream:
-                      payload = parse(stream.read(MAX_BYTES + 1))
+                      raw = stream.read(MAX_BYTES + 1)
+                      diagnostic.phase = "decode"
+                      payload = parse(raw)
+                  diagnostic.mark("event-identity")
                   proof = admission(
-                      PublicAPI(),
+                      PublicAPI(diagnostic),
                       os.environ,
                       payload,
                       os.environ["FOCUSED_OPERATION"],
                       os.environ["FOCUSED_IMPLEMENTATION"],
+                      diagnostic,
                   )
+                  diagnostic.mark("authority-write", "local")
                   destination = Path(os.environ["RUNNER_TEMP"]) / "boxferry-focused-authority.json"
                   descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                   with os.fdopen(descriptor, "w", encoding="utf-8") as file:
                       json.dump(proof, file, sort_keys=True)
+                  diagnostic.mark("output-write", "local")
                   with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
                       output.write("admitted=true\n")
-              except (OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError):
-                  print("Focused launch: public registration or protected source unavailable")
+              except (OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError) as error:
+                  print(diagnostic.failure(os.environ, error))
 
 
           if __name__ == "__main__":

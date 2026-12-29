@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from copy import deepcopy
 from email.message import Message
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from urllib.request import Request
 
 import yaml
 from focused_fixtures import IMPLEMENTATION, POLICY_INPUT, ROOT, assembled_caller, assembly
@@ -201,6 +203,217 @@ class ProviderFixture:
 
 
 class FocusedLaunch(unittest.TestCase):
+    def run_bootstrap(
+        self,
+        fixture: ProviderFixture,
+        routes: list[str],
+        *,
+        response: bytes | Exception | None = None,
+        local_fault: str = "",
+    ) -> tuple[str, str, dict | None]:
+        reader = Mock()
+        replies = iter(routes)
+
+        def open_request(request: Request, *, timeout: float) -> io.BytesIO:
+            route = next(replies, None)
+            assert route is not None, "unexpected request or retry"
+            self.assertEqual(
+                request.full_url, f"https://api.github.com/repos/{launch.REPO}/{route}"
+            )
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(
+                dict(request.header_items()),
+                {
+                    "Accept": "application/vnd.github+json",
+                    "X-github-api-version": "2022-11-28",
+                },
+            )
+            self.assertIsNone(request.data)
+            self.assertTrue(0 < timeout <= 5)
+            if route == routes[-1] and response is not None:
+                if isinstance(response, Exception):
+                    raise response
+                return io.BytesIO(response)
+            return io.BytesIO(json.dumps(fixture.responses[route]).encode())
+
+        reader.open.side_effect = open_request
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            event = root / "event"
+            output = root / "output"
+            authority = root / "boxferry-focused-authority.json"
+            if local_fault != "missing-event":
+                event.write_text(json.dumps(fixture.event))
+            if local_fault == "authority":
+                authority.write_text("existing")
+            if local_fault == "output":
+                output.mkdir()
+            env = {
+                **fixture.env,
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_OUTPUT": str(output),
+                "RUNNER_TEMP": str(root),
+                "FOCUSED_OPERATION": fixture.operation,
+                "FOCUSED_IMPLEMENTATION": IMPLEMENTATION,
+            }
+            log = io.StringIO()
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(launch, "build_opener", return_value=reader) as opener,
+                redirect_stdout(log),
+            ):
+                self.assertIsNone(launch.bootstrap())
+            self.assertEqual(reader.open.call_count, len(routes))
+            for call in opener.call_args_list:
+                proxy, redirect = call.args
+                self.assertEqual(proxy.proxies, {})
+                self.assertIs(redirect, launch.NoRedirect)
+            published = output.read_text() if output.is_file() else ""
+            proof = (
+                json.loads(authority.read_text())
+                if authority.is_file() and local_fault != "authority"
+                else None
+            )
+            return log.getvalue(), published, proof
+
+    def bootstrap_routes(self, fixture: ProviderFixture) -> list[str]:
+        attempt = "actions/runs/450/attempts/2"
+        routes = ["actions/workflows/324427239", attempt]
+        if fixture.env["GITHUB_EVENT_NAME"] == "pull_request":
+            routes.append("pulls/17")
+        return [
+            *routes,
+            "branches/main",
+            f"git/commits/{BASE}",
+            f"git/trees/{'1' * 40}?recursive=1",
+            f"git/commits/{TESTED}",
+            f"git/trees/{'2' * 40}?recursive=1",
+            f"git/blobs/{fixture.entries[launch.CALLER]}",
+            f"git/blobs/{fixture.entries[launch.MANIFEST]}",
+            f"git/commits/{IMPLEMENTATION}",
+            f"git/trees/{'3' * 40}?recursive=1",
+            attempt + "/jobs?per_page=100",
+        ]
+
+    def test_bootstrap_success_and_distinct_refusal_stages_on_both_events(self) -> None:
+        for event in ("pull_request", "merge_group"):
+            for operation in launch.SLOTS:
+                with self.subTest(event=event, operation=operation):
+                    fixture = ProviderFixture(event, operation)
+                    routes = self.bootstrap_routes(fixture)
+                    self.assertEqual(len(routes), 13 if event == "pull_request" else 12)
+                    self.assertEqual(
+                        self.run_bootstrap(fixture, routes),
+                        ("", "admitted=true\n", fixture.admit()),
+                    )
+            for fault, stage, result in (
+                ("missing-event", "event-file", "local-io"),
+                ("unsupported", "event-identity", "identity-refused"),
+                ("stale", "attempt-registration", "identity-refused"),
+                ("unavailable", "protected-base", "request-unavailable"),
+                ("malformed", "base-commit", "invalid-data"),
+                ("oversized", "base-commit", "invalid-data"),
+                ("missing-field", "tested-tree", "unknown"),
+                ("wrong-job", "operation-job", "identity-refused"),
+                ("authority", "authority-write", "local-io"),
+                ("output", "output-write", "local-io"),
+            ):
+                with self.subTest(event=event, fault=fault):
+                    fixture = ProviderFixture(event, "check")
+                    routes = self.bootstrap_routes(fixture)
+                    response = None
+                    if fault == "unsupported":
+                        fixture.event["action"] = "unsafe\nfixture-text"
+                    elif fault == "stale":
+                        fixture.responses[routes[1]]["status"] = "completed"
+                        routes = routes[:2]
+                    elif fault == "unavailable":
+                        routes = routes[: routes.index("branches/main") + 1]
+                        response = URLError("unsafe\nfixture-text")
+                    elif fault in ("malformed", "oversized"):
+                        routes = routes[: routes.index(f"git/commits/{BASE}") + 1]
+                        response = b"unsafe\nfixture-text"
+                        if fault == "oversized":
+                            response = b" " * launch.MAX_BYTES + response
+                    elif fault == "missing-field":
+                        routes = routes[: routes.index(f"git/trees/{'2' * 40}?recursive=1") + 1]
+                        del fixture.responses[routes[-1]]["truncated"]
+                    elif fault == "wrong-job":
+                        fixture.responses[routes[-1]]["jobs"][0]["run_attempt"] = 1
+                    if fault in ("missing-event", "unsupported"):
+                        routes = []
+                    log, output, authority = self.run_bootstrap(
+                        fixture, routes, response=response, local_fault=fault
+                    )
+                    self.assertEqual(
+                        log,
+                        f"Focused launch: event={event} operation=check "
+                        f"stage={stage} result={result}\n",
+                    )
+                    self.assertEqual(output, "")
+                    self.assertEqual(authority is not None, fault == "output")
+
+    def test_bootstrap_reports_only_real_bounded_status_and_allowlisted_labels(self) -> None:
+        for event in ("pull_request", "merge_group"):
+            for code in (100, 403, 599, 99, 600, "403", True, None):
+                with self.subTest(event=event, code=code):
+                    fixture = ProviderFixture(event, "gate")
+                    headers = Message()
+                    headers["X-Private-Fixture"] = "unsafe header value"
+                    error = HTTPError(
+                        "https://unsafe.example.invalid/private",
+                        403,
+                        "unsafe\nfixture-text",
+                        headers,
+                        io.BytesIO(b"unsafe response body"),
+                    )
+                    vars(error)["code"] = code
+                    log, output, authority = self.run_bootstrap(
+                        fixture, self.bootstrap_routes(fixture)[:1], response=error
+                    )
+                    status = (
+                        f" http_status={code}" if type(code) is int and 100 <= code <= 599 else ""
+                    )
+                    self.assertEqual(
+                        log,
+                        f"Focused launch: event={event} operation=gate stage=workflow-registration "
+                        f"result=request-unavailable{status}\n",
+                    )
+                    self.assertEqual((output, authority), ("", None))
+        fixture = ProviderFixture()
+        fixture.env["GITHUB_EVENT_NAME"] = "unsafe\nfixture-text"
+        fixture.operation = "unsafe\nfixture-text"
+        self.assertEqual(
+            self.run_bootstrap(fixture, []),
+            (
+                "Focused launch: event=unknown operation=unknown "
+                "stage=event-identity result=unknown\n",
+                "",
+                None,
+            ),
+        )
+
+    def test_bootstrap_preserves_the_request_deadline_and_does_not_retry(self) -> None:
+        for event in ("pull_request", "merge_group"):
+            fixture = ProviderFixture(event, "plan")
+            for times, routes in (
+                ((100, 122), []),
+                ((100, 121, 122), self.bootstrap_routes(fixture)[:1]),
+            ):
+                with (
+                    self.subTest(event=event, calls=len(routes)),
+                    patch.object(launch, "time", Mock(monotonic=Mock(side_effect=times))),
+                ):
+                    self.assertEqual(
+                        self.run_bootstrap(fixture, routes),
+                        (
+                            f"Focused launch: event={event} operation=plan "
+                            "stage=workflow-registration result=request-refused\n",
+                            "",
+                            None,
+                        ),
+                    )
+
     def test_public_registration_transport_sends_no_credentials(self) -> None:
         response = Mock()
         response.read.return_value = b'{"id":324427239}'
