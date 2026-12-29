@@ -90,7 +90,11 @@ REVIEWED_CATALOGS = {
             (
                 "5acd1eb2165db58f9a966cc05eb33d9008bf27cb3957b7af9038a1b7c01ae9ff",
                 "33f3dd66e359e51ee37a78c735b67aa0765c37ac",
-            )
+            ),
+            (
+                "481f261663745fd872e8aa536748d6ec38bf478c65c46198f62161f273bef72e",
+                "33f3dd66e359e51ee37a78c735b67aa0765c37ac",
+            ),
         }
     ),
 }
