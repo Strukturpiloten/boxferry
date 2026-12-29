@@ -24,6 +24,6 @@ jobs:
       contents: read
       pull-requests: write
       statuses: write
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-eligibility.yml@bc801bf0973dd84d7a2373ae5dc82d58a974e292 # automation-v1 interface v1
     with:
-      automation-sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
+      automation-sha: bc801bf0973dd84d7a2373ae5dc82d58a974e292
