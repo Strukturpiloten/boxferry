@@ -79,6 +79,10 @@ REVIEWED_CATALOGS = {
         {
             ("86b80f2f05a5905cb45341de5bef749a199c5023ef778931ea7afe92d35f8365", POLICY_BLOB),
             ("0a71bd309dfb1e44fc61b812b23ac76789eddea47f45f36caf711e212340ca89", POLICY_BLOB),
+            (
+                "7e889c75ebe4901037aacc3f0f6725145bf8c2cf148280f08faaa682dc02383a",
+                POLICY_BLOB,
+            ),
         }
     ),
     # The focused caller is enrolled only with its paired policy and preparation.
