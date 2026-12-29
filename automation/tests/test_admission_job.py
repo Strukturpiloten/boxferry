@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import json
 import tempfile
@@ -16,7 +18,7 @@ from unittest.mock import Mock, call, patch
 
 import test_eligibility_merged_queue as merged
 import test_recovery as authored
-from focused_fixtures import FIXTURES, IMPLEMENTATION, POLICY_INPUT, assembly
+from focused_fixtures import FIXTURES, IMPLEMENTATION, POLICY_INPUT
 from test_admission import GitFixture
 from test_eligibility import install_ordinary_provider
 from test_retry_cutover import CutoverAPI
@@ -127,6 +129,17 @@ def checkout_files() -> dict[str, bytes]:
             raise core.EligibilityError("fixture template requires regular nonexecutable files")
         files[path.relative_to(ROOT).as_posix()] = path.read_bytes()
     return files
+
+
+def signed_catalog_files() -> dict[str, bytes]:
+    """Load the historical paired graph, including its original rendered callee."""
+    archive = (FIXTURES / "admission-history.json.gz").read_bytes()
+    if hashlib.sha256(archive).hexdigest() != (
+        "2e676be030ac968bdff25f42b4a0476c3f30f0684e844db6bee3cd7338f3d36c"
+    ):
+        raise core.EligibilityError("historical admission archive differs from the signed snapshot")
+    entries = json.loads(gzip.decompress(archive))["entries"]
+    return {entry["path"]: base64.b64decode(entry["bytes_base64"]) for entry in entries}
 
 
 def pre_native_caller(caller: bytes, pin: str) -> bytes:
@@ -246,10 +259,10 @@ def focused_enrollment_catalogs(
     current: str, path_only: str, paired: str
 ) -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
     """Project the reviewed catalog bytes for the two rollout steps."""
-    source = checkout_files()
+    source = signed_catalog_files()
     previous, _ = admission.parse_manifest(source[admission.MANIFEST_PATH])
     source = path_only_checkout(source, previous)
-    source.pop(CALLEE, None)
+    callee = source.pop(CALLEE)
 
     def rebind(pin: str) -> dict[str, bytes]:
         return {
@@ -260,8 +273,6 @@ def focused_enrollment_catalogs(
             for path, raw in source.items()
         }
 
-    render = assembly()
-    callee = render["workflow"]().encode()
     # Verify the archived e829 template before binding the selected caller pin.
     caller = (FIXTURES / "enrollment-paired-caller.yml.txt").read_bytes()
     if hashlib.sha256(caller).hexdigest() != (
@@ -281,8 +292,8 @@ def focused_enrollment_catalogs(
 
 
 def historical_checkout_files() -> dict[str, bytes]:
-    """Reconstruct the precisely reviewed #822 fixture from a qualified checkout."""
-    source = checkout_files()
+    """Reconstruct the precisely reviewed #822 fixture from the signed archive."""
+    source = signed_catalog_files()
     pin, _ = admission.parse_manifest(source[admission.MANIFEST_PATH])
     if pin == A:
         return source

@@ -20,6 +20,15 @@ PAIRED = (
     "aaac7028d0edbe5c766131a9b4cdba9f7936d7c4f7209730f13886de8c326b59",
 )
 CALLEE_SHA256 = "c7b95e6656f41c747b42e71f9a7d19cbe65d21abba3a8504a7fe56e6f2b0131a"
+DIAGNOSTIC_CALLEE_SHA256 = "124fea4020941e44a8f53654f514e6533440140799c941ea2246233c6388d54a"
+REVIEWED_GRAPHS = frozenset(
+    {
+        (*PATH_ONLY, CALLEE_SHA256),
+        (*PAIRED, CALLEE_SHA256),
+        (*PATH_ONLY, DIAGNOSTIC_CALLEE_SHA256),
+        (*PAIRED, DIAGNOSTIC_CALLEE_SHA256),
+    }
+)
 FULL_JOBS = (
     "canonical-artifact-integrity",
     "kubernetes-artifact-integrity",
@@ -49,7 +58,7 @@ def paired_graph(root: Path, pin: str) -> bool:
     callee = (root / CALLEE).read_bytes()
     policy = (root / POLICY).read_bytes()
     identity = hashlib.sha256(caller).hexdigest(), hashlib.sha256(policy).hexdigest()
-    if identity not in (PATH_ONLY, PAIRED) or hashlib.sha256(callee).hexdigest() != CALLEE_SHA256:
+    if (*identity, hashlib.sha256(callee).hexdigest()) not in REVIEWED_GRAPHS:
         raise AssertionError(f"Unreviewed caller, callee and policy combination: {identity}")
     return identity == PAIRED
 

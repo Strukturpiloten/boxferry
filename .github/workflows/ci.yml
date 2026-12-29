@@ -178,10 +178,10 @@ jobs:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'pull_request' || github.event_name == 'merge_group'
     permissions:
       contents: read
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-focused-validation.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-focused-validation.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       operation: plan
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
 
   focused-check-origin:
     name: focused-check-origin
@@ -189,10 +189,10 @@ jobs:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || fromJSON(needs.validation-plan.outputs.plan || '{}').profile == 'root-gitignore' || fromJSON(needs.validation-plan.outputs.plan || '{}').profile == 'agent-guidance'
     permissions:
       contents: read
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-focused-validation.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-focused-validation.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       operation: check
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
 
   focused-gate-origin:
     name: focused-gate-origin
@@ -219,10 +219,10 @@ jobs:
     if: always() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || fromJSON(needs.validation-plan.outputs.plan || '{}').profile == 'root-gitignore' || fromJSON(needs.validation-plan.outputs.plan || '{}').profile == 'agent-guidance')
     permissions:
       contents: read
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-focused-validation.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-focused-validation.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       operation: gate
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
 
   validation-plan:
     name: Validation plan
@@ -340,7 +340,7 @@ jobs:
         with:
           repository: Strukturpiloten/boxferry
           # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
-          ref: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          ref: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
           path: _automation
           persist-credentials: false
       - name: Check out independently trusted policy
@@ -363,7 +363,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          AUTOMATION_SHA: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          AUTOMATION_SHA: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
         run: |
           set -euo pipefail
           ./.venv/bin/python -I -m boxferry_ci plan --focused-observation "${FOCUSED_OBSERVATION}" \
@@ -376,10 +376,10 @@ jobs:
     needs: validation-plan
     if: needs.validation-plan.outputs.select_rust == 'true'
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
       policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       config_path: scripts/shared-validation-policy.json
       task: rust-quality
@@ -390,10 +390,10 @@ jobs:
     needs: validation-plan
     if: needs.validation-plan.outputs.select_coverage == 'true'
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
       policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       config_path: scripts/shared-validation-policy.json
       task: coverage
@@ -404,10 +404,10 @@ jobs:
     needs: validation-plan
     if: needs.validation-plan.outputs.select_msrv == 'true'
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-ci.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
       policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       config_path: scripts/shared-validation-policy.json
       task: msrv
@@ -418,10 +418,10 @@ jobs:
     needs: validation-plan
     if: needs.validation-plan.outputs.select_dependencies == 'true'
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-dependencies.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-dependencies.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
       policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       config_path: scripts/shared-validation-policy.json
 
@@ -447,7 +447,7 @@ jobs:
         with:
           repository: Strukturpiloten/boxferry
           # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
-          ref: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          ref: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
           path: _automation
           persist-credentials: false
       - name: Install selected locked shared Python tools
@@ -471,7 +471,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          AUTOMATION_SHA: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          AUTOMATION_SHA: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
         run: >-
           ./.venv/bin/python -I -m boxferry_ci check-focused --focused-observation "${FOCUSED_OBSERVATION}"
           --repository-root "${GITHUB_WORKSPACE}" --config "${GITHUB_WORKSPACE}/.validation-base/scripts/shared-validation-policy.json"
@@ -482,7 +482,7 @@ jobs:
         if: env.FOCUSED_PROFILE == ''
         uses: ./_automation/.github/actions/shared-node
         with:
-          automation-sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          automation-sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install locked Node file-quality tools
@@ -579,7 +579,7 @@ jobs:
         with:
           repository: Strukturpiloten/boxferry
           # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
-          ref: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          ref: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
           path: _automation
           persist-credentials: false
       - name: Install locked shared Python tools
@@ -593,7 +593,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          AUTOMATION_SHA: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          AUTOMATION_SHA: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
         run: |
           set -euo pipefail
 
@@ -635,10 +635,10 @@ jobs:
           - boxferry-quadlet
           - boxferry
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-semver.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-rust-semver.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
       policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       config_path: scripts/shared-validation-policy.json
       package: ${{ matrix.package }}
@@ -694,10 +694,10 @@ jobs:
       actions: read
       statuses: read
     # Reviewed immutable bootstrap infrastructure; no automation release exists yet.
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-wait.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-dependency-wait.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
       policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       boxferry_admission_v2: true
 
@@ -707,11 +707,11 @@ jobs:
     if: needs.validation-plan.outputs.select_devcontainer_validation != 'false'
     permissions:
       contents: read
-    uses: Strukturpiloten/boxferry/.github/workflows/shared-devcontainer-validation.yml@bc648533aa3946f60c7579a4caedc18487eb8b3d # automation-v1 interface v1
+    uses: Strukturpiloten/boxferry/.github/workflows/shared-devcontainer-validation.yml@9d6e8dc31141d3e44f8775fac3e340ed93f27e45 # automation-v1 interface v1
     with:
       candidate_sha: ${{ github.sha }}
       policy_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
-      automation_sha: bc648533aa3946f60c7579a4caedc18487eb8b3d
+      automation_sha: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
       config_path: scripts/shared-validation-policy.json
 
   pr-gate:
@@ -754,7 +754,7 @@ jobs:
         with:
           repository: Strukturpiloten/boxferry
           # renovate: datasource=github-digest depName=Strukturpiloten/boxferry currentValue=automation-v1
-          ref: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          ref: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
           path: _automation
           persist-credentials: false
       - name: Check out independently trusted policy
@@ -775,7 +775,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          AUTOMATION_SHA: bc648533aa3946f60c7579a4caedc18487eb8b3d
+          AUTOMATION_SHA: 9d6e8dc31141d3e44f8775fac3e340ed93f27e45
           PLAN_JSON: ${{ needs.validation-plan.outputs.plan }}
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
