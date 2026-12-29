@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 5
     env:
       # Disabled until replaced by the reviewed, signed producer revision also pinned by C.
-      PREFIX_IMPLEMENTATION: "bc648533aa3946f60c7579a4caedc18487eb8b3d"
+      PREFIX_IMPLEMENTATION: "4a810912fb3aad9009348165e01f035857406760"
     steps:
       - name: Require an immutable producer pin
         shell: bash
