@@ -24,6 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 use boxferry::compose::compose_lens::{
@@ -54,7 +55,7 @@ use boxferry::{
     ResourceOwnership, RuleId, SourceId, TargetProfile, convert_imported, find_rule, reviewed_podman_versions,
 };
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, parser::ValueSource};
-use jiff::{Timestamp, Zoned, tz::TimeZone};
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 mod cli_bundle;
@@ -6056,20 +6057,24 @@ fn write_support_bundle(path: &Path, report: &str, podman_evidence: Option<&Podm
     publish_new_file(path, &archive)
 }
 
-fn local_error_report_time() -> io::Result<Zoned> {
+fn local_error_report_time() -> io::Result<DateTime> {
     let time_zone = TimeZone::try_system().map_err(|error| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             format!("local wall-clock time is unavailable: {error}"),
         )
     })?;
-    let timestamp = Timestamp::try_from(std::time::SystemTime::now()).map_err(|error| {
+    error_report_time_in_zone(&time_zone, SystemTime::now())
+}
+
+fn error_report_time_in_zone(time_zone: &TimeZone, now: SystemTime) -> io::Result<DateTime> {
+    let timestamp = Timestamp::try_from(now).map_err(|error| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             format!("local wall-clock time is unavailable: {error}"),
         )
     })?;
-    Ok(timestamp.to_zoned(time_zone))
+    Ok(time_zone.to_datetime(timestamp))
 }
 
 #[cfg(test)]
@@ -6080,7 +6085,7 @@ fn write_generated_error_report<Clock, CurrentDirectory>(
     current_directory: CurrentDirectory,
 ) -> io::Result<PathBuf>
 where
-    Clock: FnOnce() -> io::Result<Zoned>,
+    Clock: FnOnce() -> io::Result<DateTime>,
     CurrentDirectory: FnOnce() -> io::Result<PathBuf>,
 {
     write_generated_error_report_with_evidence(configured_directory, report, None, clock, current_directory)
@@ -6094,13 +6099,13 @@ fn write_generated_error_report_with_evidence<Clock, CurrentDirectory>(
     current_directory: CurrentDirectory,
 ) -> io::Result<PathBuf>
 where
-    Clock: FnOnce() -> io::Result<Zoned>,
+    Clock: FnOnce() -> io::Result<DateTime>,
     CurrentDirectory: FnOnce() -> io::Result<PathBuf>,
 {
     let directory = resolve_error_report_directory(configured_directory, current_directory)?;
     let time = clock()?;
     for collision in 0..=MAX_ERROR_REPORT_COLLISIONS {
-        let path = directory.join(error_report_filename(&time, collision));
+        let path = directory.join(error_report_filename(time, collision));
         match write_support_bundle(&path, report, podman_evidence) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -6156,7 +6161,7 @@ where
     fs::canonicalize(directory)
 }
 
-fn error_report_filename(time: &Zoned, collision: u8) -> String {
+fn error_report_filename(time: DateTime, collision: u8) -> String {
     let suffix = if collision == 0 {
         String::new()
     } else {
@@ -6546,10 +6551,10 @@ mod tests {
     }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    fn fixed_error_report_time() -> io::Result<Zoned> {
+    fn fixed_error_report_time() -> io::Result<DateTime> {
         "2026-08-11T09:07:05Z"
             .parse::<Timestamp>()
-            .map(|timestamp| timestamp.to_zoned(TimeZone::UTC))
+            .map(|timestamp| TimeZone::UTC.to_datetime(timestamp))
             .map_err(io::Error::other)
     }
 
@@ -6920,6 +6925,18 @@ mod tests {
     }
 
     #[test]
+    fn generated_error_report_time_uses_local_offset_across_midnight() -> io::Result<()> {
+        let offset = jiff::tz::Offset::from_seconds(-12_600).map_err(io::Error::other)?;
+        let time_zone = TimeZone::fixed(offset);
+        let time = error_report_time_in_zone(&time_zone, std::time::UNIX_EPOCH)?;
+        assert_eq!(
+            error_report_filename(time, 0),
+            "boxferry-error-report-1969-12-31_20-30-00.zip"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn generated_error_report_names_are_local_and_collision_safe() -> io::Result<()> {
         let directory = env::temp_dir().join(format!(
             "boxferry-generated-error-report-{}-{}",
@@ -6929,19 +6946,19 @@ mod tests {
         fs::create_dir(&directory)?;
         let time = fixed_error_report_time()?;
         assert_eq!(
-            error_report_filename(&time, 0),
+            error_report_filename(time, 0),
             "boxferry-error-report-2026-08-11_09-07-05.zip"
         );
         assert_eq!(
-            error_report_filename(&time, 1),
+            error_report_filename(time, 1),
             "boxferry-error-report-2026-08-11_09-07-05-01.zip"
         );
-        fs::write(directory.join(error_report_filename(&time, 0)), "existing")?;
-        fs::write(directory.join(error_report_filename(&time, 1)), "existing")?;
+        fs::write(directory.join(error_report_filename(time, 0)), "existing")?;
+        fs::write(directory.join(error_report_filename(time, 1)), "existing")?;
         let report = write_generated_error_report(
             Some(&directory),
             "{}",
-            || Ok(time.clone()),
+            || Ok(time),
             || unreachable!("configured directory does not use cwd"),
         )?;
         assert_eq!(
@@ -6950,11 +6967,11 @@ mod tests {
         );
         assert!(report.is_absolute());
         assert_eq!(
-            fs::read_to_string(directory.join(error_report_filename(&time, 0)))?,
+            fs::read_to_string(directory.join(error_report_filename(time, 0)))?,
             "existing"
         );
         for collision in 0..=MAX_ERROR_REPORT_COLLISIONS {
-            let path = directory.join(error_report_filename(&time, collision));
+            let path = directory.join(error_report_filename(time, collision));
             if !path.exists() {
                 fs::write(path, "existing")?;
             }
@@ -6962,7 +6979,7 @@ mod tests {
         let exhaustion = match write_generated_error_report(
             Some(&directory),
             "{}",
-            || Ok(time.clone()),
+            || Ok(time),
             || unreachable!("configured directory does not use cwd"),
         ) {
             Ok(path) => return Err(io::Error::other(format!("unexpected report at {}", path.display()))),
