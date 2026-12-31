@@ -357,8 +357,8 @@ maximum-disk-growth-mib = 4096
 required-tools = ["cargo", "git"]
 lens = "compose-lens"
 repository = "https://github.com/Strukturpiloten/compose-lens.git"
-# renovate: datasource=github-tags depName=Strukturpiloten/compose-lens version=v0.4.0
-revision = "e666085f963bb442a2726d1e9b8ab13cf5e32813"
+# renovate: datasource=github-tags depName=Strukturpiloten/compose-lens version=v0.4.1
+revision = "b7bbe9ab4091492cb41d5a5a68bd05aa97a5e97d"
 commands = [["cargo", "ci-application"]]
 
 [[tasks]]
@@ -378,8 +378,8 @@ maximum-disk-growth-mib = 6144
 required-tools = ["cargo", "git", "podman"]
 lens = "quadlet-lens"
 repository = "https://github.com/Strukturpiloten/quadlet-lens.git"
-# renovate: datasource=github-tags depName=Strukturpiloten/quadlet-lens version=v0.3.0
-revision = "970db063982b20604bc4da678eb9fed4f2e65e26"
+# renovate: datasource=github-tags depName=Strukturpiloten/quadlet-lens version=v0.3.1
+revision = "054cd1a95fcb8d9bec2c7ddae3e37d5474704042"
 commands = [
   ["cargo", "ci-application"],
   ["cargo", "ci-application-generators"],
