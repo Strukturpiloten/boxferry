@@ -196,9 +196,9 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "compose-lens"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5408dbb8a4a5f7207a0a300fea4a0d2e7c9a3befec7d493ee3142287b317cef"
+checksum = "d5b8987bc173a66e057d3a9be7254ca9ec33e4c5eb604a2718abb7eff6650da4"
 dependencies = [
  "yaml-edit",
 ]
@@ -691,9 +691,9 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "podman-lens"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06ac0e3fe67ae91b7380fd421097695200d6bb70824473cda6194effe0b7b8f7"
+checksum = "56c2b0eefb2a6d945062ec98563f2b744659393ef61b103dedc423f873aa6c23"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -741,9 +741,9 @@ dependencies = [
 
 [[package]]
 name = "quadlet-lens"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aff98dfd4a8468fa94d3a8a3711ecc8a259decd9baad5936ac3c4d6ff21968b2"
+checksum = "729a7920a2535c73e99c3e90a2d0cc3c576914f24f916f642d694fb8f1a6f861"
 dependencies = [
  "serde",
  "serde_json",
@@ -1134,9 +1134,9 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "yaml-edit"
-version = "0.3.2"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79e531de3d80075e0a2dc8246ca46c9167211297f8b9d513130880c2ef98d0b8"
+checksum = "5df55a38673279c691015377f55503186026bc41d448892b01886cb7475cd121"
 dependencies = [
  "rowan",
 ]
